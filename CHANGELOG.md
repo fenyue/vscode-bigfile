@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.3 — 2026-11-04
+
+### Fixed
+
+- Wrap mode now renders every line at its **natural height** for files up to
+  10,000 lines: a short line is one 18 px row, and a long line takes exactly
+  the wrapped height it needs. This removes the huge blank gaps caused by the
+  uniform maxLineDisplayChars row height. Larger files keep the fixed-height
+  virtual model, now sized from the longest line discovered by the background
+  scan (`maxLineBytes`) instead of the configured display cap.
+- The Wrap toggle's active state is a filled button instead of the thick
+  generic outline.
+
 ## 0.2.2 — 2026-11-03
 
 ### Fixed

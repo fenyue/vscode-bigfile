@@ -78,6 +78,8 @@ export interface InitMsg {
   totalLines: number;
   scanDone: boolean;
   maxLineDisplayChars: number;
+  /** Longest line content so far in bytes (wrap-mode row sizing). */
+  maxLineBytes: number;
   tabSize: number;
   syntaxHighlight: boolean;
   language: string;
@@ -106,6 +108,8 @@ export interface ScanProgressMsg {
   totalBytes: number;
   lines: number;
   totalLines: number;
+  /** Longest line content so far in bytes — wrap-mode row sizing. */
+  maxLineBytes: number;
 }
 export interface SearchProgressMsg {
   type: 'searchProgress';
@@ -158,6 +162,8 @@ export interface ReloadMsg {
   encodingOptions: EncodingOptionJson[];
   totalLines: number;
   scanDone: boolean;
+  /** Longest line content so far in bytes (wrap-mode row sizing). */
+  maxLineBytes: number;
   tabSize: number;
   syntaxHighlight: boolean;
   language: string;

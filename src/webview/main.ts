@@ -32,6 +32,8 @@ const ROW_H = 18;
 const OVERSCAN = 10;
 const SPACER_MAX = 1 << 20;
 const CACHE_LIMIT = 8000;
+/** Wrap mode renders every line with natural heights up to this line count. */
+const WRAP_FULL_LIMIT = 10000;
 const TOKEN_CACHE_LIMIT = 4000;
 const TOAST_MS = 3000;
 
@@ -87,6 +89,14 @@ let wordWrap = false;
 let wrapLines = 0; // 0 = auto (derived from viewport + maxChars)
 let contentWidth = 0; // horizontal scroll width (non-wrap mode)
 let maxChars = 2000;
+/** Longest line content seen by the background index (bytes). */
+let maxLineBytes = 0;
+/** Natural-height full render (small files) instead of uniform virtual rows. */
+let fullWrap = false;
+let fullLinesReady = false;
+let fullNextLine = 0;
+let fullLoading = false;
+let fullPendingTop: number | null = 0;
 let size = 0;
 let encoding = 'utf8';
 let encodingSetting: EncodingSetting = 'auto';
@@ -134,7 +144,7 @@ const goBtn = mkBtn('', 'secondary');
 const searchBtn = mkBtn('', 'secondary');
 const editBtn = mkBtn('', 'secondary');
 const saveBtn = mkBtn('', 'secondary');
-const wrapBtn = mkBtn('', 'secondary', true);
+const wrapBtn = mkBtn('', 'secondary wrap', true);
 const encodingSel = document.createElement('select');
 encodingSel.className = 'encoding';
 const statusEl = document.createElement('span');
@@ -367,7 +377,11 @@ function computeRowH(): number {
   // Wide CJK glyphs halve the effective count; 0.75 keeps the cap honest while
   // still fitting ASCII logs. Users can pin wrapLines for an exact budget.
   const effective = Math.max(8, Math.floor(charsPerLine * 0.75));
-  const needed = Math.min(100, Math.ceil(maxChars / effective) + 1);
+  // Size the row from the longest line actually present (bytes as a conservative
+  // column count) instead of maxLineDisplayChars, which made short-line files
+  // look like a ladder with huge blank gaps.
+  const maxCols = Math.max(1, maxLineBytes > 0 ? maxLineBytes : maxChars);
+  const needed = Math.min(100, Math.ceil(maxCols / effective) + 1);
   const lines = wrapLines > 0 ? Math.min(100, wrapLines) : needed;
   return ROW_H * Math.max(1, lines);
 }
@@ -411,8 +425,109 @@ function applyContentWidth(): void {
   }
 }
 
+// ---- natural-height wrap for small files ----
+function updateFullWrapMode(): void {
+  const next = wordWrap && scanDone && totalLines > 0 && totalLines <= WRAP_FULL_LIMIT;
+  if (next !== fullWrap) {
+    if (next) fullPendingTop = firstVisible();
+    fullWrap = next;
+    document.body.classList.toggle('fullwrap', fullWrap);
+    resetCache();
+    if (!fullWrap) {
+      rowsEl.style.position = '';
+      rowsEl.style.transform = '';
+    }
+  }
+  if (fullWrap) {
+    rowsEl.style.position = 'static';
+    rowsEl.style.transform = 'none';
+    spacer.style.height = '0px';
+    if (!fullLinesReady) loadAllLines();
+  }
+}
+
+function loadAllLines(): void {
+  if (!fullWrap || fullLinesReady || fullLoading) return;
+  if (fullNextLine >= totalLines) {
+    fullLinesReady = true;
+    renderFullWrap();
+    return;
+  }
+  fullLoading = true;
+  vscode.postMessage({
+    type: 'reqLines',
+    firstLine: fullNextLine,
+    count: Math.min(500, totalLines - fullNextLine),
+  });
+}
+
+function renderFullWrap(): void {
+  if (!fullWrap || !fullLinesReady) return;
+  const savedScrollTop = scroller.scrollTop;
+  rowEls.clear();
+  rowsEl.textContent = '';
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < totalLines; i++) {
+    const entry = lineCache.get(i);
+    if (!entry) continue;
+    const root = document.createElement('div');
+    root.className = 'row';
+    const ln = document.createElement('span');
+    ln.className = 'ln';
+    const ct = document.createElement('span');
+    ct.className = 'ct';
+    root.append(ln, ct);
+    const r = { root, ln, ct };
+    fillRow(i, r, entry);
+    if (editMode) wireRowEdit(i, r);
+    rowEls.set(i, r);
+    frag.appendChild(root);
+  }
+  rowsEl.appendChild(frag);
+  rowsEl.style.position = 'static';
+  rowsEl.style.transform = 'none';
+  spacer.style.height = '0px';
+  if (fullPendingTop !== null) {
+    const r = rowEls.get(fullPendingTop);
+    scroller.scrollTop = r ? r.root.offsetTop : 0;
+    fullPendingTop = null;
+  } else {
+    scroller.scrollTop = savedScrollTop;
+  }
+  updateToolbar();
+}
+
+function firstVisibleFull(): number {
+  const top = scroller.scrollTop;
+  const kids = rowsEl.children;
+  if (kids.length === 0) return 0;
+  let lo = 0;
+  let hi = kids.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const el = kids[mid] as HTMLElement;
+    if (el.offsetTop <= top) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function scrollToFullLine(line: number): void {
+  const r = rowEls.get(line);
+  if (r) scroller.scrollTop = r.root.offsetTop;
+}
+
 // ---- virtual scroll ----
 function relayout(): void {
+  if (fullWrap) {
+    spacer.style.height = '0px';
+    return;
+  }
   spacerH = spacerHeight(totalLines, rowH, SPACER_MAX);
   spacer.style.height = `${spacerH}px`;
   render();
@@ -420,6 +535,7 @@ function relayout(): void {
 
 let rafPending = false;
 scroller.addEventListener('scroll', () => {
+  if (fullWrap) return; // natural flow: the browser already scrolled the rows
   if (rafPending) return;
   rafPending = true;
   requestAnimationFrame(() => {
@@ -441,6 +557,7 @@ window.addEventListener('resize', () => {
 });
 
 function firstVisible(): number {
+  if (fullWrap) return firstVisibleFull();
   return scrollToLine(scroller.scrollTop, totalLines, spacerH, rowH, scroller.clientHeight);
 }
 
@@ -453,6 +570,10 @@ function render(): void {
     for (const [, r] of rowEls) r.root.remove();
     rowEls.clear();
     resetContentWidth();
+    return;
+  }
+  if (fullWrap) {
+    if (!fullLinesReady) loadAllLines();
     return;
   }
   const first = firstVisible();
@@ -793,11 +914,16 @@ function updateToolbar(): void {
 function resetCache(): void {
   // A config/reload that tears down the rows must not silently drop an edit.
   if (editingLine >= 0) commitEdit();
+  // Natural-flow wrap rebuilds the whole DOM: keep the current top line.
+  if (fullWrap && fullPendingTop === null) fullPendingTop = firstVisible();
   lineCache.clear();
   tokenCache.clear();
   for (const [, r] of rowEls) r.root.remove();
   rowEls.clear();
   editingLine = -1;
+  fullLinesReady = false;
+  fullNextLine = 0;
+  fullLoading = false;
   // A reload/config clears the cache but the viewport key is unchanged; without
   // resetting it render() would think a request is still in flight and never
   // refetch the visible rows.
@@ -828,6 +954,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       totalLines = m.totalLines;
       scanDone = m.scanDone;
       maxChars = m.maxLineDisplayChars;
+      maxLineBytes = m.maxLineBytes ?? 0;
       editMode = m.editMode;
       dirtyFlag = m.dirty;
       searchPct = -1;
@@ -835,7 +962,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       applyStrings();
       applyRowMetrics();
       resetContentWidth();
-      relayout();
+      updateFullWrapMode();
+      if (!fullWrap) relayout();
       break;
     case 'config': {
       const top = firstVisible(); // old rowH/spacerH — the line the user is looking at
@@ -849,6 +977,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       applyRowMetrics();
       resetCache();
       applyStrings();
+      updateFullWrapMode();
+      if (fullWrap) break;
       if (rowH !== prevRowH) {
         relayout();
         scroller.scrollTop = lineToScroll(top, totalLines, spacerH, rowH, scroller.clientHeight);
@@ -865,17 +995,51 @@ window.addEventListener('message', (ev: MessageEvent) => {
       for (let i = 0; i < m.lines.length; i++) {
         lineCache.set(m.firstLine + i, { text: m.lines[i], total: m.totals[i], offset: m.offsets[i] });
       }
+      if (fullWrap) {
+        if (m.firstLine === fullNextLine) {
+          fullLoading = false;
+          fullNextLine = m.firstLine + m.lines.length;
+        }
+        if (fullNextLine < totalLines) loadAllLines();
+        else {
+          fullLinesReady = true;
+          renderFullWrap();
+        }
+        updateToolbar();
+        break;
+      }
       if (lineCache.size > CACHE_LIMIT) resetCache();
-      render();
+      updateFullWrapMode();
+      if (!fullWrap) {
+        render();
+        updateToolbar();
+      }
+      break;
+    }
+    case 'scanProgress': {
+      const prevMax = maxLineBytes;
+      maxLineBytes = m.maxLineBytes ?? maxLineBytes;
+      totalLines = m.totalLines;
+      indexPct = m.totalBytes > 0 ? Math.floor((m.bytesDone / m.totalBytes) * 100) : 0;
+      // The scan discovers the real longest line; shrink the auto wrap row as
+      // soon as a meaningful sample exists instead of keeping the maxChars cap.
+      const grow =
+        wordWrap &&
+        wrapLines === 0 &&
+        maxLineBytes > 0 &&
+        (prevMax === 0 || maxLineBytes > prevMax * 1.15);
+      if (grow) {
+        const top = firstVisible();
+        applyRowMetrics();
+        relayout();
+        scroller.scrollTop = lineToScroll(top, totalLines, spacerH, rowH, scroller.clientHeight);
+        render();
+      } else {
+        relayout();
+      }
       updateToolbar();
       break;
     }
-    case 'scanProgress':
-      totalLines = m.totalLines;
-      indexPct = m.totalBytes > 0 ? Math.floor((m.bytesDone / m.totalBytes) * 100) : 0;
-      updateToolbar();
-      relayout();
-      break;
     case 'searchProgress':
       searchPct = m.totalBytes > 0 ? Math.floor((m.bytesDone / m.totalBytes) * 100) : 0;
       updateToolbar();
@@ -888,18 +1052,38 @@ window.addEventListener('message', (ev: MessageEvent) => {
       searchFinished = true;
       pendingMark = null;
       updateToolbar();
-      render();
+      if (fullWrap) renderFullWrap();
+      else render();
       break;
-    case 'gotoOffset':
+    case 'gotoOffset': {
+      const oldLine = pendingMark?.line;
       curHit = m.index;
       pendingMark = { line: m.line, start: m.charStart, end: m.charEnd };
+      if (fullWrap) {
+        if (fullLinesReady) {
+          if (oldLine !== undefined && oldLine !== m.line) {
+            const r = rowEls.get(oldLine);
+            if (r) fillRow(oldLine, r, lineCache.get(oldLine));
+          }
+          const r = rowEls.get(m.line);
+          if (r) fillRow(m.line, r, lineCache.get(m.line));
+          scrollToFullLine(m.line);
+        }
+        updateToolbar();
+        break;
+      }
       scroller.scrollTop = lineToScroll(m.line, totalLines, spacerH, rowH, scroller.clientHeight);
       vscode.postMessage({ type: 'reqLinesAtOffset', offset: m.offset, count: 60 });
       updateToolbar();
       break;
+    }
     case 'gotoLine':
       closeDialog();
       pendingMark = null;
+      if (fullWrap) {
+        if (fullLinesReady) scrollToFullLine(m.line);
+        break;
+      }
       scroller.scrollTop = lineToScroll(m.line, totalLines, spacerH, rowH, scroller.clientHeight);
       render();
       break;
@@ -912,7 +1096,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
         commitEdit();
       }
       updateToolbar();
-      render();
+      if (fullWrap) renderFullWrap();
+      else render();
       break;
     case 'dirty':
       dirtyFlag = m.dirty;
@@ -922,7 +1107,12 @@ window.addEventListener('message', (ev: MessageEvent) => {
       const prev = lineCache.get(m.line);
       lineCache.set(m.line, { text: m.text, total: m.total, offset: prev?.offset ?? 0 });
       tokenCache.delete(m.line);
-      render();
+      if (fullWrap) {
+        const r = rowEls.get(m.line);
+        if (r) fillRow(m.line, r, lineCache.get(m.line));
+      } else {
+        render();
+      }
       break;
     }
     case 'saveDone':
@@ -947,16 +1137,24 @@ window.addEventListener('message', (ev: MessageEvent) => {
       wrapLines = m.wrapLines ?? 0;
       totalLines = m.totalLines;
       scanDone = m.scanDone;
+      maxLineBytes = m.maxLineBytes ?? 0;
       pendingMark = null;
       curHit = -1;
       hits = [];
       hitsTruncated = false;
       searchFinished = false;
+      const top = firstVisible();
       applyRowMetrics();
       resetContentWidth();
       resetCache();
       applyStrings();
-      relayout();
+      updateFullWrapMode();
+      if (fullWrap) {
+        fullPendingTop = top;
+        loadAllLines();
+      } else {
+        relayout();
+      }
       break;
     case 'toast':
       showToast(m.text, m.kind);

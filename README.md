@@ -39,10 +39,10 @@ and data dumps.
   numbers stay pinned to the left while you scroll sideways.
 - **Word wrap (default on)** — toolbar **Wrap** toggle or
   `viewbigfile.wordWrap`; turn it off to switch to the horizontal scrollbar.
-  Wrap mode trades scanning density for readability by using a fixed row
-  height sized from the viewport and `maxLineDisplayChars`; pin the visual-line
-  budget with `viewbigfile.wrapLines` if the automatic estimate is too small
-  or too large.
+  Files up to **10,000 lines** render every line at its natural height (each
+  long line wraps, short lines stay compact — no blank gaps). Larger files keep
+  a fixed row height so virtual scrolling still works; size it with
+  `viewbigfile.wrapLines` (`0` = derive from the longest line in the file).
 - **Line editing, opt-in** — the viewer is read-only until you explicitly
   enable editing (with a confirmation). Editing replaces whole lines; Save
   (Ctrl+S) patches same-length lines in place and rewrites the file when any
@@ -70,9 +70,10 @@ and data dumps.
 - `viewbigfile.wordWrap` (default `true`) — wrap long lines instead of using
   the horizontal scrollbar. The toolbar **Wrap** button toggles the same mode
   for the current panel; turn it off to get the horizontal scrollbar.
-- `viewbigfile.wrapLines` (default `0`) — visual lines per wrapped row:
-  `0` = auto (derive from viewport width and `maxLineDisplayChars`), `1`–`100`
-  = fixed cap. Only used when `wordWrap` is on.
+- `viewbigfile.wrapLines` (default `0`) — visual lines per wrapped row for
+  files above 10,000 lines: `0` = derive from the longest line in the file,
+  `1`–`100` = fixed cap. Files up to 10,000 lines use natural heights and
+  ignore this setting.
 
 ## Performance (measured)
 
@@ -137,7 +138,7 @@ npm run compile
 npm test                    # unit + smoke tests (no VSCode needed)
 npm run test:integration    # real VSCode host via @vscode/test-electron
 npx vsce package --allow-missing-repository
-code --install-extension viewbigfile-0.2.2.vsix --force
+code --install-extension viewbigfile-0.2.3.vsix --force
 ```
 
 ## Support

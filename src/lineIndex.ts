@@ -68,6 +68,8 @@ export interface ScanProgress {
   bytesDone: number;
   totalBytes: number;
   lines: number;
+  /** Longest line content seen so far, in bytes (conservative visual columns). */
+  maxLineBytes: number;
 }
 
 const SCAN_CHUNK = 8 * 1024 * 1024;
@@ -93,6 +95,8 @@ export class LineIndexer {
   private completedLines = 0;
   private scannedBytes: number;
   private progressCb?: (p: ScanProgress) => void;
+  /** Longest line content in bytes (used to size wrap-mode rows). */
+  private maxContentBytes = 0;
   /** Set by cancel(): an abandoned scanner stops at the next chunk boundary. */
   private cancelled = false;
 
@@ -114,6 +118,11 @@ export class LineIndexer {
     if (this.scanDoneFlag) return this.totalExact;
     const seen = this.completedLines + (this.scannedBytes < this.reader.size && this.dataStart < this.reader.size ? 1 : 0);
     return Math.max(seen, Math.ceil(this.reader.size / 100));
+  }
+
+  /** Longest line content seen so far (bytes); 0 until content is scanned. */
+  get maxLineBytes(): number {
+    return this.maxContentBytes;
   }
 
   /** Kicks the background scan if not started; returns its completion promise. */
@@ -373,6 +382,7 @@ export class LineIndexer {
     let pendingCR = false;
     let lineNo = 0;
     let lineStart = this.dataStart;
+    let contentStart = this.dataStart;
     while (pos < this.reader.size) {
       if (this.cancelled) return; // abandoned indexer — leave scanDone false
       let len = Math.min(SCAN_CHUNK, this.reader.size - pos);
@@ -388,6 +398,7 @@ export class LineIndexer {
             // CRLF: the \n completes the terminator — the next line starts
             // AFTER it, and a deferred sample must use that corrected start
             lineStart = abs + step;
+            contentStart = abs + step;
             this.maybeSample(lineNo, lineStart);
             continue;
           }
@@ -396,12 +407,16 @@ export class LineIndexer {
           // fall through: cu starts the next line and is processed below
         }
         if (cu === 0x0a) {
+          this.noteLineLength(abs - contentStart);
           lineNo++;
           lineStart = abs + step;
+          contentStart = abs + step;
           this.maybeSample(lineNo, lineStart);
         } else if (cu === 0x0d) {
+          this.noteLineLength(abs - contentStart);
           lineNo++;
           lineStart = abs + step; // provisional — corrected when a \n follows
+          contentStart = abs + step;
           pendingCR = true; // sample deferred until the terminator resolves
         }
       }
@@ -412,15 +427,23 @@ export class LineIndexer {
         bytesDone: pos - this.dataStart,
         totalBytes: Math.max(1, this.reader.size - this.dataStart),
         lines: lineNo,
+        maxLineBytes: this.maxContentBytes,
       });
     }
     if (pendingCR) {
       this.maybeSample(lineNo, lineStart); // \r at EOF: start is final
     }
-    if (this.dataStart < this.reader.size && lineStart < this.reader.size) lineNo++;
+    if (this.dataStart < this.reader.size && lineStart < this.reader.size) {
+      this.noteLineLength(this.reader.size - contentStart);
+      lineNo++;
+    }
     this.totalExact = lineNo;
     this.completedLines = lineNo;
     this.scanDoneFlag = true;
+  }
+
+  private noteLineLength(bytes: number): void {
+    if (bytes > this.maxContentBytes) this.maxContentBytes = bytes;
   }
 
   /** Appends a sample when `lineNo` is a sample boundary (line start final). */

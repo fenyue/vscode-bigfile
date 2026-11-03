@@ -317,3 +317,26 @@ test('updateEncoding: only the same terminator byte grid is accepted', async () 
     fs.rmSync(path.dirname(file), { recursive: true, force: true });
   }
 });
+
+test('maxLineBytes tracks the longest line across LF / CRLF / lone CR', async () => {
+  const { indexer, reader, file } = await makeIndex(Buffer.from('a\r\nbb\rccc\ndddd\n'));
+  try {
+    assert.equal(indexer.totalLines, 4);
+    assert.equal(indexer.maxLineBytes, 4, 'dddd is the longest content line');
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('maxLineBytes counts UTF-16 content bytes (2 per code unit)', async () => {
+  const content = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('ab\ncdef\n', 'utf16le')]);
+  const { indexer, reader, file } = await makeIndex(content, { encoding: 'utf16le' });
+  try {
+    assert.equal(indexer.totalLines, 2);
+    assert.equal(indexer.maxLineBytes, 8, 'cdef is four UTF-16 code units');
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});

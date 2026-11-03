@@ -99,6 +99,9 @@ body { display: flex; flex-direction: column;
   background: var(--vscode-button-secondaryBackground, #3a3d41); }
 #toolbar button.dirty { outline: 2px solid var(--vscode-editorWarning-foreground, #cca700); }
 #toolbar button.on { outline: 2px solid var(--vscode-button-background, #0e639c); }
+#toolbar button.wrap.on { outline: none; font-weight: 600;
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff); }
 #toolbar .count { min-width: 70px; }
 #toolbar select { color: var(--vscode-dropdown-foreground, inherit);
   background: var(--vscode-dropdown-background, #3c3c3c);
@@ -117,6 +120,12 @@ body { display: flex; flex-direction: column;
   color: var(--vscode-editorLineNumber-foreground, #888); user-select: none; }
 .row .ct { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: pre; tab-size: var(--tab-size, 4); }
 body.wrap .row .ct { white-space: pre-wrap; overflow-wrap: anywhere; height: 100%; }
+/* Small-file wrap: natural row heights in normal flow (no huge blank gaps). */
+body.fullwrap #rows { position: static; }
+body.fullwrap #spacer { height: 0 !important; }
+body.fullwrap .row { position: relative; left: auto; right: auto; top: auto !important;
+  height: auto; min-height: 18px; }
+body.fullwrap .row .ct { height: auto; }
 .row.has-hit .ct { background: var(--vscode-editor-findMatchBackground, rgba(234,179,8,.37)); }
 .row mark { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234,179,8,.55));
   color: inherit; }
@@ -339,7 +348,14 @@ export class BigFileViewerPanel {
     // An old indexer may still be draining after an encoding switch; never let
     // its progress overwrite the live indexer's numbers.
     if (this.disposed || source !== this.indexer) return;
-    this.post({ type: 'scanProgress', bytesDone: p.bytesDone, totalBytes: p.totalBytes, lines: p.lines, totalLines: this.indexer.totalLines });
+    this.post({
+      type: 'scanProgress',
+      bytesDone: p.bytesDone,
+      totalBytes: p.totalBytes,
+      lines: p.lines,
+      totalLines: this.indexer.totalLines,
+      maxLineBytes: p.maxLineBytes,
+    });
   }
 
   private buildHtml(): void {
@@ -466,6 +482,7 @@ export class BigFileViewerPanel {
       totalLines: this.indexer.totalLines,
       scanDone: this.indexer.scanDone,
       maxLineDisplayChars: Math.floor(this.config.maxLineDisplayChars),
+      maxLineBytes: this.indexer.maxLineBytes,
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
@@ -486,6 +503,7 @@ export class BigFileViewerPanel {
       encodingOptions: encodingOptions(this.S.auto),
       totalLines: this.indexer.totalLines,
       scanDone: this.indexer.scanDone,
+      maxLineBytes: this.indexer.maxLineBytes,
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
