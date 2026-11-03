@@ -2,6 +2,12 @@
 
 ## 0.1.0 — 2026-11-03
 
+### Performance (measured: 1 GiB text, 8.46 M lines, local NVMe)
+
+- Open to first paint <5 ms (positioned read, nothing is fully loaded);
+  background full line index ~3.0 s; 100 random 60-line windows ~82 ms;
+  rare-token whole-file search ~0.52 s.
+
 ### Added
 
 - Initial release: open multi-gigabyte text/log files with positioned reads,

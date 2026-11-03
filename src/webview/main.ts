@@ -63,6 +63,7 @@ let hits: SearchHitJson[] = [];
 let hitsTruncated = false;
 let curHit = -1;
 let searchPct = -1;
+let indexPct = 0; // background line-index progress (shown until scanDone)
 let pendingMark: { line: number; start: number; end: number } | null = null;
 let editingLine = -1;
 let inflightKey = '';
@@ -385,7 +386,7 @@ function updateToolbar(): void {
   saveBtn.classList.toggle('dirty', dirtyFlag);
   editBtn.classList.toggle('on', editMode);
   const parts: string[] = [fmtSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), encoding.toUpperCase()];
-  if (!scanDone) parts.push(STR.indexingFmt.replace('{p}', '0'));
+  if (!scanDone) parts.push(STR.indexingFmt.replace('{p}', String(indexPct)));
   if (searchPct >= 0) parts.push(STR.searchingFmt.replace('{p}', String(searchPct)));
   if (editMode) {
     parts.push(STR.editing);
@@ -446,6 +447,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
     }
     case 'scanProgress':
       totalLines = m.totalLines;
+      indexPct = m.totalBytes > 0 ? Math.floor((m.bytesDone / m.totalBytes) * 100) : 0;
       updateToolbar();
       relayout();
       break;
