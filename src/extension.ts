@@ -18,7 +18,7 @@ export function activate(context: vscode.ExtensionContext): void {
       maxLineDisplayChars: Math.max(16, Math.floor(Number(cfg.get('maxLineDisplayChars', 2000)) || 2000)),
       encoding: String(cfg.get('encoding', 'auto')),
       syntaxHighlight: cfg.get<boolean>('syntaxHighlight', true) !== false,
-      wordWrap: cfg.get<boolean>('wordWrap', false) === true,
+      wordWrap: cfg.get<boolean>('wordWrap', true) !== false,
       wrapLines: Math.max(0, Math.min(100, Math.floor(Number(cfg.get('wrapLines', 0)) || 0))),
     };
   };

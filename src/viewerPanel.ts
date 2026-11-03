@@ -115,7 +115,7 @@ body { display: flex; flex-direction: column;
   position: sticky; left: 0; z-index: 1;
   background: var(--vscode-editor-background);
   color: var(--vscode-editorLineNumber-foreground, #888); user-select: none; }
-.row .ct { flex: 1 1 auto; overflow: hidden; white-space: pre; tab-size: var(--tab-size, 4); }
+.row .ct { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: pre; tab-size: var(--tab-size, 4); }
 body.wrap .row .ct { white-space: pre-wrap; overflow-wrap: anywhere; height: 100%; }
 .row.has-hit .ct { background: var(--vscode-editor-findMatchBackground, rgba(234,179,8,.37)); }
 .row mark { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234,179,8,.55));

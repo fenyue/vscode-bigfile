@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.2 — 2026-11-03
+
+### Fixed
+
+- Wrap mode actually wraps now: the content cell is a flex item, so it needs
+  `min-width: 0` to shrink to the row width — without it the cell expanded to
+  the unbroken line width and the text stayed on one line.
+
+### Changed
+
+- `viewbigfile.wordWrap` defaults to `true`; the toolbar **Wrap** button turns
+  wrap off and restores the horizontal scrollbar.
+
 ## 0.2.1 — 2026-11-03
 
 ### Added
