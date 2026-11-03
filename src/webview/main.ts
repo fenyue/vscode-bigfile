@@ -14,6 +14,14 @@
  * toolbar only carries mode buttons, the encoding dropdown and the status).
  */
 import { lineToScroll, scrollToLine, spacerHeight } from './scrollMath.js';
+import {
+  DEFAULT_FONT_PX,
+  accumulateWheel,
+  clampFontPx,
+  nextFontPx,
+  normalizeWheelDelta,
+  unitRowHeight,
+} from './zoom.js';
 import type { Token } from './highlight.js';
 import { highlightLine } from './highlight.js';
 import type {
@@ -78,13 +86,18 @@ let STR: WebviewStrings = {
   encoding: 'Encoding',
   auto: 'Auto',
   wrap: 'Wrap',
+  selectAllWarn: 'Virtualized view: Ctrl+A selects rendered lines only',
 };
 
 let totalLines = 0;
 let scanDone = false;
 let spacerH = ROW_H;
-/** Visual row height: ROW_H normally, ROW_H * visual-lines in wrap mode. */
+/** Visual row height: unitRowH normally, unitRowH * visual-lines in wrap mode. */
 let rowH = ROW_H;
+/** Explicit zoom in px; 0 = follow the theme's editor font size. */
+let userFontPx = 0;
+/** Height of one visual line at the current zoom — set by applyRowMetrics(). */
+let unitRowH = ROW_H;
 let wordWrap = false;
 let wrapLines = 0; // 0 = auto (derived from viewport + maxChars)
 let contentWidth = 0; // horizontal scroll width (non-wrap mode)
@@ -336,6 +349,15 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (editingLine >= 0) return; // row editor handles its own Esc
     if (dialogLayer.classList.contains('open')) closeDialog();
+    return;
+  }
+  // Virtualized view: Ctrl+A can only ever select the rendered rows. Warn
+  // instead of blocking — the selection is still the user's to make.
+  if (editingLine < 0 && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+    const t = e.target as HTMLElement | null;
+    // a text field (search / go-to) owns Ctrl+A; its selection is complete
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    showToast(STR.selectAllWarn, 'warn');
   }
 });
 
@@ -371,7 +393,7 @@ function measureCharWidth(): number {
 
 /** Wrap mode needs a fixed row height; derive the visual-line cap from the viewport. */
 function computeRowH(): number {
-  if (!wordWrap) return ROW_H;
+  if (!wordWrap) return unitRowH;
   const avail = Math.max(120, (scroller.clientWidth || 800) - 80);
   const charsPerLine = Math.max(10, Math.floor(avail / measureCharWidth()));
   // Wide CJK glyphs halve the effective count; 0.75 keeps the cap honest while
@@ -383,13 +405,101 @@ function computeRowH(): number {
   const maxCols = Math.max(1, maxLineBytes > 0 ? maxLineBytes : maxChars);
   const needed = Math.min(100, Math.ceil(maxCols / effective) + 1);
   const lines = wrapLines > 0 ? Math.min(100, wrapLines) : needed;
-  return ROW_H * Math.max(1, lines);
+  return unitRowH * Math.max(1, lines);
 }
 
+/** Theme font size — only valid while userFontPx === 0 (an inline style shadows it). */
+function themeFontPx(): number {
+  const px = parseFloat(getComputedStyle(document.body).fontSize);
+  return Number.isFinite(px) && px > 0 ? px : DEFAULT_FONT_PX;
+}
+
+/** Effective font size: the user's zoom, or the theme's editor font size. */
+function currentFontPx(): number {
+  return userFontPx > 0 ? userFontPx : themeFontPx();
+}
+
+/**
+ * Single writer of the row metrics. --row-h is the virtual row box (multiplied
+ * by visual lines in wrap mode); --unit-row-h is one visual line and drives
+ * line-height. Keeping them separate stops wrap rows from spacing their own
+ * wrapped lines by the multi-line row height.
+ */
 function applyRowMetrics(): void {
+  unitRowH = unitRowHeight(currentFontPx());
+  document.documentElement.style.setProperty('--unit-row-h', `${unitRowH}px`);
   rowH = computeRowH();
   document.documentElement.style.setProperty('--row-h', `${rowH}px`);
   document.body.classList.toggle('wrap', wordWrap);
+}
+
+const FONT_PERSIST_MS = 400;
+let fontPersistTimer = 0;
+
+function cancelFontPersist(): void {
+  window.clearTimeout(fontPersistTimer);
+  fontPersistTimer = 0;
+}
+
+/** Wheel zoom is continuous: persist once the user stops, never per event. */
+function scheduleFontPersist(): void {
+  cancelFontPersist();
+  fontPersistTimer = window.setTimeout(() => {
+    vscode.postMessage({ type: 'setFontSize', size: userFontPx });
+  }, FONT_PERSIST_MS);
+}
+
+/** Discrete zoom (keyboard step / reset) is final on arrival — no debounce. */
+function persistFontNow(): void {
+  cancelFontPersist();
+  vscode.postMessage({ type: 'setFontSize', size: userFontPx });
+}
+
+interface FontAnchor {
+  line: number;
+  /** px from the top of `line` to the pointer. */
+  offset: number;
+  /** Pointer position inside the scroll container — kept fixed on screen. */
+  cursorY: number;
+}
+
+/** Anchor under the pointer; undefined when the file is not indexed yet. */
+function fontAnchorAt(clientY: number): FontAnchor | undefined {
+  if (totalLines <= 0) return undefined;
+  const rect = scroller.getBoundingClientRect();
+  const cursorY = clientY - rect.top;
+  const contentY = cursorY + scroller.scrollTop;
+  const line = scrollToLine(contentY, totalLines, spacerH, rowH, scroller.clientHeight);
+  const offset = contentY - lineToScroll(line, totalLines, spacerH, rowH, scroller.clientHeight);
+  return { line, offset, cursorY };
+}
+
+/**
+ * Apply a zoom level without losing the reader's place. Same order as the
+ * resize handler (record → rebuild metrics → relayout → restore → paint):
+ * a wheel zoom keeps the line under the cursor, a keyboard zoom keeps the top
+ * line, and natural-flow wrap (fullWrap) can only preserve a scroll ratio.
+ */
+function applyFontSize(size: number, anchor?: FontAnchor): void {
+  const prevUnit = unitRowH;
+  const prevTop = scroller.scrollTop;
+  const top = firstVisible();
+  userFontPx = size > 0 ? clampFontPx(size) : 0;
+  document.body.style.fontSize = userFontPx > 0 ? `${userFontPx}px` : '';
+  applyRowMetrics();
+  resetContentWidth();
+  relayout();
+  if (fullWrap) {
+    scroller.scrollTop = Math.round(prevTop * (prevUnit > 0 ? unitRowH / prevUnit : 1));
+  } else if (anchor) {
+    scroller.scrollTop = Math.max(
+      0,
+      lineToScroll(anchor.line, totalLines, spacerH, rowH, scroller.clientHeight) + anchor.offset - anchor.cursorY,
+    );
+  } else {
+    scroller.scrollTop = lineToScroll(top, totalLines, spacerH, rowH, scroller.clientHeight);
+  }
+  render();
 }
 
 function resetContentWidth(): void {
@@ -542,6 +652,46 @@ scroller.addEventListener('scroll', () => {
     rafPending = false;
     render();
   });
+});
+
+// Ctrl+wheel / trackpad pinch zooms the row font. preventDefault() must run
+// for every ctrl-wheel event (otherwise Chromium page-zooms the whole webview),
+// so the listener cannot be passive. The zoom is anchored at the line under
+// the pointer.
+let wheelAccum = 0;
+scroller.addEventListener(
+  'wheel',
+  (e: WheelEvent) => {
+    if (!e.ctrlKey && !e.metaKey) return; // plain wheel keeps scrolling
+    e.preventDefault();
+    const delta = normalizeWheelDelta(e.deltaY, e.deltaMode, unitRowH, scroller.clientHeight);
+    const r = accumulateWheel(wheelAccum, delta);
+    wheelAccum = r.accum;
+    if (r.step === 0) return; // below the touchpad-jitter threshold
+    applyFontSize(nextFontPx(currentFontPx(), r.step), fullWrap ? undefined : fontAnchorAt(e.clientY));
+    scheduleFontPersist();
+  },
+  { passive: false },
+);
+
+// A scrollable div only receives arrows / PageUp / PageDown / Home / End while
+// focused; click-to-focus is what makes the viewer keyboard-scrollable.
+scroller.addEventListener('mousedown', () => scroller.focus());
+
+scroller.addEventListener('keydown', (e: KeyboardEvent) => {
+  if (e.key !== 'Home' && e.key !== 'End') return; // arrows/Page keys: native scroll
+  // fail-closed: the row editor owns the keyboard while editing, and a file
+  // that is not indexed yet has no meaningful last line — leave both to the
+  // browser instead of jumping into undefined territory.
+  if (editingLine >= 0 || totalLines <= 0) return;
+  e.preventDefault();
+  const line = e.key === 'Home' ? 0 : totalLines - 1;
+  if (fullWrap) {
+    if (fullLinesReady) scrollToFullLine(line);
+    return;
+  }
+  scroller.scrollTop = lineToScroll(line, totalLines, spacerH, rowH, scroller.clientHeight);
+  render();
 });
 
 window.addEventListener('resize', () => {
@@ -964,6 +1114,18 @@ window.addEventListener('message', (ev: MessageEvent) => {
       resetContentWidth();
       updateFullWrapMode();
       if (!fullWrap) relayout();
+      applyFontSize(m.fontSize); // persisted zoom lands before the first paint
+      break;
+    case 'fontSize':
+      // Host-driven (keyboard zoom or another panel): authoritative, so drop a
+      // pending wheel debounce instead of writing a stale size back.
+      cancelFontPersist();
+      applyFontSize(m.size);
+      break;
+    case 'fontSizeStep':
+      // Relative step: only the webview knows the theme font size baseline.
+      applyFontSize(nextFontPx(currentFontPx(), m.dir));
+      persistFontNow();
       break;
     case 'config': {
       const top = firstVisible(); // old rowH/spacerH — the line the user is looking at

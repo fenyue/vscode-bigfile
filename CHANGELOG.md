@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.4 — 2026-11-04
+
+### 新增
+
+- **Ctrl + 滚轮 / 触控板捏合缩放字号**：以光标所在行为锚点，缩放后不跳行。
+  滚轮增量先按 `deltaMode` 归一为像素，再累积到 40 px 阈值才步进 1 px，
+  触控板误触不会让字号乱跳；字号范围 8–40 px。
+- **`Ctrl+=` / `Ctrl+-` / `Ctrl+0`**：放大 / 缩小 / 重置（重置 = 跟随主题编辑器字号）。
+  只作用于查看器的行字号，不改工作台 `window.zoomLevel`；快捷键以
+  `viewbigfileViewerFocused` 为条件注册，离开本视图即失效。
+- **字号持久化**：缩放值写入 user 级 globalState（`viewbigfile.fontSize`），
+  重开标签页或重启 VSCode 后保留；多个查看器标签之间同步。
+- **键盘滚动**：内容区可点击聚焦（`#scroller tabindex="0"` + `:focus-visible` 焦点描边），
+  方向键 / `PageUp` / `PageDown` 交原生滚动，`Home` / `End` 直接跳到首行 / 末行
+  （包括 capped spacer 的超大文件）。
+- **`Ctrl+A` 显式提示**：虚拟滚动下只能选中已渲染的可见行，此时弹出提示，
+  不再静默产生不完整的复制内容。
+
+### 修复
+
+- 行高与字号同源：`.row` 的 `height` / `line-height` 与 fullwrap 的 `min-height`
+  改为由 `applyRowMetrics()` 写入的 CSS 变量（`--row-h` / `--unit-row-h`），
+  放大字号不再裁切文本，虚拟滚动映射也不会与视觉行高脱钩。
+
 ## 0.2.3 — 2026-11-04
 
 ### Fixed

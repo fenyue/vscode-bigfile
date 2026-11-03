@@ -78,6 +78,7 @@ const en: BigFileStrings = {
   encoding: 'Encoding',
   auto: 'Auto',
   wrap: 'Wrap',
+  selectAllWarn: 'Virtualized view: Ctrl+A selects rendered lines only',
 };
 
 const zh: BigFileStrings = {
@@ -129,6 +130,7 @@ const zh: BigFileStrings = {
   encoding: '编码',
   auto: '自动',
   wrap: '自动换行',
+  selectAllWarn: '大文件模式：Ctrl+A 只能选中已渲染的可见行',
 };
 
 export function loadStrings(language: string): BigFileStrings {
@@ -165,5 +167,6 @@ export function webviewStrings(s: BigFileStrings): WebviewStrings {
     encoding: s.encoding,
     auto: s.auto,
     wrap: s.wrap,
+    selectAllWarn: s.selectAllWarn,
   };
 }

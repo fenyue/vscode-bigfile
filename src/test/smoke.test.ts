@@ -1,6 +1,6 @@
 /**
  * Activation smoke test: loads the compiled extension with a stubbed 'vscode'
- * module and verifies the wiring — all 7 commands, the document-open
+ * module and verifies the wiring — all 10 commands, the document-open
  * subscription, the big-file prompt (incl. uri dedup) and panel creation with
  * a nonce-CSP webview. No real VSCode needed; runs under plain node:test.
  */
@@ -123,8 +123,17 @@ function installVscodeStub(): Record<string, unknown> {
 }
 
 const stub = installVscodeStub();
+type StubGlobalState = {
+  get<T>(key: string, def: T): T;
+  update(key: string, value: unknown): Promise<void>;
+};
+
 const ext = require('../extension.js') as {
-  activate(ctx: { subscriptions: { push(d: unknown): void }[]; extensionPath: string }): void;
+  activate(ctx: {
+    subscriptions: { push(d: unknown): void }[];
+    extensionPath: string;
+    globalState: StubGlobalState;
+  }): void;
   deactivate(): void;
 };
 
@@ -136,14 +145,25 @@ const COMMAND_IDS = [
   'viewbigfile.searchNext',
   'viewbigfile.searchPrev',
   'viewbigfile.gotoLine',
+  'viewbigfile.zoomIn',
+  'viewbigfile.zoomOut',
+  'viewbigfile.zoomReset',
 ];
 
-const mkCtx = (): { subscriptions: { push(d: unknown): void }[]; extensionPath: string } => ({
+const mkCtx = (): {
+  subscriptions: { push(d: unknown): void }[];
+  extensionPath: string;
+  globalState: StubGlobalState;
+} => ({
   subscriptions: [],
   extensionPath: __dirname,
+  globalState: {
+    get: <T>(_key: string, def: T): T => def,
+    update: async () => undefined,
+  },
 });
 
-test('activate registers all 7 viewbigfile commands and subscribes to document opens', () => {
+test('activate registers all 10 viewbigfile commands and subscribes to document opens', () => {
   ext.activate(mkCtx());
   const calls = stub.__calls as { commands: string[]; docOpenHandler?: (doc: { uri: { scheme: string; fsPath: string } }) => void };
   const unique = [...new Set(calls.commands)];

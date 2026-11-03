@@ -2,7 +2,7 @@
   "name": "viewbigfile",
   "displayName": "Big File Viewer",
   "description": "Open huge text/log files (4 GB+) instantly: chunked reads, virtualized scrolling, background line index, streaming search and safe line editing.",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "publisher": "fenyue",
   "repository": {
     "type": "git",
@@ -58,6 +58,18 @@
       {
         "command": "viewbigfile.gotoLine",
         "title": "%viewbigfile.command.gotoLine.title%"
+      },
+      {
+        "command": "viewbigfile.zoomIn",
+        "title": "%viewbigfile.command.zoomIn.title%"
+      },
+      {
+        "command": "viewbigfile.zoomOut",
+        "title": "%viewbigfile.command.zoomOut.title%"
+      },
+      {
+        "command": "viewbigfile.zoomReset",
+        "title": "%viewbigfile.command.zoomReset.title%"
       }
     ],
     "keybindings": [
@@ -85,6 +97,31 @@
         "command": "viewbigfile.save",
         "key": "ctrl+s",
         "when": "viewbigfileViewerFocused && viewbigfileEditable"
+      },
+      {
+        "command": "viewbigfile.zoomIn",
+        "key": "ctrl+=",
+        "when": "viewbigfileViewerFocused"
+      },
+      {
+        "command": "viewbigfile.zoomIn",
+        "key": "ctrl+shift+=",
+        "when": "viewbigfileViewerFocused"
+      },
+      {
+        "command": "viewbigfile.zoomOut",
+        "key": "ctrl+-",
+        "when": "viewbigfileViewerFocused"
+      },
+      {
+        "command": "viewbigfile.zoomOut",
+        "key": "ctrl+shift+-",
+        "when": "viewbigfileViewerFocused"
+      },
+      {
+        "command": "viewbigfile.zoomReset",
+        "key": "ctrl+0",
+        "when": "viewbigfileViewerFocused"
       }
     ],
     "menus": {

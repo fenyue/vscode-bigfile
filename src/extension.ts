@@ -60,6 +60,17 @@ export function activate(context: vscode.ExtensionContext): void {
       // float over the whole window and lose the panel context).
       activeViewerPanel()?.focusGoto();
     }),
+    // Zoom lives in the viewer: a webview cannot intercept Ctrl+= (the key is
+    // forwarded to the workbench as a keybinding), so the host owns the keys.
+    vscode.commands.registerCommand('viewbigfile.zoomIn', () => {
+      activeViewerPanel()?.zoomBy(1);
+    }),
+    vscode.commands.registerCommand('viewbigfile.zoomOut', () => {
+      activeViewerPanel()?.zoomBy(-1);
+    }),
+    vscode.commands.registerCommand('viewbigfile.zoomReset', () => {
+      activeViewerPanel()?.zoomBy(0);
+    }),
   );
 
   // Offer the viewer when a huge text document gets opened in the built-in

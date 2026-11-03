@@ -28,6 +28,7 @@ import {
   scanCompatible,
 } from './encoding.js';
 import { detectLanguage } from './webview/highlight.js';
+import { MAX_FONT_PX, MIN_FONT_PX } from './webview/zoom.js';
 import type {
   TextEncoding,
   WebviewToHostMsg,
@@ -56,6 +57,13 @@ interface SearchHit {
 }
 
 const MAX_HITS = 10000;
+/** globalState key: persisted zoom (0 = follow the theme editor font size). */
+const FONT_SIZE_KEY = 'viewbigfile.fontSize';
+
+/** Strict persisted-zoom validation: only 0 (auto) or an integer 8..40. */
+function isValidFontPx(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && (v === 0 || (v >= MIN_FONT_PX && v <= MAX_FONT_PX));
+}
 
 const panels = new Map<string, BigFileViewerPanel>();
 let activePanel: BigFileViewerPanel | undefined;
@@ -109,10 +117,19 @@ body { display: flex; flex-direction: column;
   padding: 2px 4px; }
 #toolbar .status { color: var(--vscode-descriptionForeground, #888); font-size: 11px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46ch; }
-#scroller { flex: 1 1 auto; position: relative; overflow: auto; }
+/* Zoom changes the row font through body.style.fontSize; the chrome keeps the
+   theme font so the toolbar/dialogs never grow with the viewer text. */
+#toolbar, .dialog, .toast { font-size: var(--vscode-editor-font-size, 13px); }
+#scroller { flex: 1 1 auto; position: relative; overflow: auto; outline: none; }
+/* A scroll container needs focus for arrow/PageUp/PageDown; :focus-visible only,
+   so a plain mouse click does not leave a permanent border. */
+#scroller:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: -1px; }
 #spacer { position: absolute; top: 0; left: 0; right: 1px; }
 #rows { position: absolute; top: 0; left: 0; right: 0; }
-.row { position: absolute; left: 0; right: 0; height: var(--row-h, 18px); line-height: 18px;
+/* Two metrics, both written by applyRowMetrics(): --row-h is the full virtual
+   row (× visual lines in wrap mode), --unit-row-h is one visual line at the
+   current zoom. line-height must follow the unit, never the multi-line row. */
+.row { position: absolute; left: 0; right: 0; height: var(--row-h, 18px); line-height: var(--unit-row-h, 18px);
   white-space: pre; display: flex; }
 .row .ln { flex: 0 0 auto; min-width: 56px; padding-right: 10px; text-align: right;
   position: sticky; left: 0; z-index: 1;
@@ -124,7 +141,7 @@ body.wrap .row .ct { white-space: pre-wrap; overflow-wrap: anywhere; height: 100
 body.fullwrap #rows { position: static; }
 body.fullwrap #spacer { height: 0 !important; }
 body.fullwrap .row { position: relative; left: auto; right: auto; top: auto !important;
-  height: auto; min-height: 18px; }
+  height: auto; min-height: var(--unit-row-h, 18px); }
 body.fullwrap .row .ct { height: auto; }
 .row.has-hit .ct { background: var(--vscode-editor-findMatchBackground, rgba(234,179,8,.37)); }
 .row mark { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234,179,8,.55));
@@ -189,6 +206,8 @@ export class BigFileViewerPanel {
   private readonly S: BigFileStrings;
   private readonly disposables: { dispose(): void }[] = [];
   private config: ViewerConfig;
+  /** Persisted zoom: 0 = follow the theme editor font size, else explicit px. */
+  private userFontPx = 0;
 
   private reader!: ChunkReader;
   private indexer!: LineIndexer;
@@ -237,6 +256,8 @@ export class BigFileViewerPanel {
     this.language = detectLanguage(path.basename(uri.fsPath));
     this.tabSize = readEditorTabSize();
     this.S = loadStrings(vscode.env.language);
+    const savedFont = context.globalState.get<number>(FONT_SIZE_KEY, 0);
+    this.userFontPx = isValidFontPx(savedFont) ? savedFont : 0;
     this.readyPromise = new Promise<void>((resolve) => {
       this.resolveReady = resolve;
     });
@@ -377,7 +398,7 @@ export class BigFileViewerPanel {
 </head>
 <body>
 <div id="toolbar"></div>
-<div id="scroller"><div id="spacer"></div><div id="rows"></div></div>
+<div id="scroller" tabindex="0"><div id="spacer"></div><div id="rows"></div></div>
 <div id="dialogLayer"></div>
 <div id="toastLayer"></div>
 <script nonce="${nonce}">${bundle}</script>
@@ -469,6 +490,19 @@ export class BigFileViewerPanel {
       case 'setWordWrap':
         this.setWordWrap(m.enabled === true);
         break;
+      case 'setFontSize': {
+        // fail-closed: a malformed size must never reach globalState
+        if (!isValidFontPx(m.size)) break;
+        this.userFontPx = m.size;
+        void this.context.globalState.update(FONT_SIZE_KEY, m.size);
+        // every open viewer shares the persisted zoom — keep them in sync
+        forEachPanel((p) => {
+          if (p === this) return;
+          p.userFontPx = m.size;
+          p.post({ type: 'fontSize', size: m.size });
+        });
+        break;
+      }
     }
   }
 
@@ -490,6 +524,7 @@ export class BigFileViewerPanel {
       wrapLines: this.wrapLines,
       editMode: this.editEnabled,
       dirty: this.session.dirty,
+      fontSize: this.userFontPx,
       strings: webviewStrings(this.S),
     };
   }
@@ -775,6 +810,28 @@ export class BigFileViewerPanel {
     this.post({ type: 'doSearchPrev' });
   }
 
+  /**
+   * Zoom command surface. `dir !== 0` only asks the webview to step: the
+   * baseline is the theme editor font size, which only the webview can
+   * resolve; the webview reports the resulting size back via `setFontSize`.
+   * `dir === 0` resets every open viewer to auto.
+   */
+  zoomBy(dir: 1 | -1 | 0): void {
+    if (this.disposed) return;
+    if (dir !== 0) {
+      this.post({ type: 'fontSizeStep', dir });
+      return;
+    }
+    this.userFontPx = 0;
+    void this.context.globalState.update(FONT_SIZE_KEY, 0);
+    this.post({ type: 'fontSize', size: 0 });
+    forEachPanel((p) => {
+      if (p === this) return;
+      p.userFontPx = 0;
+      p.post({ type: 'fontSize', size: 0 });
+    });
+  }
+
   /** 0-based line; clamped to the currently known line count. */
   gotoLine(line: number): void {
     const total = Math.max(1, this.indexer?.totalLines ?? 1);
@@ -952,6 +1009,10 @@ export class BigFileViewerPanel {
 
   getTabSize(): number {
     return this.tabSize;
+  }
+
+  getFontSizeForTest(): number {
+    return this.userFontPx;
   }
 }
 

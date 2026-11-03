@@ -32,6 +32,9 @@ interface PanelBridge {
   getEncodingSetting(): string;
   getLanguage(): string;
   getTabSize(): number;
+  /** Persisted zoom: 0 = follow the theme editor font size. */
+  getFontSizeForTest(): number;
+  reveal(): void;
   dispose(): void;
 }
 
@@ -173,7 +176,24 @@ export async function run(): Promise<void> {
     // 6. CSP nonce in the webview HTML
     assert.equal(panel.webviewHtmlHasNonce(), true);
 
-    // 7. dispose cleanup: reopening the same uri yields a fresh panel
+    // 7. zoom commands reach the active panel and persist through globalState
+    panel.reveal(); // the commands act on the currently active viewer
+    await new Promise((r) => setTimeout(r, 100)); // let the view-state change land
+    await vscode.commands.executeCommand('viewbigfile.zoomIn');
+    let zoomed = 0;
+    // one command, then poll the round trip (webview step → host globalState);
+    // re-issuing zoomIn in the loop would keep stepping the size, not the wait
+    const zoomDeadline = Date.now() + 2000;
+    while (Date.now() < zoomDeadline) {
+      await new Promise((r) => setTimeout(r, 100));
+      zoomed = panel.getFontSizeForTest();
+      if (zoomed > 0) break;
+    }
+    assert.ok(zoomed >= 8 && zoomed <= 40, `zoomIn must persist an explicit 8..40 px size (got ${zoomed})`);
+    await vscode.commands.executeCommand('viewbigfile.zoomReset');
+    assert.equal(panel.getFontSizeForTest(), 0, 'zoomReset returns to the theme font size');
+
+    // 8. dispose cleanup: reopening the same uri yields a fresh panel
     panel.dispose();
     await new Promise((r) => setTimeout(r, 300));
     const panel2 = await openPanel(f1);

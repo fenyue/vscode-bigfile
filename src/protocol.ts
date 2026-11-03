@@ -61,6 +61,8 @@ export interface WebviewStrings {
   readonly auto: string;
   /** Toolbar label for the word-wrap toggle. */
   readonly wrap: string;
+  /** Ctrl+A in the virtualized view selects rendered rows only. */
+  readonly selectAllWarn: string;
 }
 
 export interface SearchHitJson {
@@ -88,6 +90,8 @@ export interface InitMsg {
   wrapLines: number;
   editMode: boolean;
   dirty: boolean;
+  /** User zoom in px; 0 = follow the theme's editor font size. */
+  fontSize: number;
   strings: WebviewStrings;
 }
 export interface LinesMsg {
@@ -203,7 +207,11 @@ export type HostToWebviewMsg =
   | { type: 'openSearch' }
   | { type: 'openGoto' }
   | { type: 'doSearchNext' }
-  | { type: 'doSearchPrev' };
+  | { type: 'doSearchPrev' }
+  /** Explicit zoom from the host (0 = follow the theme editor font size). */
+  | { type: 'fontSize'; size: number }
+  /** Step the current size by ±1 px — the webview owns the baseline. */
+  | { type: 'fontSizeStep'; dir: 1 | -1 };
 
 // ---- webview → host ----
 export interface ReqLinesMsg {
@@ -246,6 +254,11 @@ export interface SetWordWrapMsg {
   type: 'setWordWrap';
   enabled: boolean;
 }
+export interface SetFontSizeMsg {
+  type: 'setFontSize';
+  /** 0 = follow the theme editor font size; 8..40 = explicit px. */
+  size: number;
+}
 
 export type WebviewToHostMsg =
   | { type: 'ready' }
@@ -259,4 +272,5 @@ export type WebviewToHostMsg =
   | CopyTextMsg
   | SetEncodingMsg
   | GotoLineRequestMsg
-  | SetWordWrapMsg;
+  | SetWordWrapMsg
+  | SetFontSizeMsg;

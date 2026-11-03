@@ -53,6 +53,24 @@ and data dumps.
   here instead.
 - **English / Chinese UI** — follows the display language.
 
+## Keyboard & zoom
+
+| Action | Shortcut |
+| --- | --- |
+| Zoom rows in / out | `Ctrl` + mouse wheel (or trackpad pinch), `Ctrl+=` / `Ctrl+-` |
+| Reset zoom (follow the editor font size) | `Ctrl+0` |
+| Scroll | Wheel, scrollbar, `↑` `↓` `PageUp` `PageDown` — click the text area first |
+| First / last line | `Home` / `End` (also with `Ctrl`) |
+| Find / next / previous hit | `Ctrl+F`, `F3`, `Shift+F3` |
+| Go to line | `Ctrl+G` |
+| Save (edit mode) | `Ctrl+S` |
+
+Zoom only changes the row font of this viewer — the workbench zoom level is
+untouched. The chosen size is remembered across tabs and restarts, and
+`Ctrl+0` returns to the theme's editor font size. In a virtualized view
+`Ctrl+A` can only select the rendered rows, so the viewer says so instead of
+silently copying a partial selection.
+
 ## Extension Settings
 
 - `viewbigfile.autoOpenThresholdMB` (default `100`) — files above this size
@@ -138,7 +156,7 @@ npm run compile
 npm test                    # unit + smoke tests (no VSCode needed)
 npm run test:integration    # real VSCode host via @vscode/test-electron
 npx vsce package --allow-missing-repository
-code --install-extension viewbigfile-0.2.3.vsix --force
+code --install-extension viewbigfile-0.2.4.vsix --force
 ```
 
 ## Support
