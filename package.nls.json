@@ -1,0 +1,12 @@
+{
+  "viewbigfile.config.title": "Big File Viewer",
+  "viewbigfile.command.openFile.title": "Big File Viewer: Open File",
+  "viewbigfile.command.toggleEdit.title": "Big File Viewer: Toggle Edit Mode",
+  "viewbigfile.command.save.title": "Big File Viewer: Save Changes",
+  "viewbigfile.command.search.title": "Big File Viewer: Search in File",
+  "viewbigfile.command.searchNext.title": "Big File Viewer: Next Search Hit",
+  "viewbigfile.command.searchPrev.title": "Big File Viewer: Previous Search Hit",
+  "viewbigfile.command.gotoLine.title": "Big File Viewer: Go to Line",
+  "viewbigfile.autoOpenThresholdMB.description": "When a text file larger than this many megabytes is opened with the built-in editor, offer to open it in Big File Viewer instead. Set to 0 to disable the prompt.",
+  "viewbigfile.maxLineDisplayChars.description": "Maximum characters fetched and rendered per line. Longer lines are truncated with an ellipsis marker (the underlying file is never modified by truncation)."
+}

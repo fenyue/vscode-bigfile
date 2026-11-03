@@ -1,0 +1,250 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
+import { ChunkReader, RandomReadFile } from '../chunkReader.js';
+import { LineIndexer, detectEncoding, bomLengthFor } from '../lineIndex.js';
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+function tmpFile(data: Buffer): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bigfile-li-'));
+  const f = path.join(dir, 'data.txt');
+  fs.writeFileSync(f, data);
+  return f;
+}
+
+async function makeIndex(content: Buffer, opts?: { sampleEvery?: number; encoding?: 'utf8' | 'utf16le' | 'utf16be'; bomLength?: number }): Promise<{ indexer: LineIndexer; reader: ChunkReader; file: string }> {
+  const file = tmpFile(content);
+  const reader = new ChunkReader(file);
+  const encoding = opts?.encoding ?? 'utf8';
+  const head = reader.size > 0 ? Buffer.from(content.subarray(0, 4)) : Buffer.alloc(0);
+  const indexer = new LineIndexer(reader, encoding, {
+    sampleEvery: opts?.sampleEvery ?? 1024,
+    bomLength: opts?.bomLength ?? (opts?.encoding ? 2 : 0),
+  });
+  void head;
+  await indexer.startScan();
+  return { indexer, reader, file };
+}
+
+/** Virtual file for offsets beyond 2^31 and delayed scans (no disk needed). */
+class MockReader implements RandomReadFile {
+  constructor(
+    readonly size: number,
+    private readonly segments: { offset: number; data: Buffer }[] = [],
+    private readonly delayMs = 0,
+  ) {}
+  async read(offset: number, length: number): Promise<Buffer> {
+    if (this.delayMs > 0) await sleep(this.delayMs);
+    return this.slice(offset, length);
+  }
+  async readDirect(offset: number, length: number): Promise<Buffer> {
+    return this.read(offset, length);
+  }
+  close(): void {}
+  private slice(offset: number, length: number): Buffer {
+    const start = Math.max(0, offset);
+    const end = Math.min(start + Math.max(0, length), this.size);
+    const out = Buffer.alloc(Math.max(0, end - start));
+    for (const seg of this.segments) {
+      const from = Math.max(seg.offset, start);
+      const to = Math.min(seg.offset + seg.data.length, end);
+      if (from < to) seg.data.copy(out, from - start, from - seg.offset, to - seg.offset);
+    }
+    return out;
+  }
+}
+
+test('detectEncoding: BOM matrix', () => {
+  assert.equal(detectEncoding(Buffer.from([0xef, 0xbb, 0xbf, 0x61])), 'utf8');
+  assert.equal(detectEncoding(Buffer.from([0xff, 0xfe, 0x61, 0x00])), 'utf16le');
+  assert.equal(detectEncoding(Buffer.from([0xfe, 0xff, 0x00, 0x61])), 'utf16be');
+  assert.equal(detectEncoding(Buffer.from('plain text')), 'utf8');
+  assert.equal(detectEncoding(Buffer.alloc(0)), 'utf8');
+  assert.equal(bomLengthFor(Buffer.from([0xef, 0xbb, 0xbf, 0x61]), 'utf8'), 3);
+  assert.equal(bomLengthFor(Buffer.from([0xff, 0xfe]), 'utf16le'), 2);
+  assert.equal(bomLengthFor(Buffer.from('abc'), 'utf8'), 0);
+});
+
+test('sampling boundary matrix: sampleEvery-1 / sampleEvery / sampleEvery+1 lines, with and without trailing newline', async () => {
+  const e = 4;
+  for (const n of [e - 1, e, e + 1]) {
+    for (const trailing of [true, false]) {
+      const names = Array.from({ length: n }, (_, i) => `line-${i}`);
+      const content = Buffer.from(names.join('\n') + (trailing && n > 0 ? '\n' : ''));
+      const { indexer, reader, file } = await makeIndex(content, { sampleEvery: e });
+      try {
+        assert.equal(indexer.totalLines, n, `n=${n} trailing=${trailing}`);
+        const res = await indexer.getLines(0, n + 5);
+        assert.deepEqual(res.lines, names, `n=${n} trailing=${trailing}`);
+        // exact byte offsets of sampled lines
+        let acc = 0;
+        const expOffsets: number[] = [];
+        for (const nm of names) {
+          expOffsets.push(acc);
+          acc += Buffer.byteLength(nm, 'utf8') + 1;
+        }
+        for (let k = 0; k < n; k += e) {
+          assert.equal(indexer.offsetOfLine(k), expOffsets[k], `offsetOfLine(${k}) n=${n}`);
+        }
+        // mid-range fetch crossing a sample boundary
+        if (n >= 5) {
+          const mid = await indexer.getLines(e - 1, 2);
+          assert.deepEqual(mid.lines, names.slice(e - 1, e + 1));
+          assert.equal(mid.offsets[0], expOffsets[e - 1]);
+        }
+      } finally {
+        reader.close();
+        fs.rmSync(path.dirname(file), { recursive: true, force: true });
+      }
+    }
+  }
+});
+
+test('no trailing newline: last line still counted and fetchable', async () => {
+  const { indexer, reader, file } = await makeIndex(Buffer.from('a\nb\nc'));
+  try {
+    assert.equal(indexer.totalLines, 3);
+    const last = await indexer.getLines(2, 1);
+    assert.deepEqual(last.lines, ['c']);
+    assert.equal(last.offsets[0], 4);
+    assert.equal(last.totals[0], 1);
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('single giant line (1 MB, no newline) is one line', async () => {
+  const { indexer, reader, file } = await makeIndex(Buffer.alloc(1024 * 1024, 0x78));
+  try {
+    assert.equal(indexer.totalLines, 1);
+    const res = await indexer.getLines(0, 1);
+    assert.equal(res.lines[0].length, 1024 * 1024);
+    // capped fetch: text clipped to maxChars, total unknown (-1) because the
+    // line (1 MB) exceeds the per-line fetch cap (maxChars*4+64 = 128 B)
+    const capped = await indexer.getLines(0, 1, 16);
+    assert.equal(capped.lines[0].length, 16);
+    assert.equal(capped.totals[0], -1);
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('lone \\r and mixed CRLF/CR/LF all count as line terminators', async () => {
+  const { indexer, reader, file } = await makeIndex(Buffer.from('a\r\nb\rc\nd\r\n'));
+  try {
+    assert.equal(indexer.totalLines, 4);
+    const res = await indexer.getLines(0, 10);
+    assert.deepEqual(res.lines, ['a', 'b', 'c', 'd']);
+    // CRLF is ONE terminator: line 1 starts at 3, line 2 at 5
+    assert.deepEqual(res.offsets, [0, 3, 5, 7]);
+    const span = await indexer.lineSpan(0);
+    assert.deepEqual(span, { offset: 0, contentBytes: 1, terminatorBytes: 2 });
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('UTF-16LE with BOM: newlines found at 0A 00', async () => {
+  const text = 'one\ntwo\nthree';
+  const content = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+  const { indexer, reader, file } = await makeIndex(content, { encoding: 'utf16le', sampleEvery: 2 });
+  try {
+    assert.equal(indexer.totalLines, 3);
+    const res = await indexer.getLines(0, 10);
+    assert.deepEqual(res.lines, ['one', 'two', 'three']);
+    assert.equal(res.offsets[0], 2); // after BOM
+    assert.equal(res.offsets[1], 2 + 4 * 2);
+    const span = await indexer.lineSpan(1);
+    assert.deepEqual(span, { offset: 10, contentBytes: 6, terminatorBytes: 2 });
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('UTF-16BE with BOM: newlines found at 00 0A, CRLF handled', async () => {
+  const le = Buffer.from('alpha\r\nbeta\ngamma', 'utf16le');
+  for (let i = 0; i + 1 < le.length; i += 2) {
+    const b = le[i];
+    le[i] = le[i + 1];
+    le[i + 1] = b;
+  }
+  const content = Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+  const { indexer, reader, file } = await makeIndex(content, { encoding: 'utf16be', sampleEvery: 1 });
+  try {
+    assert.equal(indexer.totalLines, 3);
+    const res = await indexer.getLines(0, 10);
+    assert.deepEqual(res.lines, ['alpha', 'beta', 'gamma']);
+    assert.equal(indexer.offsetOfLine(1), 2 + 5 * 2 + 4); // BOM + alpha + CRLF
+    const span = await indexer.lineSpan(0);
+    assert.deepEqual(span, { offset: 2, contentBytes: 10, terminatorBytes: 4 });
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('totalLines estimate while scanning switches to exact on completion', async () => {
+  const mock = new MockReader(10_000, [{ offset: 0, data: Buffer.from('a\nb\n') }], 25);
+  const indexer = new LineIndexer(mock, 'utf8', { sampleEvery: 4 });
+  const done = indexer.startScan();
+  // synchronous peek before the delayed first read completes
+  assert.equal(indexer.scanDone, false);
+  assert.equal(indexer.totalLines, 100, 'estimate = max(seen, ceil(size/100))');
+  await done;
+  assert.equal(indexer.scanDone, true);
+  // 'a', 'b', plus the zero-filled tail (9996 NUL bytes) as one giant third line
+  assert.equal(indexer.totalLines, 3);
+});
+
+test('offsets beyond 2^31 never truncate (mock reader, sampleEvery=1)', async () => {
+  const base = 2 ** 31 + 100;
+  const seg = Buffer.from('L1\nL2\nL3'); // no trailing newline → 3 lines
+  const mock = new MockReader(base + seg.length + 500, [{ offset: base, data: seg }]);
+  const indexer = new LineIndexer(mock, 'utf8', { sampleEvery: 1 });
+  await indexer.startScan();
+  assert.equal(indexer.totalLines, 3);
+  assert.ok(indexer.offsetOfLine(1) > 2 ** 31, `got ${indexer.offsetOfLine(1)}`);
+  assert.equal(indexer.offsetOfLine(1), base + 3); // exact: 'L1\n' is 3 bytes
+  assert.equal(indexer.offsetOfLine(2), base + 6);
+
+  const res = await indexer.getLines(1, 1);
+  assert.deepEqual(res.lines, ['L2']);
+  assert.equal(res.offsets[0], base + 3);
+
+  const at = await indexer.getLinesAtOffset(base + 3, 1);
+  assert.equal(at.firstLine, 1);
+  assert.deepEqual(at.lines, ['L2']);
+
+  // final line runs to EOF: 'L3' + the zero-filled tail
+  const span = await indexer.lineSpan(2);
+  assert.deepEqual(span, { offset: base + 6, contentBytes: mock.size - (base + 6), terminatorBytes: 0 });
+
+  // getLinesAtOffset on an offset inside the first line resolves line 0
+  const at0 = await indexer.getLinesAtOffset(base + 1, 1);
+  assert.equal(at0.firstLine, 0);
+});
+
+test('empty file and BOM-only file have zero lines', async () => {
+  const { indexer, reader, file } = await makeIndex(Buffer.alloc(0));
+  try {
+    assert.equal(indexer.totalLines, 0);
+    assert.deepEqual((await indexer.getLines(0, 5)).lines, []);
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+  const { indexer: i2, reader: r2, file: f2 } = await makeIndex(Buffer.from([0xef, 0xbb, 0xbf]), { bomLength: 3 });
+  try {
+    assert.equal(i2.totalLines, 0);
+  } finally {
+    r2.close();
+    fs.rmSync(path.dirname(f2), { recursive: true, force: true });
+  }
+});

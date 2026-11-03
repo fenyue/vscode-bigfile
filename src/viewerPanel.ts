@@ -1,0 +1,663 @@
+/**
+ * Webview panel host side: singleton-per-uri panel management, the message
+ * protocol bridge, the edit session and the save pipeline.
+ *
+ * Security: the webview HTML carries a strict CSP with a per-panel nonce; the
+ * bundled script is inlined with that nonce (red line #3 — a nonce-less script
+ * is silently dropped). Untrusted content only ever travels through
+ * postMessage and is rendered via textContent in the webview (red line #5).
+ */
+import * as vscode from 'vscode';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as crypto from 'crypto';
+import { ChunkReader } from './chunkReader.js';
+import { LineIndexer, detectEncoding, bomLengthFor } from './lineIndex.js';
+import type { LinesResult, ScanProgress } from './lineIndex.js';
+import { searchFile } from './searcher.js';
+import { EditSession, applyPatchesInPlace, applyPatchesRewrite, fileUnchanged, BytePatch } from './edits.js';
+import { loadStrings, webviewStrings, BigFileStrings } from './i18n.js';
+import type { TextEncoding, WebviewToHostMsg, LinesMsg, InitMsg, GotoOffsetMsg } from './protocol.js';
+
+export interface ViewerConfig {
+  autoOpenThresholdMB: number;
+  maxLineDisplayChars: number;
+}
+
+export type SaveResult = { ok: true } | { ok: false; error: string };
+
+interface SearchHit {
+  offset: number;
+  length: number;
+}
+
+const MAX_HITS = 10000;
+
+const panels = new Map<string, BigFileViewerPanel>();
+let activePanel: BigFileViewerPanel | undefined;
+
+export function activeViewerPanel(): BigFileViewerPanel | undefined {
+  return activePanel;
+}
+
+export function forEachPanel(fn: (p: BigFileViewerPanel) => void): void {
+  for (const p of panels.values()) fn(p);
+}
+
+/** One panel per file uri; re-opens (reveals) an existing one. */
+export function createOrShow(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig): BigFileViewerPanel {
+  const key = uri.toString();
+  const existing = panels.get(key);
+  if (existing) {
+    existing.reveal();
+    return existing;
+  }
+  const panel = new BigFileViewerPanel(uri, context, config);
+  if (!panel.disposed) panels.set(key, panel); // ctor disposes itself on open failure
+  return panel;
+}
+
+const CSS = `
+html, body { height: 100%; margin: 0; padding: 0; }
+body { display: flex; flex-direction: column;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--vscode-editor-font-size, 13px);
+  color: var(--vscode-foreground); background: var(--vscode-editor-background); }
+#toolbar { display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 4px; align-items: center;
+  padding: 4px 6px; border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35)); }
+#toolbar .grow { flex: 1 1 auto; }
+#toolbar input[type=text] { flex: 0 1 220px; min-width: 90px;
+  color: var(--vscode-input-foreground); background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, transparent); outline: none; padding: 2px 4px; }
+#toolbar button { color: var(--vscode-button-foreground, #fff);
+  background: var(--vscode-button-background, #0e639c); border: none; padding: 2px 8px; cursor: pointer; }
+#toolbar button.secondary { color: var(--vscode-button-secondaryForeground, #ccc);
+  background: var(--vscode-button-secondaryBackground, #3a3d41); }
+#toolbar button.dirty { outline: 2px solid var(--vscode-editorWarning-foreground, #cca700); }
+#toolbar button.on { outline: 2px solid var(--vscode-button-background, #0e639c); }
+#toolbar .count { min-width: 70px; }
+#toolbar .status { color: var(--vscode-descriptionForeground, #888); font-size: 11px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46ch; }
+#scroller { flex: 1 1 auto; position: relative; overflow: auto; }
+#spacer { position: absolute; top: 0; left: 0; right: 1px; }
+#rows { position: absolute; top: 0; left: 0; right: 0; }
+.row { position: absolute; left: 0; right: 0; height: 18px; line-height: 18px;
+  white-space: pre; display: flex; }
+.row .ln { flex: 0 0 auto; min-width: 56px; padding-right: 10px; text-align: right;
+  color: var(--vscode-editorLineNumber-foreground, #888); user-select: none; }
+.row .ct { flex: 1 1 auto; overflow: hidden; }
+.row.has-hit .ct { background: var(--vscode-editor-findMatchBackground, rgba(234,179,8,.37)); }
+.row mark { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234,179,8,.55));
+  color: inherit; }
+.row .ct[contenteditable="true"] { background: var(--vscode-input-background, rgba(128,128,128,.15));
+  outline: 1px solid var(--vscode-focusBorder, #007fd4); white-space: pre; overflow: visible; }
+`;
+
+export class BigFileViewerPanel {
+  readonly uri: vscode.Uri;
+  disposed = false; // ctor-failure signal for createOrShow
+
+  private readonly panel: vscode.WebviewPanel;
+  private readonly context: vscode.ExtensionContext;
+  private readonly S: BigFileStrings;
+  private readonly disposables: { dispose(): void }[] = [];
+  private config: ViewerConfig;
+
+  private reader!: ChunkReader;
+  private indexer!: LineIndexer;
+  private encoding: TextEncoding = 'utf8';
+  private openedSize = 0;
+  private openedMtimeMs = 0;
+
+  private readonly session = new EditSession();
+  private readonly overlay = new Map<number, string>(); // line → edited text
+  private readonly linePatchOffset = new Map<number, number>();
+  private editEnabled = false;
+
+  private searchGen = 0;
+  private hits: SearchHit[] = [];
+
+  private html = '';
+  private webviewReady = false;
+  private firstDataSent = false;
+  private readonly readyPromise: Promise<void>;
+  private resolveReady!: () => void;
+
+  constructor(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig) {
+    this.uri = uri;
+    this.context = context;
+    this.config = config;
+    this.S = loadStrings(vscode.env.language);
+    this.readyPromise = new Promise<void>((resolve) => {
+      this.resolveReady = resolve;
+    });
+    this.panel = vscode.window.createWebviewPanel(
+      'viewbigfile.viewer',
+      path.basename(uri.fsPath),
+      vscode.ViewColumn.Active,
+      { enableScripts: true, retainContextWhenHidden: true },
+    );
+    this.disposables.push(
+      this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m)),
+      this.panel.onDidChangeViewState((e) => {
+        if (this.disposed) return;
+        const isActive = e.webviewPanel.active;
+        activePanel = isActive ? this : undefined;
+        void vscode.commands.executeCommand('setContext', 'viewbigfileViewerFocused', isActive);
+      }),
+      this.panel.onDidDispose(() => this.disposeInternal()),
+    );
+    this.buildHtml();
+    if (!this.openFile()) {
+      this.panel.dispose(); // triggers disposeInternal
+    }
+  }
+
+  // ---- lifecycle ----
+
+  reveal(): void {
+    if (!this.disposed) this.panel.reveal();
+  }
+
+  /** Close every live panel (integration-test cleanup: Windows keeps fds locked otherwise). */
+  static disposeAll(): void {
+    for (const p of panels.values()) p.dispose();
+    panels.clear();
+  }
+
+  dispose(): void {
+    this.panel.dispose();
+  }
+
+  private disposeInternal(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.searchGen++; // stop any in-flight search callbacks
+    panels.delete(this.uri.toString());
+    if (activePanel === this) {
+      activePanel = undefined;
+      void vscode.commands.executeCommand('setContext', 'viewbigfileViewerFocused', false);
+    }
+    void vscode.commands.executeCommand('setContext', 'viewbigfileEditable', false);
+    try {
+      this.reader?.close();
+    } catch {
+      /* fd may already be gone after a rewrite */
+    }
+    for (const d of this.disposables.splice(0)) d.dispose();
+    this.resolveReady(); // never leave the test bridge hanging
+  }
+
+  private openFile(): boolean {
+    try {
+      // Replace any previous reader: a leaked fd locks rename-over-target on Windows.
+      try { this.reader.close(); } catch { /* first open: not constructed yet */ }
+      const st = fs.statSync(this.uri.fsPath);
+      if (!st.isFile()) throw new Error('not a regular file');
+      this.openedSize = st.size;
+      this.openedMtimeMs = st.mtimeMs;
+      this.reader = new ChunkReader(this.uri.fsPath);
+      const head = this.readHead4();
+      this.encoding = detectEncoding(head);
+      this.indexer = new LineIndexer(this.reader, this.encoding, { bomLength: bomLengthFor(head, this.encoding) });
+      this.indexer.startScan((p: ScanProgress) => this.onScanProgress(p));
+      return true;
+    } catch (e) {
+      void vscode.window.showErrorMessage(this.S.openFailed(String(e)));
+      return false;
+    }
+  }
+
+  private readHead4(): Buffer {
+    const fd = fs.openSync(this.uri.fsPath, 'r');
+    try {
+      const b = Buffer.alloc(4);
+      const n = fs.readSync(fd, b, 0, 4, 0);
+      return b.subarray(0, n);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  private onScanProgress(p: ScanProgress): void {
+    if (this.disposed) return;
+    this.post({ type: 'scanProgress', bytesDone: p.bytesDone, totalBytes: p.totalBytes, lines: p.lines, totalLines: this.indexer.totalLines });
+  }
+
+  private buildHtml(): void {
+    const nonce = crypto.randomUUID();
+    let bundle = '';
+    try {
+      bundle = fs.readFileSync(path.join(this.context.extensionPath, 'out', 'webview.bundle.js'), 'utf8');
+    } catch {
+      // dev tree without `npm run compile` — webview stays blank but host and
+      // test bridge keep working; packaged vsix always ships the bundle
+    }
+    const csp = `default-src 'none'; style-src ${this.panel.webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';`;
+    this.html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<style>${CSS}</style>
+</head>
+<body>
+<div id="toolbar"></div>
+<div id="scroller"><div id="spacer"></div><div id="rows"></div></div>
+<script nonce="${nonce}">${bundle}</script>
+</body>
+</html>`;
+    this.panel.webview.html = this.html;
+  }
+
+  // ---- message handling ----
+
+  private post(msg: unknown): void {
+    if (this.disposed) return;
+    void this.panel.webview.postMessage(msg);
+  }
+
+  private onMessage(e: unknown): void {
+    if (this.disposed) return;
+    const m = e as WebviewToHostMsg;
+    switch (m.type) {
+      case 'ready':
+        this.webviewReady = true;
+        this.post(this.initMsg());
+        this.checkReady();
+        break;
+      case 'reqLines':
+        void this.serveLines(m.firstLine, m.count)
+          .then((msg) => {
+            this.post(msg);
+            this.firstDataSent = true;
+            this.checkReady();
+          })
+          .catch(() => undefined); // reader swapped mid-save — next request refetches
+        break;
+      case 'reqLinesAtOffset':
+        void this.serveLinesAtOffset(m.offset, m.count)
+          .then((msg) => {
+            this.post(msg);
+            this.firstDataSent = true;
+            this.checkReady();
+          })
+          .catch(() => undefined);
+        break;
+      case 'search':
+        void this.runSearch(m.needle, m.caseSensitive);
+        break;
+      case 'searchNext':
+        void this.jumpHit(m.fromOffset, 1);
+        break;
+      case 'searchPrev':
+        void this.jumpHit(m.fromOffset, -1);
+        break;
+      case 'editToggle':
+        void this.toggleEdit();
+        break;
+      case 'editLine':
+        void this.handleEditLine(m.line, m.newContent).catch((err) => {
+          void vscode.window.showErrorMessage(this.S.editFailed(String(err)));
+        });
+        break;
+      case 'save':
+        void this.handleSave();
+        break;
+      case 'copyText':
+        // webview clipboard access is unreliable — always via the host
+        void vscode.env.clipboard.writeText(m.text);
+        break;
+    }
+  }
+
+  private initMsg(): InitMsg {
+    return {
+      type: 'init',
+      size: this.reader.size,
+      encoding: this.encoding,
+      totalLines: this.indexer.totalLines,
+      scanDone: this.indexer.scanDone,
+      maxLineDisplayChars: Math.floor(this.config.maxLineDisplayChars),
+      editMode: this.editEnabled,
+      dirty: this.session.dirty,
+      strings: webviewStrings(this.S),
+    };
+  }
+
+  private checkReady(): void {
+    if (this.webviewReady && this.firstDataSent) this.resolveReady();
+  }
+
+  private maxChars(): number {
+    return Math.max(16, Math.floor(this.config.maxLineDisplayChars));
+  }
+
+  private clipText(s: string): string {
+    const max = this.maxChars();
+    return s.length > max ? s.slice(0, max) : s;
+  }
+
+  private async serveLines(firstLine: number, count: number): Promise<LinesMsg> {
+    const res = await this.indexer.getLines(firstLine, count, this.maxChars());
+    return this.toLinesMsg(res);
+  }
+
+  private async serveLinesAtOffset(offset: number, count: number): Promise<LinesMsg> {
+    const res = await this.indexer.getLinesAtOffset(offset, count, this.maxChars());
+    return this.toLinesMsg(res);
+  }
+
+  private toLinesMsg(res: LinesResult): LinesMsg {
+    const lines = res.lines.slice();
+    const totals = res.totals.slice();
+    for (let i = 0; i < lines.length; i++) {
+      const edited = this.overlay.get(res.firstLine + i);
+      if (edited !== undefined) {
+        lines[i] = this.clipText(edited);
+        totals[i] = edited.length;
+      }
+    }
+    return {
+      type: 'lines',
+      firstLine: res.firstLine,
+      lines,
+      totals,
+      offsets: res.offsets,
+      totalLines: this.indexer.totalLines,
+      scanDone: this.indexer.scanDone,
+    };
+  }
+
+  // ---- search ----
+
+  private async runSearch(needle: string, caseSensitive: boolean): Promise<void> {
+    const hits = await this.searchCore(needle, caseSensitive, true);
+    if (hits !== undefined) this.post({ type: 'searchDone', hits, truncated: hits.length >= MAX_HITS });
+  }
+
+  private async searchCore(needle: string, caseSensitive: boolean, ui: boolean): Promise<SearchHit[] | undefined> {
+    if (this.disposed) return undefined;
+    if (needle.length === 0) return [];
+    if (this.encoding !== 'utf8' && !caseSensitive) {
+      void vscode.window.showErrorMessage(this.S.utf16CaseInsensitive);
+      return [];
+    }
+    const gen = ++this.searchGen;
+    const hits: SearchHit[] = [];
+    try {
+      await searchFile(
+        this.reader,
+        { needle, caseSensitive, encoding: this.encoding },
+        {
+          onHit: (offset, length) => hits.push({ offset, length }),
+          shouldStop: () => this.disposed || gen !== this.searchGen || hits.length >= MAX_HITS,
+          onProgress: (bytesDone, totalBytes) => {
+            if (ui && gen === this.searchGen) this.post({ type: 'searchProgress', bytesDone, totalBytes });
+          },
+        },
+      );
+    } catch (e) {
+      if (gen === this.searchGen && !this.disposed) {
+        void vscode.window.showErrorMessage(this.S.searchFailed(String(e)));
+      }
+      return undefined;
+    }
+    if (gen !== this.searchGen) return undefined; // superseded
+    this.hits = hits;
+    return hits;
+  }
+
+  private async jumpHit(fromOffset: number, dir: 1 | -1): Promise<void> {
+    const arr = this.hits;
+    if (this.disposed || arr.length === 0) return;
+    let idx = -1;
+    if (dir > 0) {
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i].offset > fromOffset) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0) idx = 0; // wrap around
+    } else {
+      for (let i = arr.length - 1; i >= 0; i--) {
+        if (arr[i].offset < fromOffset) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0) idx = arr.length - 1; // wrap around
+    }
+    const h = arr[idx];
+    let loc = { line: 0, charStart: 0, charEnd: 0 };
+    try {
+      loc = await this.locateHit(h);
+    } catch {
+      /* stale reader (mid-save reload) — jump without a precise mark */
+    }
+    const msg: GotoOffsetMsg = {
+      type: 'gotoOffset',
+      offset: h.offset,
+      length: h.length,
+      index: idx,
+      total: arr.length,
+      line: loc.line,
+      charStart: loc.charStart,
+      charEnd: loc.charEnd,
+    };
+    this.post(msg);
+  }
+
+  private async locateHit(h: SearchHit): Promise<{ line: number; charStart: number; charEnd: number }> {
+    const r = await this.indexer.getLinesAtOffset(h.offset, 1);
+    if (r.lines.length === 0) return { line: 0, charStart: 0, charEnd: 0 };
+    const line = r.firstLine;
+    if (this.overlay.has(line)) return { line, charStart: 0, charEnd: 0 };
+    const lineOff = r.offsets[0];
+    const prefixBytes = Math.max(0, Math.min(h.offset - lineOff, 1 << 24));
+    const prefix = prefixBytes > 0 ? this.decodeBytes(await this.reader.read(lineOff, prefixBytes)) : '';
+    const hitText = h.length > 0 ? this.decodeBytes(await this.reader.read(h.offset, Math.min(h.length, 1 << 24))) : '';
+    return { line, charStart: prefix.length, charEnd: prefix.length + hitText.length };
+  }
+
+  // ---- editing ----
+
+  async toggleEdit(): Promise<void> {
+    if (this.disposed) return;
+    if (!this.editEnabled) {
+      const pick = await vscode.window.showWarningMessage(this.S.editWarnTitle, { modal: true, detail: this.S.editWarnDetail }, this.S.editEnable);
+      if (pick !== this.S.editEnable) return;
+    }
+    this.setEditEnabled(!this.editEnabled);
+  }
+
+  private setEditEnabled(v: boolean): void {
+    this.editEnabled = v;
+    void vscode.commands.executeCommand('setContext', 'viewbigfileEditable', v);
+    this.post({ type: 'editMode', enabled: v });
+  }
+
+  private async handleEditLine(line: number, newContent: string): Promise<void> {
+    if (this.disposed) throw new Error('panel disposed');
+    if (!this.editEnabled) throw new Error(this.S.editDisabled);
+    const span = await this.indexer.lineSpan(line);
+    if (!span) throw new Error(`line ${line + 1} does not exist`);
+    const oldOffset = this.linePatchOffset.get(line);
+    if (oldOffset !== undefined) this.session.removePatch(oldOffset); // re-edit replaces, never overlaps
+    const term = span.terminatorBytes > 0
+      ? await this.reader.read(span.offset + span.contentBytes, span.terminatorBytes)
+      : Buffer.alloc(0);
+    const patch: BytePatch = {
+      offset: span.offset,
+      deleteLength: span.contentBytes + span.terminatorBytes,
+      insert: Buffer.concat([this.encodeText(newContent), term]),
+    };
+    this.session.applyPatch(patch);
+    this.linePatchOffset.set(line, span.offset);
+    this.overlay.set(line, newContent);
+    this.post({ type: 'lineUpdated', line, text: this.clipText(newContent), total: newContent.length });
+    this.post({ type: 'dirty', dirty: this.session.dirty });
+  }
+
+  private encodeText(text: string): Buffer {
+    if (this.encoding === 'utf16le') return Buffer.from(text, 'utf16le');
+    if (this.encoding === 'utf16be') {
+      const buf = Buffer.from(text, 'utf16le');
+      for (let i = 0; i + 1 < buf.length; i += 2) {
+        const b = buf[i];
+        buf[i] = buf[i + 1];
+        buf[i + 1] = b;
+      }
+      return buf;
+    }
+    return Buffer.from(text, 'utf8');
+  }
+
+  private decodeBytes(raw: Buffer): string {
+    if (this.encoding === 'utf16le') return raw.toString('utf16le');
+    if (this.encoding === 'utf16be') {
+      const t = Buffer.from(raw);
+      for (let i = 0; i + 1 < t.length; i += 2) {
+        const b = t[i];
+        t[i] = t[i + 1];
+        t[i + 1] = b;
+      }
+      return t.toString('utf16le');
+    }
+    return raw.toString('utf8');
+  }
+
+  // ---- save ----
+
+  async handleSave(): Promise<SaveResult> {
+    if (this.disposed) return { ok: false, error: 'panel disposed' };
+    if (!this.editEnabled) {
+      const r: SaveResult = { ok: false, error: this.S.editDisabled };
+      this.post({ type: 'saveDone', ok: false, error: r.error });
+      return r;
+    }
+    if (!this.session.dirty) {
+      this.post({ type: 'saveDone', ok: true });
+      return { ok: true };
+    }
+    // red line #4: refuse to write when the file changed on disk since open
+    if (!(await fileUnchanged(this.uri.fsPath, this.openedSize, this.openedMtimeMs))) {
+      const r: SaveResult = { ok: false, error: this.S.fileChangedOnDisk };
+      this.post({ type: 'saveDone', ok: false, error: r.error });
+      return r;
+    }
+    const patches = [...this.session.patches];
+    const sameLength = patches.every((p) => p.deleteLength === p.insert.length);
+    if (!sameLength) {
+      // Windows: rename over a target we still hold open (ChunkReader fd)
+      // fails with EPERM — close the reader first; openFile() below rebuilds.
+      this.reader.close();
+    }
+    try {
+      if (sameLength) {
+        await applyPatchesInPlace(this.uri.fsPath, patches);
+      } else {
+        await applyPatchesRewrite(this.uri.fsPath, patches);
+      }
+    } catch (e) {
+      // Restore the reader (its LRU may be stale after partial in-place
+      // writes, and the rewrite path closed it up front).
+      this.openFile();
+      const r: SaveResult = { ok: false, error: String(e) };
+      this.post({ type: 'saveDone', ok: false, error: r.error });
+      return r;
+    }
+    this.session.clear();
+    this.overlay.clear();
+    this.linePatchOffset.clear();
+    this.searchGen++; // in-flight search reads a stale fd — cancel it
+    this.openFile(); // reopen: fresh size/mtime, fresh reader + index scan
+    if (this.disposed) return { ok: true };
+    this.post({ type: 'saveDone', ok: true });
+    this.post({ type: 'dirty', dirty: false });
+    this.post({ type: 'reload', size: this.reader.size, encoding: this.encoding, totalLines: this.indexer.totalLines, scanDone: this.indexer.scanDone });
+    return { ok: true };
+  }
+
+  // ---- command surface ----
+
+  saveFromCommand(): void {
+    void this.handleSave();
+  }
+
+  focusSearch(): void {
+    this.post({ type: 'openSearch' });
+  }
+
+  requestNextHit(): void {
+    this.post({ type: 'doSearchNext' });
+  }
+
+  requestPrevHit(): void {
+    this.post({ type: 'doSearchPrev' });
+  }
+
+  gotoLine(line: number): void {
+    this.post({ type: 'gotoLine', line: Math.max(0, Math.floor(line)) });
+  }
+
+  updateConfig(cfg: ViewerConfig): void {
+    this.config = cfg;
+    this.post({ type: 'config', maxLineDisplayChars: Math.max(16, Math.floor(cfg.maxLineDisplayChars)) });
+  }
+
+  // ---- test bridge (integration tests; no impact on production paths) ----
+
+  getReady(): Promise<void> {
+    return this.readyPromise;
+  }
+
+  getState(): {
+    size: number;
+    encoding: TextEncoding;
+    totalLines: number;
+    scanDone: boolean;
+    dirty: boolean;
+    editEnabled: boolean;
+    hits: number;
+  } {
+    return {
+      size: this.reader?.size ?? 0,
+      encoding: this.encoding,
+      totalLines: this.indexer?.totalLines ?? 0,
+      scanDone: this.indexer?.scanDone ?? false,
+      dirty: this.session.dirty,
+      editEnabled: this.editEnabled,
+      hits: this.hits.length,
+    };
+  }
+
+  async reqLinesForTest(firstLine: number, count: number): Promise<LinesMsg> {
+    return this.serveLines(firstLine, count);
+  }
+
+  async searchForTest(needle: string, caseSensitive: boolean): Promise<SearchHit[]> {
+    const hits = await this.searchCore(needle, caseSensitive, false);
+    return hits ?? [];
+  }
+
+  enableEditForTest(): void {
+    this.setEditEnabled(true); // bypasses the confirmation dialog
+  }
+
+  editLineForTest(line: number, text: string): Promise<void> {
+    return this.handleEditLine(line, text);
+  }
+
+  saveForTest(): Promise<SaveResult> {
+    return this.handleSave();
+  }
+
+  webviewHtmlHasNonce(): boolean {
+    return (
+      /content="default-src 'none';[^"]*script-src 'nonce-[0-9a-f-]+'/.test(this.html) &&
+      this.html.includes('<script nonce="')
+    );
+  }
+}

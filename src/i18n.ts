@@ -1,0 +1,133 @@
+/**
+ * Runtime UI strings (dialogs + webview labels). Pure module — no vscode
+ * import (unit-testable). Selection rule mirrors fileinfo: display language
+ * starting with "zh" gets Chinese, everything else falls back to English.
+ */
+import type { WebviewStrings } from './protocol.js';
+
+/** Host-side strings with function templates (dialogs); `webview` is the
+ * plain-string subset shipped to the webview via postMessage. */
+export interface BigFileStrings extends WebviewStrings {
+  bigFilePrompt(mb: string): string;
+  readonly openInViewer: string;
+  readonly editWarnTitle: string;
+  readonly editWarnDetail: string;
+  readonly editEnable: string;
+  readonly gotoPlaceholder: string;
+  readonly gotoInvalid: string;
+  readonly fileChangedOnDisk: string;
+  readonly editDisabled: string;
+  readonly noFile: string;
+  readonly utf16CaseInsensitive: string;
+  openFailed(err: string): string;
+  editFailed(err: string): string;
+  searchFailed(err: string): string;
+}
+
+const en: BigFileStrings = {
+  bigFilePrompt: (mb) => `This file is about ${mb} MB — too large for the built-in editor to open comfortably. Open it in Big File Viewer instead?`,
+  openInViewer: 'Open in Big File Viewer',
+  editWarnTitle: 'Enable edit mode?',
+  editWarnDetail:
+    'Editing replaces whole lines. On save, lines whose byte length changed rewrite the entire file; unchanged-length lines are patched in place. Save is rejected if the file changed on disk.',
+  editEnable: 'Enable editing',
+  gotoPlaceholder: 'Go to line number (1-based)',
+  gotoInvalid: 'Enter a positive integer line number',
+  fileChangedOnDisk: 'The file changed on disk (size or mtime) after it was opened — save cancelled. Reopen the file and retry.',
+  editDisabled: 'Edit mode is not enabled',
+  noFile: 'No file to open',
+  utf16CaseInsensitive: 'UTF-16 files only support case-sensitive search',
+  openFailed: (err) => `Open failed: ${err}`,
+  editFailed: (err) => `Edit failed: ${err}`,
+  searchFailed: (err) => `Search failed: ${err}`,
+  // webview subset
+  search: 'Search',
+  caseSensitive: 'Match case',
+  nextHit: 'Next match',
+  prevHit: 'Previous match',
+  close: 'Close',
+  edit: 'Edit',
+  save: 'Save',
+  unsaved: 'Unsaved changes',
+  editing: 'Editing',
+  readOnly: 'Read-only',
+  saved: 'Saved',
+  noHits: 'No matches',
+  hitsSuffix: 'matches',
+  hitsOfFmt: '{i}/{n}',
+  searchPlaceholder: 'Search…',
+  moreFmt: '…(+{n} more)',
+  linesFmt: '{n} lines',
+  indexingFmt: 'indexing {p}%',
+  searchingFmt: 'searching {p}%',
+  editHint: 'Click a line to edit it. Enter commits and moves down, Esc cancels.',
+};
+
+const zh: BigFileStrings = {
+  bigFilePrompt: (mb) => `此文件约 ${mb} MB，内置编辑器打开可能非常卡顿。改用 Big File Viewer 打开？`,
+  openInViewer: '用 Big File Viewer 打开',
+  editWarnTitle: '开启编辑模式？',
+  editWarnDetail:
+    '编辑为整行替换：保存时字节长度变化的行会重写整个文件，长度不变的行走就地补丁；若文件在磁盘上被修改过则拒绝保存。',
+  editEnable: '开启编辑',
+  gotoPlaceholder: '跳转到行号（从 1 开始）',
+  gotoInvalid: '请输入正整数行号',
+  fileChangedOnDisk: '文件在打开后被磁盘修改（大小或修改时间变化），已取消保存。请重新打开后再试。',
+  editDisabled: '编辑模式未开启',
+  noFile: '没有可打开的文件',
+  utf16CaseInsensitive: 'UTF-16 文件仅支持区分大小写的搜索',
+  openFailed: (err) => `打开失败: ${err}`,
+  editFailed: (err) => `编辑失败: ${err}`,
+  searchFailed: (err) => `搜索失败: ${err}`,
+  // webview subset
+  search: '搜索',
+  caseSensitive: '区分大小写',
+  nextHit: '下一个匹配',
+  prevHit: '上一个匹配',
+  close: '关闭',
+  edit: '编辑',
+  save: '保存',
+  unsaved: '有未保存的修改',
+  editing: '编辑中',
+  readOnly: '只读',
+  saved: '已保存',
+  noHits: '无匹配',
+  hitsSuffix: '个匹配',
+  hitsOfFmt: '{i}/{n}',
+  searchPlaceholder: '搜索…',
+  moreFmt: '…（还有 {n} 字符）',
+  linesFmt: '{n} 行',
+  indexingFmt: '索引中 {p}%',
+  searchingFmt: '搜索中 {p}%',
+  editHint: '点击行即可编辑。Enter 提交并下移，Esc 取消。',
+};
+
+export function loadStrings(language: string): BigFileStrings {
+  return language.toLowerCase().startsWith('zh') ? zh : en;
+}
+
+/** The plain-string subset safe to send through postMessage. */
+export function webviewStrings(s: BigFileStrings): WebviewStrings {
+  return {
+    search: s.search,
+    caseSensitive: s.caseSensitive,
+    nextHit: s.nextHit,
+    prevHit: s.prevHit,
+    close: s.close,
+    edit: s.edit,
+    save: s.save,
+    unsaved: s.unsaved,
+    editing: s.editing,
+    readOnly: s.readOnly,
+    saved: s.saved,
+    noHits: s.noHits,
+    hitsSuffix: s.hitsSuffix,
+    hitsOfFmt: s.hitsOfFmt,
+    searchPlaceholder: s.searchPlaceholder,
+    moreFmt: s.moreFmt,
+    linesFmt: s.linesFmt,
+    indexingFmt: s.indexingFmt,
+    searchingFmt: s.searchingFmt,
+    editHint: s.editHint,
+  };
+}

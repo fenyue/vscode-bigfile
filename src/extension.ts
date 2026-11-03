@@ -1,0 +1,104 @@
+/**
+ * Big File Viewer — activation: command registration, the big-file open
+ * prompt, and hot config reload (VSCode exposes no live config object, so the
+ * config snapshot must be re-read and pushed to open panels on change).
+ */
+import * as vscode from 'vscode';
+import * as fs from 'fs';
+import { createOrShow, activeViewerPanel, forEachPanel, ViewerConfig } from './viewerPanel.js';
+import { loadStrings } from './i18n.js';
+
+export function activate(context: vscode.ExtensionContext): void {
+  const S = loadStrings(vscode.env.language);
+
+  const readConfig = (): ViewerConfig => {
+    const cfg = vscode.workspace.getConfiguration('viewbigfile');
+    return {
+      autoOpenThresholdMB: Number(cfg.get('autoOpenThresholdMB', 100)) || 0,
+      maxLineDisplayChars: Math.max(16, Math.floor(Number(cfg.get('maxLineDisplayChars', 2000)) || 2000)),
+    };
+  };
+  let config = readConfig();
+
+  const openFromUri = (uri: vscode.Uri | undefined): unknown => {
+    const target = uri && uri.scheme === 'file' ? uri : vscode.window.activeTextEditor?.document.uri;
+    if (!target || target.scheme !== 'file') {
+      void vscode.window.showErrorMessage(S.noFile);
+      return undefined;
+    }
+    try {
+      return createOrShow(target, context, config);
+    } catch (e) {
+      void vscode.window.showErrorMessage(S.openFailed(String(e)));
+      return undefined;
+    }
+  };
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('viewbigfile.openFile', (uri?: vscode.Uri) => openFromUri(uri)),
+    vscode.commands.registerCommand('viewbigfile.toggleEdit', () => {
+      void activeViewerPanel()?.toggleEdit();
+    }),
+    vscode.commands.registerCommand('viewbigfile.save', () => {
+      activeViewerPanel()?.saveFromCommand();
+    }),
+    vscode.commands.registerCommand('viewbigfile.search', () => {
+      activeViewerPanel()?.focusSearch();
+    }),
+    vscode.commands.registerCommand('viewbigfile.searchNext', () => {
+      activeViewerPanel()?.requestNextHit();
+    }),
+    vscode.commands.registerCommand('viewbigfile.searchPrev', () => {
+      activeViewerPanel()?.requestPrevHit();
+    }),
+    vscode.commands.registerCommand('viewbigfile.gotoLine', async () => {
+      const panel = activeViewerPanel();
+      if (!panel) return;
+      const input = await vscode.window.showInputBox({
+        prompt: S.gotoPlaceholder,
+        validateInput: (v: string) => (/^\d+$/.test(v.trim()) ? undefined : S.gotoInvalid),
+      });
+      if (!input) return;
+      const line = parseInt(input.trim(), 10);
+      if (Number.isFinite(line)) panel.gotoLine(line - 1); // 1-based input → 0-based
+    }),
+  );
+
+  // Offer the viewer when a huge text document gets opened in the built-in
+  // editor. One prompt per uri per session.
+  const prompted = new Set<string>();
+  context.subscriptions.push(
+    vscode.workspace.onDidOpenTextDocument((doc) => {
+      if (doc.uri.scheme !== 'file' || config.autoOpenThresholdMB <= 0) return;
+      const key = doc.uri.toString();
+      if (prompted.has(key)) return;
+      let size = 0;
+      try {
+        size = fs.statSync(doc.uri.fsPath).size;
+      } catch {
+        return;
+      }
+      if (size <= config.autoOpenThresholdMB * 1e6) return;
+      prompted.add(key);
+      const mb = String(Math.round(size / 1e6));
+      void vscode.window
+        .showInformationMessage(S.bigFilePrompt(mb), S.openInViewer)
+        .then((pick) => {
+          if (pick === S.openInViewer) openFromUri(doc.uri);
+        });
+    }),
+  );
+
+  // Hot config swap — push the fresh values into every open viewer panel.
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (!e.affectsConfiguration('viewbigfile')) return;
+      config = readConfig();
+      forEachPanel((p) => p.updateConfig(config));
+    }),
+  );
+}
+
+export function deactivate(): void {
+  /* nothing held outside subscriptions */
+}

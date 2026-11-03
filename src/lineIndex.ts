@@ -1,0 +1,405 @@
+/**
+ * BOM detection + background line index.
+ *
+ * The scanner streams 8 MB chunks once and records the byte offset of every
+ * `sampleEvery`-th line start in a growable Float64Array (plain numbers —
+ * offsets beyond 2^31 must never truncate, plan red line #1). Line content is
+ * served by seeking to the nearest sample and walking forward, so memory stays
+ * bounded no matter how large the file is (red line #2).
+ *
+ * Newline support: \n, \r\n and lone \r in UTF-8; in UTF-16 the same code
+ * units (0A 00 for LE, 00 0A for BE). A trailing newline never creates an
+ * extra empty line; a file with content and no trailing newline has its last
+ * line counted.
+ */
+import type { RandomReadFile } from './chunkReader.js';
+import type { TextEncoding } from './protocol.js';
+
+export type { TextEncoding };
+
+/** Detects encoding from the first bytes: EF BB BF / FF FE / FE FF. */
+export function detectEncoding(head4: Buffer): TextEncoding {
+  if (head4.length >= 2 && head4[0] === 0xff && head4[1] === 0xfe) return 'utf16le';
+  if (head4.length >= 2 && head4[0] === 0xfe && head4[1] === 0xff) return 'utf16be';
+  return 'utf8'; // EF BB BF and plain files alike
+}
+
+/** BOM length for the detected encoding (0 when absent). */
+export function bomLengthFor(head4: Buffer, encoding: TextEncoding): number {
+  if (encoding === 'utf16le' || encoding === 'utf16be') return head4.length >= 2 ? 2 : 0;
+  if (head4.length >= 3 && head4[0] === 0xef && head4[1] === 0xbb && head4[2] === 0xbf) return 3;
+  return 0;
+}
+
+export interface LineIndexerOptions {
+  /** Record every N-th line start (default 1024). */
+  sampleEvery?: number;
+  /** Bytes skipped at the file head (BOM length, default 0). */
+  bomLength?: number;
+}
+
+export interface LineSpan {
+  /** Byte offset of the line's first content byte (after BOM). */
+  offset: number;
+  /** Content bytes, excluding the terminator. */
+  contentBytes: number;
+  /** Terminator bytes after the content (0 for the final unterminated line). */
+  terminatorBytes: number;
+}
+
+export interface LinesResult {
+  firstLine: number;
+  lines: string[];
+  totals: number[];
+  offsets: number[];
+}
+
+export interface ScanProgress {
+  bytesDone: number;
+  totalBytes: number;
+  lines: number;
+}
+
+const SCAN_CHUNK = 8 * 1024 * 1024;
+const WALK_CHUNK = 256 * 1024;
+/** Per-line byte cap while fetching content when maxChars is unlimited. */
+const WALK_BYTE_CAP = 8 * 1024 * 1024;
+
+export class LineIndexer {
+  readonly sampleEvery: number;
+  readonly dataStart: number;
+  private readonly reader: RandomReadFile;
+  private readonly encoding: TextEncoding;
+  private samples = new Float64Array(1024);
+  private sampleCount = 0;
+  private scanPromise: Promise<void> | undefined;
+  private scanDoneFlag = false;
+  private totalExact = 0;
+  private completedLines = 0;
+  private scannedBytes: number;
+  private progressCb?: (p: ScanProgress) => void;
+
+  constructor(reader: RandomReadFile, encoding: TextEncoding, opts?: LineIndexerOptions) {
+    this.reader = reader;
+    this.encoding = encoding;
+    this.sampleEvery = Math.max(1, Math.floor(opts?.sampleEvery ?? 1024));
+    this.dataStart = Math.max(0, Math.min(opts?.bomLength ?? 0, reader.size));
+    this.scannedBytes = this.dataStart;
+    this.appendSample(this.dataStart); // sample[0] = start of line 0
+  }
+
+  get scanDone(): boolean {
+    return this.scanDoneFlag;
+  }
+
+  /** Exact after the scan; while scanning, max(lines seen, ceil(size/100)). */
+  get totalLines(): number {
+    if (this.scanDoneFlag) return this.totalExact;
+    const seen = this.completedLines + (this.scannedBytes < this.reader.size && this.dataStart < this.reader.size ? 1 : 0);
+    return Math.max(seen, Math.ceil(this.reader.size / 100));
+  }
+
+  /** Kicks the background scan if not started; returns its completion promise. */
+  startScan(onProgress?: (p: ScanProgress) => void): Promise<void> {
+    this.ensureScanStarted(onProgress);
+    return this.scanPromise as Promise<void>;
+  }
+
+  ensureScanStarted(onProgress?: (p: ScanProgress) => void): void {
+    if (!this.scanPromise) {
+      if (onProgress) this.progressCb = onProgress;
+      this.scanPromise = this.doScan();
+      // the promise is awaited on demand — silence unhandled-rejection noise
+      void this.scanPromise.catch(() => undefined);
+    }
+  }
+
+  /**
+   * Fetches `count` lines starting at `startLine`. `maxChars` caps chars per
+   * line (host-side truncation for the webview); totals[i] is the full char
+   * count, or -1 when the line exceeded the fetch cap. Offsets are original
+   * file coordinates (edit overlay does not shift them).
+   */
+  async getLines(startLine: number, count: number, maxChars = Infinity): Promise<LinesResult> {
+    count = Math.max(0, Math.min(500, Math.floor(count)));
+    await this.ensureAvailable(startLine, count);
+    const begin = this.clampLine(startLine);
+    return this.collectFrom(begin, count, maxChars);
+  }
+
+  /** Lines starting at the line CONTAINING `offset` (search-hit jumps). */
+  async getLinesAtOffset(offset: number, count: number, maxChars = Infinity): Promise<LinesResult> {
+    count = Math.max(0, Math.min(500, Math.floor(count)));
+    this.ensureScanStarted();
+    if (!this.scanDoneFlag && offset >= this.scannedBytes) await this.scanPromise;
+    const size = this.reader.size;
+    if (size <= this.dataStart || count === 0) {
+      return { firstLine: 0, lines: [], totals: [], offsets: [] };
+    }
+    const o = Math.max(0, Math.min(offset, size - 1));
+    const k = this.greatestSampleAtOrBefore(o);
+    let started = false;
+    const out: string[] = [];
+    const totals: number[] = [];
+    const offsets: number[] = [];
+    let first = -1;
+    for await (const e of this.spansFrom(k * this.sampleEvery)) {
+      const end = e.span.offset + e.span.contentBytes + e.span.terminatorBytes;
+      if (!started && o < end) started = true;
+      if (!started && e.span.offset > o) break; // past the region (safety)
+      if (started) {
+        if (first < 0) first = e.line;
+        await this.pushLine(e.span, maxChars, out, totals, offsets);
+        if (out.length >= count) break;
+      }
+    }
+    return { firstLine: first < 0 ? 0 : first, lines: out, totals, offsets };
+  }
+
+  /** Exact byte span of one line (edit patches are built from it). */
+  async lineSpan(line: number): Promise<LineSpan | undefined> {
+    await this.ensureAvailable(line, 1);
+    for await (const e of this.spansFrom(this.clampLine(line))) {
+      if (e.line === line) return e.span;
+      if (e.line > line) return undefined;
+    }
+    return undefined;
+  }
+
+  /**
+   * Synchronous best-effort byte offset of a line start: exact on sampled
+   * lines (line % sampleEvery === 0), linear interpolation inside a sample
+   * bracket otherwise. Async paths (getLines/lineSpan) never rely on it.
+   */
+  offsetOfLine(line: number): number {
+    if (line <= 0) return this.dataStart;
+    const k = Math.floor(line / this.sampleEvery);
+    if (k >= this.sampleCount) return this.reader.size;
+    if (line === k * this.sampleEvery) return this.samples[k];
+    const s0 = this.samples[k];
+    const s1 = k + 1 < this.sampleCount ? this.samples[k + 1] : this.reader.size;
+    const frac = (line - k * this.sampleEvery) / this.sampleEvery;
+    return Math.round(s0 + frac * (s1 - s0));
+  }
+
+  // ---- internals ----
+
+  private clampLine(line: number): number {
+    const total = this.totalLines;
+    return Math.max(0, Math.min(Math.floor(line), Math.max(0, total - 1)));
+  }
+
+  private async ensureAvailable(startLine: number, count: number): Promise<void> {
+    this.ensureScanStarted();
+    if (this.scanDoneFlag) return;
+    if (startLine + count <= this.completedLines) return; // terminators already seen
+    await this.scanPromise; // wait for full completion (throws on scan error)
+  }
+
+  private async collectFrom(begin: number, count: number, maxChars: number): Promise<LinesResult> {
+    const out: string[] = [];
+    const totals: number[] = [];
+    const offsets: number[] = [];
+    if (count === 0) return { firstLine: begin, lines: out, totals, offsets };
+    let first = -1;
+    for await (const e of this.spansFrom(begin)) {
+      if (e.line < begin) continue;
+      if (first < 0) first = e.line;
+      await this.pushLine(e.span, maxChars, out, totals, offsets);
+      if (out.length >= count) break;
+    }
+    return { firstLine: first < 0 ? begin : first, lines: out, totals, offsets };
+  }
+
+  private async pushLine(
+    span: LineSpan,
+    maxChars: number,
+    out: string[],
+    totals: number[],
+    offsets: number[],
+  ): Promise<void> {
+    const capBytes =
+      maxChars === Infinity ? WALK_BYTE_CAP : Math.min(WALK_BYTE_CAP, Math.floor(maxChars) * 4 + 64);
+    const want = Math.min(span.contentBytes, capBytes);
+    const raw = want > 0 ? await this.reader.read(span.offset, want) : Buffer.alloc(0);
+    const text = this.decodeBytes(raw);
+    const full = span.contentBytes <= raw.length;
+    totals.push(full ? text.length : -1);
+    offsets.push(span.offset);
+    out.push(maxChars === Infinity ? text : text.length > maxChars ? text.slice(0, maxChars) : text);
+  }
+
+  /** Walks line spans starting at the nearest sample ≤ startLine. */
+  private async *spansFrom(startLine: number): AsyncGenerator<{ line: number; span: LineSpan }> {
+    const size = this.reader.size;
+    const step = this.encoding === 'utf8' ? 1 : 2;
+    let k = Math.floor(startLine / this.sampleEvery);
+    if (k >= this.sampleCount) k = this.sampleCount - 1;
+    if (k < 0) k = 0;
+    let pos = this.samples[k];
+    let nextLine = k * this.sampleEvery;
+    let contentStart = pos;
+    let pendingCR: number | undefined; // absolute offset of an unpaired \r
+    let buf = await this.reader.read(pos, Math.min(WALK_CHUNK, Math.max(0, size - pos)));
+    let bi = 0;
+    while (true) {
+      if (bi + step > buf.length) {
+        if (pos + buf.length >= size) break;
+        pos += buf.length;
+        buf = await this.reader.read(pos, Math.min(WALK_CHUNK, size - pos));
+        bi = 0;
+        continue;
+      }
+      const cu = this.codeAt(buf, bi);
+      const abs = pos + bi;
+      if (pendingCR !== undefined) {
+        const crAbs = pendingCR;
+        pendingCR = undefined;
+        if (cu === 0x0a) {
+          // CRLF: one terminator spanning both code units
+          yield {
+            line: nextLine++,
+            span: { offset: contentStart, contentBytes: crAbs - contentStart, terminatorBytes: abs + step - crAbs },
+          };
+          contentStart = abs + step;
+          bi += step;
+          continue;
+        }
+        // lone \r ended the line right after the CR
+        yield {
+          line: nextLine++,
+          span: { offset: contentStart, contentBytes: crAbs - contentStart, terminatorBytes: step },
+        };
+        contentStart = crAbs + step;
+        // fall through: the current code unit starts the next line
+      }
+      if (cu === 0x0a) {
+        yield {
+          line: nextLine++,
+          span: { offset: contentStart, contentBytes: abs - contentStart, terminatorBytes: step },
+        };
+        contentStart = abs + step;
+      } else if (cu === 0x0d) {
+        pendingCR = abs;
+      }
+      bi += step;
+    }
+    if (pendingCR !== undefined) {
+      yield {
+        line: nextLine++,
+        span: { offset: contentStart, contentBytes: pendingCR - contentStart, terminatorBytes: step },
+      };
+      contentStart = pendingCR + step;
+    }
+    if (contentStart < size) {
+      // final line without a terminator
+      yield { line: nextLine++, span: { offset: contentStart, contentBytes: size - contentStart, terminatorBytes: 0 } };
+    }
+  }
+
+  private codeAt(buf: Buffer, i: number): number {
+    if (this.encoding === 'utf16le') return buf[i] | (buf[i + 1] << 8);
+    if (this.encoding === 'utf16be') return (buf[i] << 8) | buf[i + 1];
+    return buf[i];
+  }
+
+  private decodeBytes(raw: Buffer): string {
+    if (this.encoding === 'utf16le') return raw.toString('utf16le');
+    if (this.encoding === 'utf16be') {
+      // swap to LE — avoids depending on the utf-16be TextDecoder label
+      const t = Buffer.from(raw);
+      for (let i = 0; i + 1 < t.length; i += 2) {
+        const b = t[i];
+        t[i] = t[i + 1];
+        t[i + 1] = b;
+      }
+      return t.toString('utf16le');
+    }
+    return raw.toString('utf8');
+  }
+
+  private greatestSampleAtOrBefore(offset: number): number {
+    let lo = 0;
+    let hi = this.sampleCount - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (this.samples[mid] <= offset) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  }
+
+  private appendSample(offset: number): void {
+    if (this.sampleCount === this.samples.length) {
+      const grown = new Float64Array(this.samples.length * 2);
+      grown.set(this.samples);
+      this.samples = grown;
+    }
+    this.samples[this.sampleCount++] = offset;
+  }
+
+  private async doScan(): Promise<void> {
+    const step = this.encoding === 'utf8' ? 1 : 2;
+    let pos = this.dataStart;
+    let pendingCR = false;
+    let lineNo = 0;
+    let lineStart = this.dataStart;
+    while (pos < this.reader.size) {
+      let len = Math.min(SCAN_CHUNK, this.reader.size - pos);
+      if (step === 2) len = Math.floor(len / 2) * 2;
+      if (len <= 0) break;
+      const buf = await this.reader.readDirect(pos, len);
+      for (let i = 0; i + step <= buf.length; i += step) {
+        const cu = this.codeAt(buf, i);
+        const abs = pos + i;
+        if (pendingCR) {
+          pendingCR = false;
+          if (cu === 0x0a) {
+            // CRLF: the \n completes the terminator — the next line starts
+            // AFTER it, and a deferred sample must use that corrected start
+            lineStart = abs + step;
+            this.maybeSample(lineNo, lineStart);
+            continue;
+          }
+          // lone \r: the provisional start after the \r is now final
+          this.maybeSample(lineNo, lineStart);
+          // fall through: cu starts the next line and is processed below
+        }
+        if (cu === 0x0a) {
+          lineNo++;
+          lineStart = abs + step;
+          this.maybeSample(lineNo, lineStart);
+        } else if (cu === 0x0d) {
+          lineNo++;
+          lineStart = abs + step; // provisional — corrected when a \n follows
+          pendingCR = true; // sample deferred until the terminator resolves
+        }
+      }
+      pos += buf.length;
+      this.completedLines = lineNo;
+      this.scannedBytes = pos;
+      this.progressCb?.({
+        bytesDone: pos - this.dataStart,
+        totalBytes: Math.max(1, this.reader.size - this.dataStart),
+        lines: lineNo,
+      });
+    }
+    if (pendingCR) {
+      this.maybeSample(lineNo, lineStart); // \r at EOF: start is final
+    }
+    if (this.dataStart < this.reader.size && lineStart < this.reader.size) lineNo++;
+    this.totalExact = lineNo;
+    this.completedLines = lineNo;
+    this.scanDoneFlag = true;
+  }
+
+  /** Appends a sample when `lineNo` is a sample boundary (line start final). */
+  private maybeSample(lineNo: number, start: number): void {
+    if (lineNo > 0 && lineNo % this.sampleEvery === 0) this.appendSample(start);
+  }
+}

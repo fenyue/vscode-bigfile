@@ -1,0 +1,12 @@
+{
+  "viewbigfile.config.title": "大文件查看器",
+  "viewbigfile.command.openFile.title": "大文件查看器：打开文件",
+  "viewbigfile.command.toggleEdit.title": "大文件查看器：切换编辑模式",
+  "viewbigfile.command.save.title": "大文件查看器：保存修改",
+  "viewbigfile.command.search.title": "大文件查看器：在文件中搜索",
+  "viewbigfile.command.searchNext.title": "大文件查看器：下一个匹配",
+  "viewbigfile.command.searchPrev.title": "大文件查看器：上一个匹配",
+  "viewbigfile.command.gotoLine.title": "大文件查看器：跳转到行",
+  "viewbigfile.autoOpenThresholdMB.description": "内置编辑器打开超过该大小（MB）的文本文件时，提示改用 Big File Viewer 打开。设为 0 可禁用提示。",
+  "viewbigfile.maxLineDisplayChars.description": "每行获取并渲染的最大字符数。超长行会被截断并显示省略标记（截断只影响显示，不会修改文件本身）。"
+}

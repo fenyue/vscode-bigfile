@@ -1,0 +1,36 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { loadStrings } from '../i18n.js';
+
+test('zh* languages select the Chinese table', () => {
+  for (const lang of ['zh', 'zh-cn', 'zh-tw', 'ZH-CN', 'zh_CN']) {
+    const s = loadStrings(lang);
+    assert.equal(s.readOnly, '只读', `language=${lang}`);
+    assert.ok(s.bigFilePrompt('100').includes('Big File Viewer'), `language=${lang}`);
+  }
+});
+
+test('everything else falls back to English', () => {
+  for (const lang of ['en', 'en-US', 'fr', 'de', 'ja', '']) {
+    const s = loadStrings(lang);
+    assert.equal(s.readOnly, 'Read-only', `language=${lang}`);
+    assert.ok(s.bigFilePrompt('100').includes('100 MB'), `language=${lang}`);
+  }
+});
+
+test('function templates render distinct output per table', () => {
+  assert.equal(loadStrings('zh-cn').openFailed('X'), '打开失败: X');
+  assert.equal(loadStrings('en').openFailed('X'), 'Open failed: X');
+});
+
+test('webview subset is plain strings only (postMessage-safe)', () => {
+  for (const lang of ['zh-cn', 'en']) {
+    const { webviewStrings } = require('../i18n.js') as typeof import('../i18n.js');
+    const sub = webviewStrings(loadStrings(lang));
+    for (const value of Object.values(sub)) {
+      assert.equal(typeof value, 'string');
+    }
+    assert.ok(sub.linesFmt.includes('{n}'));
+    JSON.stringify(sub); // must be serializable
+  }
+});

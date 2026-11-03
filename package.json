@@ -1,0 +1,140 @@
+{
+  "name": "viewbigfile",
+  "displayName": "Big File Viewer",
+  "description": "Open huge text/log files (4 GB+) instantly: chunked reads, virtualized scrolling, background line index, streaming search and safe line editing.",
+  "version": "0.1.0",
+  "publisher": "fenyue",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fenyue/vscode-bigfile"
+  },
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "big file",
+    "large file",
+    "log viewer",
+    "huge text",
+    "streaming search",
+    "virtual scrolling",
+    "file viewer"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "viewbigfile.openFile",
+        "title": "%viewbigfile.command.openFile.title%"
+      },
+      {
+        "command": "viewbigfile.toggleEdit",
+        "title": "%viewbigfile.command.toggleEdit.title%"
+      },
+      {
+        "command": "viewbigfile.save",
+        "title": "%viewbigfile.command.save.title%"
+      },
+      {
+        "command": "viewbigfile.search",
+        "title": "%viewbigfile.command.search.title%"
+      },
+      {
+        "command": "viewbigfile.searchNext",
+        "title": "%viewbigfile.command.searchNext.title%"
+      },
+      {
+        "command": "viewbigfile.searchPrev",
+        "title": "%viewbigfile.command.searchPrev.title%"
+      },
+      {
+        "command": "viewbigfile.gotoLine",
+        "title": "%viewbigfile.command.gotoLine.title%"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "viewbigfile.search",
+        "key": "ctrl+f",
+        "when": "viewbigfileViewerFocused"
+      },
+      {
+        "command": "viewbigfile.searchNext",
+        "key": "f3",
+        "when": "viewbigfileViewerFocused"
+      },
+      {
+        "command": "viewbigfile.searchPrev",
+        "key": "shift+f3",
+        "when": "viewbigfileViewerFocused"
+      },
+      {
+        "command": "viewbigfile.gotoLine",
+        "key": "ctrl+g",
+        "when": "viewbigfileViewerFocused"
+      },
+      {
+        "command": "viewbigfile.save",
+        "key": "ctrl+s",
+        "when": "viewbigfileViewerFocused && viewbigfileEditable"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "viewbigfile.openFile",
+          "when": "!explorerResourceIsFolder",
+          "group": "navigation"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "viewbigfile.openFile",
+          "when": "resourceScheme == file",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "%viewbigfile.config.title%",
+      "properties": {
+        "viewbigfile.autoOpenThresholdMB": {
+          "type": "number",
+          "default": 100,
+          "description": "%viewbigfile.autoOpenThresholdMB.description%"
+        },
+        "viewbigfile.maxLineDisplayChars": {
+          "type": "number",
+          "default": 2000,
+          "description": "%viewbigfile.maxLineDisplayChars.description%"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "node esbuild.js --production",
+    "compile": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "typecheck": "tsc -p tsconfig.json",
+    "pretest": "tsc -p tsconfig.test.json",
+    "test": "node --test \"out-test/test/*.js\"",
+    "test:integration": "npm run compile && npm run pretest && node scripts/run-integration.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/vscode": "^1.75.0",
+    "@vscode/test-cli": "^0.0.15",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^3.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.5.0"
+  }
+}
