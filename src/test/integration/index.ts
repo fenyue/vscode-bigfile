@@ -28,6 +28,10 @@ interface PanelBridge {
   editLineForTest(line: number, text: string): Promise<void>;
   saveForTest(): Promise<{ ok: boolean; error?: string }>;
   webviewHtmlHasNonce(): boolean;
+  setEncodingForTest(setting: string): void;
+  getEncodingSetting(): string;
+  getLanguage(): string;
+  getTabSize(): number;
   dispose(): void;
 }
 
@@ -97,6 +101,35 @@ export async function run(): Promise<void> {
       pBom.dispose();
     } finally {
       rm(fBom);
+    }
+
+    // encoding / language / tab-width surface of the panel
+    assert.equal(panel.getEncodingSetting(), 'auto');
+    assert.equal(panel.getLanguage(), 'log', '.log files use the log highlighter');
+    assert.ok(panel.getTabSize() >= 1, `tab size follows editor.tabSize (got ${panel.getTabSize()})`);
+
+    // BOM-less GBK: auto-detection cannot know the code page (it lands on
+    // windows-1252), an explicit switch decodes it; same newline width so the
+    // line index is kept and only the decoder is swapped.
+    const gbk = Buffer.concat([
+      Buffer.from([0xd6, 0xd0, 0xce, 0xc4]), Buffer.from('\n', 'latin1'), // 中文
+      Buffer.from([0xc4, 0xe3, 0xba, 0xc3]), Buffer.from('\n', 'latin1'), // 你好
+    ]);
+    const fGbk = makeFile('gbk.txt', gbk);
+    try {
+      const pGbk = await openPanel(fGbk);
+      assert.equal(pGbk.getState().totalLines, 2);
+      pGbk.setEncodingForTest('gbk');
+      assert.equal(pGbk.getEncodingSetting(), 'gbk');
+      assert.equal(pGbk.getState().encoding, 'gbk');
+      const dec = await pGbk.reqLinesForTest(0, 2);
+      assert.deepEqual(dec.lines, ['中文', '你好'], 'setEncoding must switch line decoding');
+      const gbkHit = await pGbk.searchForTest('你好', true);
+      assert.equal(gbkHit.length, 1, 'CJK needle must be found in the decoded domain');
+      assert.equal(gbkHit[0].offset, 5);
+      pGbk.dispose();
+    } finally {
+      rm(fGbk);
     }
 
     // 2. search: hit count + first hit offset

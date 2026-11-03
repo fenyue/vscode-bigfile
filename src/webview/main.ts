@@ -7,10 +7,22 @@
  *
  * All untrusted content (file lines, needles, totals) is rendered through
  * textContent / createElement only — never innerHTML (red line #5). Search
- * highlights are <mark> elements built the same way.
+ * highlights are <mark> elements built the same way, and syntax tokens are
+ * plain <span class="tok-*"> wrappers split at search-mark boundaries.
+ *
+ * Search / go-to-line / toasts live in self-drawn centered overlays (the host
+ * toolbar only carries mode buttons, the encoding dropdown and the status).
  */
 import { lineToScroll, scrollToLine, spacerHeight } from './scrollMath.js';
-import type { WebviewStrings, HostToWebviewMsg, SearchHitJson } from '../protocol.js';
+import type { Token } from './highlight.js';
+import { highlightLine } from './highlight.js';
+import type {
+  WebviewStrings,
+  HostToWebviewMsg,
+  SearchHitJson,
+  EncodingOptionJson,
+  EncodingSetting,
+} from '../protocol.js';
 
 declare function acquireVsCodeApi(): { postMessage(msg: unknown): void };
 
@@ -20,11 +32,19 @@ const ROW_H = 18;
 const OVERSCAN = 10;
 const SPACER_MAX = 1 << 20;
 const CACHE_LIMIT = 8000;
+const TOKEN_CACHE_LIMIT = 4000;
+const TOAST_MS = 3000;
 
 interface LineEntry {
   text: string;
   total: number; // full char count, -1 = unknown (line beyond fetch cap)
   offset: number; // original byte offset of the line start
+}
+
+interface Mark {
+  line: number;
+  start: number;
+  end: number;
 }
 
 // English placeholders until the host init message lands (labels swap then).
@@ -49,6 +69,12 @@ let STR: WebviewStrings = {
   indexingFmt: 'indexing {p}%',
   searchingFmt: 'searching {p}%',
   editHint: 'Click a line to edit it. Enter commits and moves down, Esc cancels.',
+  editTruncated: 'This line is display-truncated — editing it would drop the rest.',
+  goto: 'Go to',
+  gotoTitle: 'Go to line',
+  go: 'Go',
+  encoding: 'Encoding',
+  auto: 'Auto',
 };
 
 let totalLines = 0;
@@ -57,6 +83,11 @@ let spacerH = ROW_H;
 let maxChars = 2000;
 let size = 0;
 let encoding = 'utf8';
+let encodingSetting: EncodingSetting = 'auto';
+let encodingOptionsList: EncodingOptionJson[] = [{ id: 'auto', label: 'Auto' }];
+let tabSize = 4;
+let syntaxHighlight = true;
+let language = 'plain';
 let editMode = false;
 let dirtyFlag = false;
 let hits: SearchHitJson[] = [];
@@ -64,21 +95,24 @@ let hitsTruncated = false;
 let curHit = -1;
 let searchPct = -1;
 let indexPct = 0; // background line-index progress (shown until scanDone)
-let pendingMark: { line: number; start: number; end: number } | null = null;
+let pendingMark: Mark | null = null;
 let editingLine = -1;
 let inflightKey = '';
+let searchNeedle = '';
+let searchFinished = false;
 
 const lineCache = new Map<number, LineEntry>();
+const tokenCache = new Map<number, { text: string; tokens: Token[] }>();
 const rowEls = new Map<number, { root: HTMLElement; ln: HTMLElement; ct: HTMLElement }>();
 
-// ---- DOM skeleton (host HTML provides #toolbar/#scroller/#spacer/#rows) ----
+// ---- DOM skeleton (host HTML provides the placeholder divs) ----
 const toolbar = document.getElementById('toolbar') as HTMLElement;
 const scroller = document.getElementById('scroller') as HTMLElement;
 const spacer = document.getElementById('spacer') as HTMLElement;
 const rowsEl = document.getElementById('rows') as HTMLElement;
+const dialogLayer = document.getElementById('dialogLayer') as HTMLElement;
+const toastLayer = document.getElementById('toastLayer') as HTMLElement;
 
-const searchWrap = document.createElement('div');
-searchWrap.style.display = 'none';
 const searchInput = document.createElement('input');
 searchInput.type = 'text';
 const caseBtn = mkBtn('', 'secondary', true);
@@ -87,15 +121,20 @@ const nextBtn = mkBtn('▼', 'secondary');
 const countLabel = document.createElement('span');
 countLabel.className = 'count';
 const closeBtn = mkBtn('✕', 'secondary');
-searchWrap.append(searchInput, caseBtn, prevBtn, nextBtn, countLabel, closeBtn);
+const gotoInput = document.createElement('input');
+gotoInput.type = 'text';
+const goBtn = mkBtn('', 'secondary');
 
+const searchBtn = mkBtn('', 'secondary');
 const editBtn = mkBtn('', 'secondary');
 const saveBtn = mkBtn('', 'secondary');
+const encodingSel = document.createElement('select');
+encodingSel.className = 'encoding';
 const statusEl = document.createElement('span');
 statusEl.className = 'status';
 const hintEl = document.createElement('span');
 hintEl.className = 'status';
-toolbar.append(searchWrap, editBtn, saveBtn, statusEl);
+toolbar.append(searchBtn, editBtn, saveBtn, encodingSel, statusEl);
 
 function mkBtn(label: string, cls: string, toggle = false): HTMLButtonElement {
   const b = document.createElement('button');
@@ -105,15 +144,105 @@ function mkBtn(label: string, cls: string, toggle = false): HTMLButtonElement {
   return b;
 }
 
+// ---- centered dialog (find / go to line) ----
+const dialog = document.createElement('div');
+dialog.className = 'dialog';
+const dlgHead = document.createElement('div');
+dlgHead.className = 'dlg-head';
+const dlgTitle = document.createElement('span');
+dlgTitle.className = 'dlg-title';
+dlgHead.appendChild(dlgTitle);
+const dlgBody = document.createElement('div');
+dlgBody.className = 'dlg-body';
+dlgBody.append(searchInput, caseBtn, prevBtn, nextBtn, countLabel, gotoInput, goBtn, closeBtn);
+dialog.append(dlgHead, dlgBody);
+dialogLayer.appendChild(dialog);
+makeDraggable(dlgHead, dialog);
+
+let dialogMode: 'find' | 'goto' = 'find';
+
+function openDialog(mode: 'find' | 'goto'): void {
+  dialogMode = mode;
+  const isFind = mode === 'find';
+  dlgTitle.textContent = isFind ? STR.search : STR.gotoTitle;
+  for (const el of [searchInput, caseBtn, prevBtn, nextBtn, countLabel]) el.style.display = isFind ? '' : 'none';
+  gotoInput.style.display = isFind ? 'none' : '';
+  goBtn.style.display = isFind ? 'none' : '';
+  centerDialog();
+  dialogLayer.classList.add('open');
+  if (isFind) {
+    searchInput.focus();
+    searchInput.select();
+  } else {
+    gotoInput.focus();
+    gotoInput.select();
+  }
+}
+
+function closeDialog(): void {
+  dialogLayer.classList.remove('open');
+}
+
+function centerDialog(): void {
+  dialog.style.position = 'relative';
+  dialog.style.left = '';
+  dialog.style.top = '';
+  dialog.style.transform = '';
+  dialog.style.margin = '';
+}
+
+/** Pointer-drag any overlay element by its handle (left button only). */
+function makeDraggable(handle: HTMLElement, box: HTMLElement): void {
+  handle.addEventListener('pointerdown', (ev: PointerEvent) => {
+    if (ev.button !== 0) return;
+    const rect = box.getBoundingClientRect();
+    box.style.position = 'fixed';
+    box.style.left = `${rect.left}px`;
+    box.style.top = `${rect.top}px`;
+    box.style.transform = 'none';
+    box.style.margin = '0';
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const left0 = rect.left;
+    const top0 = rect.top;
+    const move = (e: PointerEvent): void => {
+      box.style.left = `${left0 + (e.clientX - startX)}px`;
+      box.style.top = `${top0 + (e.clientY - startY)}px`;
+    };
+    const up = (): void => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    ev.preventDefault();
+  });
+}
+
+// ---- toast ----
+function showToast(text: string, kind: 'info' | 'warn' | 'error' = 'info'): void {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = text;
+  makeDraggable(el, el);
+  toastLayer.appendChild(el);
+  window.setTimeout(() => el.remove(), TOAST_MS);
+}
+
 function applyStrings(): void {
   searchInput.placeholder = STR.searchPlaceholder;
   caseBtn.textContent = STR.caseSensitive;
   nextBtn.textContent = STR.nextHit;
   prevBtn.textContent = STR.prevHit;
   closeBtn.textContent = STR.close;
+  searchBtn.textContent = STR.search;
   editBtn.textContent = STR.edit;
   saveBtn.textContent = STR.save;
+  goBtn.textContent = STR.go;
+  gotoInput.placeholder = STR.gotoTitle;
   hintEl.textContent = STR.editHint;
+  renderEncoding();
+  if (dialogLayer.classList.contains('open')) dlgTitle.textContent = dialogMode === 'find' ? STR.search : STR.gotoTitle;
   updateToolbar();
 }
 
@@ -121,38 +250,93 @@ function applyStrings(): void {
 let searchTimer = 0;
 searchInput.addEventListener('input', () => {
   window.clearTimeout(searchTimer);
-  searchTimer = window.setTimeout(() => {
-    vscode.postMessage({ type: 'search', needle: searchInput.value, caseSensitive: caseBtn.dataset.on === '1' });
-  }, 250);
+  searchTimer = window.setTimeout(() => submitSearch(), 250);
 });
+searchInput.addEventListener('keydown', (e: KeyboardEvent) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    window.clearTimeout(searchTimer);
+    submitSearch();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeDialog();
+  }
+});
+
+function submitSearch(): void {
+  searchNeedle = searchInput.value;
+  searchFinished = false;
+  searchPct = -1;
+  countLabel.textContent = '';
+  vscode.postMessage({ type: 'search', needle: searchNeedle, caseSensitive: caseBtn.dataset.on === '1' });
+}
+
 caseBtn.addEventListener('click', () => {
   const on = caseBtn.dataset.on === '1';
   caseBtn.dataset.on = on ? '0' : '1';
   caseBtn.classList.toggle('on', !on);
-  if (searchInput.value) {
-    vscode.postMessage({ type: 'search', needle: searchInput.value, caseSensitive: !on });
-  }
+  if (searchInput.value) submitSearch();
 });
 nextBtn.addEventListener('click', () => vscode.postMessage({ type: 'searchNext', fromOffset: topOffset() }));
 prevBtn.addEventListener('click', () => vscode.postMessage({ type: 'searchPrev', fromOffset: topOffset() }));
-closeBtn.addEventListener('click', () => showSearch(false));
+closeBtn.addEventListener('click', () => closeDialog());
+searchBtn.addEventListener('click', () => openDialog('find'));
 editBtn.addEventListener('click', () => vscode.postMessage({ type: 'editToggle' }));
 saveBtn.addEventListener('click', () => vscode.postMessage({ type: 'save' }));
+encodingSel.addEventListener('change', () => {
+  vscode.postMessage({ type: 'setEncoding', setting: encodingSel.value });
+});
 
-function showSearch(on: boolean): void {
-  searchWrap.style.display = on ? 'flex' : 'none';
-  if (on) {
-    searchInput.focus();
-    searchInput.select();
+gotoInput.addEventListener('keydown', (e: KeyboardEvent) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    submitGoto();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeDialog();
   }
+});
+goBtn.addEventListener('click', () => submitGoto());
+
+function submitGoto(): void {
+  const raw = gotoInput.value.trim();
+  if (!/^\d+$/.test(raw)) {
+    showToast(`${STR.gotoTitle}: ${raw}`, 'warn');
+    return;
+  }
+  const line = parseInt(raw, 10);
+  if (!Number.isFinite(line) || line < 1) {
+    showToast(`${STR.gotoTitle}: ${raw}`, 'warn');
+    return;
+  }
+  vscode.postMessage({ type: 'gotoLineRequest', line: line - 1 }); // 1-based input
+  closeDialog();
 }
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (editingLine >= 0) return; // row editor handles its own Esc
-    if (searchWrap.style.display !== 'none') showSearch(false);
+    if (dialogLayer.classList.contains('open')) closeDialog();
   }
 });
+
+// ---- encoding dropdown ----
+function labelOf(id: EncodingSetting): string {
+  const hit = encodingOptionsList.find((o) => o.id === id);
+  return hit ? hit.label : id;
+}
+
+function renderEncoding(): void {
+  encodingSel.textContent = '';
+  for (const o of encodingOptionsList) {
+    const opt = document.createElement('option');
+    opt.value = o.id;
+    opt.textContent = o.label;
+    encodingSel.appendChild(opt);
+  }
+  encodingSel.value = encodingSetting;
+  encodingSel.title = `${STR.encoding}: ${labelOf(encodingSetting)}`;
+}
 
 // ---- virtual scroll ----
 function relayout(): void {
@@ -192,6 +376,9 @@ function render(): void {
 
   for (const [line, r] of rowEls) {
     if (line < lo || line >= hi) {
+      // Scrolling an active editor out of the viewport must commit, never
+      // silently drop the edit (blur does not fire when the node is removed).
+      if (editingLine === line) commitEdit();
       r.root.remove();
       rowEls.delete(line);
       if (editingLine === line) editingLine = -1;
@@ -229,7 +416,22 @@ function render(): void {
   }
 }
 
-/** Row content — textContent only; untrusted data never touches innerHTML. */
+// ---- syntax tokens ----
+function tokensFor(line: number, text: string): Token[] | null {
+  if (!syntaxHighlight || language === 'plain') return null;
+  const cached = tokenCache.get(line);
+  if (cached && cached.text === text) return cached.tokens;
+  const tokens = highlightLine(text, language);
+  tokenCache.set(line, { text, tokens });
+  if (tokenCache.size > TOKEN_CACHE_LIMIT) tokenCache.clear();
+  return tokens;
+}
+
+function resetTokenCache(): void {
+  tokenCache.clear();
+}
+
+/** Row content — createElement/textContent only; untrusted data never hits innerHTML. */
 function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLElement }, entry: LineEntry | undefined): void {
   r.ln.textContent = String(i + 1);
   if (!entry) {
@@ -242,29 +444,112 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
   // active row editor owns the DOM — don't clobber mid-edit
   if (editingLine === i && r.ct.isContentEditable) return;
 
-  r.ct.textContent = '';
   const mark = pendingMark && pendingMark.line === i ? pendingMark : null;
-  let text = entry.text;
+  const text = entry.text;
   let suffix: string | null = null;
   if (entry.total > text.length) suffix = STR.moreFmt.replace('{n}', String(entry.total - text.length));
   else if (entry.total < 0 && text.length >= maxChars) suffix = '…';
-  if (mark && mark.end > mark.start && mark.start <= text.length) {
-    const s = Math.max(0, Math.min(mark.start, text.length));
-    const e = Math.max(s, Math.min(mark.end, text.length));
-    r.ct.appendChild(document.createTextNode(text.slice(0, s)));
-    const m = document.createElement('mark');
-    m.textContent = text.slice(s, e);
-    r.ct.appendChild(m);
-    r.ct.appendChild(document.createTextNode(text.slice(e)));
-  } else {
-    r.ct.textContent = text;
-  }
+
+  const tokens = tokensFor(i, text);
+  if (tokens && tokens.length > 0) renderRichText(r.ct, text, tokens, mark);
+  else renderPlainText(r.ct, text, mark);
+
   if (suffix) {
     const sfx = document.createElement('span');
     sfx.textContent = suffix;
     sfx.style.opacity = '0.7';
     r.ct.appendChild(sfx);
   }
+}
+
+function renderPlainText(ct: HTMLElement, text: string, mark: Mark | null): void {
+  ct.textContent = '';
+  if (mark && mark.end > mark.start && mark.start <= text.length) {
+    const s = Math.max(0, Math.min(mark.start, text.length));
+    const e = Math.max(s, Math.min(mark.end, text.length));
+    ct.appendChild(document.createTextNode(text.slice(0, s)));
+    const m = document.createElement('mark');
+    m.textContent = text.slice(s, e);
+    ct.appendChild(m);
+    ct.appendChild(document.createTextNode(text.slice(e)));
+  } else {
+    ct.textContent = text;
+  }
+}
+
+/** Emits token spans split at search-mark boundaries (one pass, no overlap). */
+function renderRichText(ct: HTMLElement, text: string, tokens: Token[], mark: Mark | null): void {
+  ct.textContent = '';
+  let mStart = -1;
+  let mEnd = -1;
+  if (mark && mark.end > mark.start) {
+    mStart = Math.max(0, Math.min(mark.start, text.length));
+    mEnd = Math.max(mStart, Math.min(mark.end, text.length));
+  }
+  const cuts: number[] = [0, text.length];
+  for (const t of tokens) {
+    if (t.start > 0 && t.start < text.length) cuts.push(t.start);
+    if (t.end > 0 && t.end < text.length) cuts.push(t.end);
+  }
+  if (mStart >= 0) cuts.push(mStart, mEnd);
+  const bounds = [...new Set(cuts)].sort((a, b) => a - b);
+  let ti = 0;
+  for (let k = 0; k + 1 < bounds.length; k++) {
+    const s = bounds[k];
+    const e = bounds[k + 1];
+    if (e <= s) continue;
+    while (ti < tokens.length && tokens[ti].end <= s) ti++;
+    const cls = ti < tokens.length && tokens[ti].start <= s && tokens[ti].end >= e ? tokens[ti].cls : null;
+    const slice = text.slice(s, e);
+    if (cls === null) ct.appendChild(document.createTextNode(slice));
+    else {
+      const sp = document.createElement('span');
+      sp.className = cls;
+      sp.textContent = slice;
+      ct.appendChild(sp);
+    }
+  }
+  // mark overlay: wrap the exact range by rebuilding it as <mark> segments
+  if (mStart >= 0 && mEnd > mStart) wrapRangeInMark(ct, mStart, mEnd);
+}
+
+/**
+ * Re-wraps [start, end) of an already tokenized cell in <mark> elements,
+ * preserving the token spans that intersect the range. Runs only for the one
+ * row that carries the active search hit.
+ */
+function wrapRangeInMark(ct: HTMLElement, start: number, end: number): void {
+  const kids = Array.from(ct.childNodes);
+  const frag = document.createDocumentFragment();
+  let pos = 0;
+  for (const node of kids) {
+    const len = (node.textContent ?? '').length;
+    const nodeStart = pos;
+    const nodeEnd = pos + len;
+    pos = nodeEnd;
+    if (len === 0) continue;
+    if (nodeEnd <= start || nodeStart >= end) {
+      frag.appendChild(node);
+      continue;
+    }
+    const inside = Math.max(start, nodeStart) - nodeStart;
+    const insideEnd = Math.min(end, nodeEnd) - nodeStart;
+    const content = node.textContent ?? '';
+    if (inside > 0) frag.appendChild(document.createTextNode(content.slice(0, inside)));
+    const m = document.createElement('mark');
+    const mid = content.slice(inside, insideEnd);
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const sp = (node as HTMLElement).cloneNode(false) as HTMLElement;
+      sp.textContent = mid;
+      m.appendChild(sp);
+    } else {
+      m.appendChild(document.createTextNode(mid));
+    }
+    frag.appendChild(m);
+    if (insideEnd < len) frag.appendChild(document.createTextNode(content.slice(insideEnd)));
+  }
+  ct.textContent = '';
+  ct.appendChild(frag);
 }
 
 function hitsLowerBound(offset: number): number {
@@ -302,6 +587,17 @@ function wireRowEdit(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTM
 
 function beginEdit(i: number, ct: HTMLElement): void {
   commitEdit();
+  const entry = lineCache.get(i);
+  if (!entry) return;
+  // Never write back a display-truncated line: entry.text is only the visible
+  // slice and committing it would delete the rest of the real line.
+  if (entry.total < 0 || entry.total > entry.text.length) {
+    showToast(STR.editTruncated, 'warn');
+    return;
+  }
+  // Strip token spans and the "…(+n more)" truncation suffix: the editor must
+  // hold the raw line text, and the commit reads textContent back verbatim.
+  ct.textContent = entry.text;
   editingLine = i;
   ct.contentEditable = 'true';
   ct.focus();
@@ -317,7 +613,6 @@ function beginEdit(i: number, ct: HTMLElement): void {
 }
 
 function editKeydown(e: KeyboardEvent): void {
-  const ct = e.currentTarget as HTMLElement;
   if (e.key === 'Enter') {
     e.preventDefault();
     const base = editingLine; // capture before commit clears it
@@ -355,7 +650,7 @@ function cancelEdit(): void {
   if (!r) return;
   cleanupEditor(r.ct);
   const cached = lineCache.get(line);
-  fillRow(line, r, cached); // restore original text
+  fillRow(line, r, cached); // restore original text (tokens included)
 }
 
 function cleanupEditor(ct: HTMLElement): void {
@@ -382,10 +677,19 @@ function fmtInt(n: number): string {
   return n.toLocaleString('en-US');
 }
 
+function updateCount(): void {
+  if (hits.length > 0) {
+    const i = curHit >= 0 ? curHit + 1 : 0;
+    countLabel.textContent = STR.hitsOfFmt.replace('{i}', String(i)).replace('{n}', fmtInt(hits.length)) + (hitsTruncated ? '+' : '');
+  } else {
+    countLabel.textContent = searchNeedle.length > 0 && searchFinished ? STR.noHits : '';
+  }
+}
+
 function updateToolbar(): void {
   saveBtn.classList.toggle('dirty', dirtyFlag);
   editBtn.classList.toggle('on', editMode);
-  const parts: string[] = [fmtSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), encoding.toUpperCase()];
+  const parts: string[] = [fmtSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), labelOf(encoding as EncodingSetting)];
   if (!scanDone) parts.push(STR.indexingFmt.replace('{p}', String(indexPct)));
   if (searchPct >= 0) parts.push(STR.searchingFmt.replace('{p}', String(searchPct)));
   if (editMode) {
@@ -395,20 +699,27 @@ function updateToolbar(): void {
     parts.push(STR.readOnly);
   }
   statusEl.textContent = parts.join(' · ');
-  if (hits.length === 0) {
-    countLabel.textContent = hitsTruncated ? STR.noHits : '';
-    if (!hitsTruncated) countLabel.textContent = '';
-  } else {
-    const i = curHit >= 0 ? curHit + 1 : 0;
-    countLabel.textContent = STR.hitsOfFmt.replace('{i}', String(i)).replace('{n}', fmtInt(hits.length)) + (hitsTruncated ? '+' : '');
-  }
+  updateCount();
 }
 
 function resetCache(): void {
+  // A config/reload that tears down the rows must not silently drop an edit.
+  if (editingLine >= 0) commitEdit();
   lineCache.clear();
+  tokenCache.clear();
   for (const [, r] of rowEls) r.root.remove();
   rowEls.clear();
   editingLine = -1;
+  // A reload/config clears the cache but the viewport key is unchanged; without
+  // resetting it render() would think a request is still in flight and never
+  // refetch the visible rows.
+  inflightKey = '';
+}
+
+function applyTabSize(n: number): void {
+  const v = Number.isFinite(n) && n > 0 ? Math.floor(n) : 4;
+  tabSize = v;
+  document.documentElement.style.setProperty('--tab-size', String(v));
 }
 
 // ---- host messages ----
@@ -419,18 +730,28 @@ window.addEventListener('message', (ev: MessageEvent) => {
       STR = m.strings;
       size = m.size;
       encoding = m.encoding;
+      encodingSetting = m.encodingSetting;
+      if (m.encodingOptions && m.encodingOptions.length > 0) encodingOptionsList = m.encodingOptions;
+      applyTabSize(m.tabSize);
+      syntaxHighlight = m.syntaxHighlight;
+      language = m.language;
       totalLines = m.totalLines;
       scanDone = m.scanDone;
       maxChars = m.maxLineDisplayChars;
       editMode = m.editMode;
       dirtyFlag = m.dirty;
       searchPct = -1;
+      resetTokenCache();
       applyStrings();
       relayout();
       break;
     case 'config':
       maxChars = m.maxLineDisplayChars;
+      applyTabSize(m.tabSize);
+      syntaxHighlight = m.syntaxHighlight;
+      language = m.language;
       resetCache();
+      applyStrings();
       render();
       break;
     case 'lines': {
@@ -460,6 +781,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       hitsTruncated = m.truncated;
       curHit = -1;
       searchPct = -1;
+      searchFinished = true;
       pendingMark = null;
       updateToolbar();
       render();
@@ -472,6 +794,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       updateToolbar();
       break;
     case 'gotoLine':
+      closeDialog();
+      pendingMark = null;
       scroller.scrollTop = lineToScroll(m.line, totalLines, spacerH, ROW_H, scroller.clientHeight);
       render();
       break;
@@ -493,6 +817,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'lineUpdated': {
       const prev = lineCache.get(m.line);
       lineCache.set(m.line, { text: m.text, total: m.total, offset: prev?.offset ?? 0 });
+      tokenCache.delete(m.line);
       render();
       break;
     }
@@ -500,24 +825,39 @@ window.addEventListener('message', (ev: MessageEvent) => {
       if (m.ok) {
         dirtyFlag = false;
         searchPct = -1;
-        statusEl.textContent = `${statusEl.textContent ?? ''} · ${STR.saved}`;
+        showToast(STR.saved, 'info');
       } else {
-        statusEl.textContent = m.error ?? '';
+        showToast(m.error ?? STR.save, 'error');
       }
       updateToolbar();
       break;
     case 'reload':
       size = m.size;
       encoding = m.encoding;
+      encodingSetting = m.encodingSetting;
+      if (m.encodingOptions && m.encodingOptions.length > 0) encodingOptionsList = m.encodingOptions;
+      applyTabSize(m.tabSize);
+      syntaxHighlight = m.syntaxHighlight;
+      language = m.language;
       totalLines = m.totalLines;
       scanDone = m.scanDone;
       pendingMark = null;
       curHit = -1;
+      hits = [];
+      hitsTruncated = false;
+      searchFinished = false;
       resetCache();
+      applyStrings();
       relayout();
       break;
+    case 'toast':
+      showToast(m.text, m.kind);
+      break;
     case 'openSearch':
-      showSearch(true);
+      openDialog('find');
+      break;
+    case 'openGoto':
+      openDialog('goto');
       break;
     case 'doSearchNext':
       vscode.postMessage({ type: 'searchNext', fromOffset: topOffset() });

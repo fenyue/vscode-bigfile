@@ -8,5 +8,7 @@
   "viewbigfile.command.searchPrev.title": "Big File Viewer: Previous Search Hit",
   "viewbigfile.command.gotoLine.title": "Big File Viewer: Go to Line",
   "viewbigfile.autoOpenThresholdMB.description": "When a text file larger than this many megabytes is opened with the built-in editor, offer to open it in Big File Viewer instead. Set to 0 to disable the prompt.",
-  "viewbigfile.maxLineDisplayChars.description": "Maximum characters fetched and rendered per line. Longer lines are truncated with an ellipsis marker (the underlying file is never modified by truncation)."
+  "viewbigfile.maxLineDisplayChars.description": "Maximum characters fetched and rendered per line. Longer lines are truncated with an ellipsis marker (the underlying file is never modified by truncation).",
+  "viewbigfile.encoding.description": "Text encoding used to decode the file. 'auto' detects a BOM first, then a 64 KB sample (BOM-less UTF-16, UTF-8 validation, windows-1252 fallback). Switching encoding in the viewer rebuilds the line index when the newline width changes.",
+  "viewbigfile.syntaxHighlight.description": "Highlight the syntax of the visible lines (JavaScript/TypeScript, JSON, C/C++, Python, shell, Go, Rust, Java, SQL, YAML, INI, markup, CSS, Markdown) plus timestamp and log-level coloring. Per-line only: no cross-line block state."
 }

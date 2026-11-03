@@ -12,16 +12,37 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { ChunkReader } from './chunkReader.js';
-import { LineIndexer, detectEncoding, bomLengthFor } from './lineIndex.js';
+import { LineIndexer, bomLengthFor } from './lineIndex.js';
 import type { LinesResult, ScanProgress } from './lineIndex.js';
 import { searchFile } from './searcher.js';
 import { EditSession, applyPatchesInPlace, applyPatchesRewrite, fileUnchanged, BytePatch } from './edits.js';
 import { loadStrings, webviewStrings, BigFileStrings } from './i18n.js';
-import type { TextEncoding, WebviewToHostMsg, LinesMsg, InitMsg, GotoOffsetMsg } from './protocol.js';
+import {
+  EncodingSetting,
+  decodeTextRaw,
+  encodeText,
+  encodingOptions,
+  isUtf16,
+  parseEncodingSetting,
+  resolveAutoEncoding,
+  scanCompatible,
+} from './encoding.js';
+import { detectLanguage } from './webview/highlight.js';
+import type {
+  TextEncoding,
+  WebviewToHostMsg,
+  LinesMsg,
+  InitMsg,
+  GotoOffsetMsg,
+  ReloadMsg,
+} from './protocol.js';
 
 export interface ViewerConfig {
   autoOpenThresholdMB: number;
   maxLineDisplayChars: number;
+  /** Raw `viewbigfile.encoding` setting ('auto' or an encoding id). */
+  encoding: string;
+  syntaxHighlight: boolean;
 }
 
 export type SaveResult = { ok: true } | { ok: false; error: string };
@@ -76,6 +97,10 @@ body { display: flex; flex-direction: column;
 #toolbar button.dirty { outline: 2px solid var(--vscode-editorWarning-foreground, #cca700); }
 #toolbar button.on { outline: 2px solid var(--vscode-button-background, #0e639c); }
 #toolbar .count { min-width: 70px; }
+#toolbar select { color: var(--vscode-dropdown-foreground, inherit);
+  background: var(--vscode-dropdown-background, #3c3c3c);
+  border: 1px solid var(--vscode-dropdown-border, rgba(128,128,128,.35));
+  padding: 2px 4px; }
 #toolbar .status { color: var(--vscode-descriptionForeground, #888); font-size: 11px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46ch; }
 #scroller { flex: 1 1 auto; position: relative; overflow: auto; }
@@ -85,12 +110,58 @@ body { display: flex; flex-direction: column;
   white-space: pre; display: flex; }
 .row .ln { flex: 0 0 auto; min-width: 56px; padding-right: 10px; text-align: right;
   color: var(--vscode-editorLineNumber-foreground, #888); user-select: none; }
-.row .ct { flex: 1 1 auto; overflow: hidden; }
+.row .ct { flex: 1 1 auto; overflow: hidden; tab-size: var(--tab-size, 4); }
 .row.has-hit .ct { background: var(--vscode-editor-findMatchBackground, rgba(234,179,8,.37)); }
 .row mark { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234,179,8,.55));
   color: inherit; }
 .row .ct[contenteditable="true"] { background: var(--vscode-input-background, rgba(128,128,128,.15));
   outline: 1px solid var(--vscode-focusBorder, #007fd4); white-space: pre; overflow: visible; }
+/* syntax tokens — theme-aware where VSCode exposes a variable, fixed otherwise */
+.tok-comment { color: var(--vscode-debugTokenExpression-string, #6a9955); font-style: italic; }
+.tok-string { color: var(--vscode-debugTokenExpression-string, #ce9178); }
+.tok-number { color: var(--vscode-debugTokenExpression-number, #b5cea8); }
+.tok-keyword { color: var(--vscode-debugTokenExpression-name, #569cd6); }
+.tok-type { color: var(--vscode-debugTokenExpression-type, #4ec9b0); }
+.tok-literal { color: var(--vscode-debugTokenExpression-boolean, #569cd6); }
+.tok-prop { color: var(--vscode-symbolIcon-propertyForeground, #9cdcfe); }
+.tok-log-error { color: var(--vscode-errorForeground, #f48771); font-weight: 600; }
+.tok-log-warn { color: var(--vscode-editorWarning-foreground, #dcdcaa); font-weight: 600; }
+.tok-log-info { color: var(--vscode-debugTokenExpression-type, #4ec9b0); }
+.tok-log-debug { color: var(--vscode-descriptionForeground, #9d9d9d); }
+.tok-time { color: var(--vscode-descriptionForeground, #808080); }
+/* centered, draggable dialogs */
+#dialogLayer { position: fixed; inset: 0; display: none; align-items: center;
+  justify-content: center; background: rgba(0,0,0,.25); z-index: 20; }
+#dialogLayer.open { display: flex; }
+.dialog { position: relative; min-width: 320px; max-width: min(760px, 92vw);
+  background: var(--vscode-editorWidget-background, #252526);
+  border: 1px solid var(--vscode-editorWidget-border, #454545); border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0,0,0,.45); color: var(--vscode-foreground); }
+.dialog .dlg-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  cursor: move; user-select: none;
+  border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35)); }
+.dialog .dlg-title { flex: 1 1 auto; font-weight: 600; }
+.dialog .dlg-body { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px; }
+.dialog input[type=text] { flex: 1 1 220px; min-width: 120px;
+  color: var(--vscode-input-foreground); background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, transparent); outline: none; padding: 3px 5px; }
+.dialog button { color: var(--vscode-button-foreground, #fff);
+  background: var(--vscode-button-background, #0e639c); border: none; padding: 3px 9px; cursor: pointer; }
+.dialog button.secondary { color: var(--vscode-button-secondaryForeground, #ccc);
+  background: var(--vscode-button-secondaryBackground, #3a3d41); }
+.dialog button.on { outline: 2px solid var(--vscode-button-background, #0e639c); }
+.dialog .count { min-width: 70px; color: var(--vscode-descriptionForeground, #888); font-size: 11px; }
+/* centered toasts (drag a toast to move it; it disappears after 3 s) */
+#toastLayer { position: fixed; inset: 0; display: flex; flex-direction: column; gap: 8px;
+  align-items: center; justify-content: center; pointer-events: none; z-index: 30; }
+.toast { position: relative; pointer-events: auto; max-width: min(520px, 80vw);
+  padding: 8px 12px; border-radius: 6px; cursor: move; user-select: none;
+  background: var(--vscode-editorWidget-background, #252526);
+  color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-editorWidget-border, #454545);
+  box-shadow: 0 6px 24px rgba(0,0,0,.45); }
+.toast.warn { border-color: var(--vscode-editorWarning-foreground, #cca700); }
+.toast.error { border-color: var(--vscode-errorForeground, #f48771); }
 `;
 
 export class BigFileViewerPanel {
@@ -105,7 +176,17 @@ export class BigFileViewerPanel {
 
   private reader!: ChunkReader;
   private indexer!: LineIndexer;
+  private encodingSetting: EncodingSetting = 'auto';
+  /** False until the first openFile seeded `encodingSetting` from config. */
+  private settingInitialized = false;
+  /** Last `viewbigfile.encoding` value read from settings (hot-switch diffing). */
+  private configEncoding: EncodingSetting = 'auto';
   private encoding: TextEncoding = 'utf8';
+  /** Head sample (up to 64 KB) — re-resolves 'auto' and BOM skips. */
+  private headSample: Buffer = Buffer.alloc(0);
+  private syntaxHighlight = true;
+  private language = 'plain';
+  private tabSize = 4;
   private openedSize = 0;
   private openedMtimeMs = 0;
 
@@ -127,6 +208,9 @@ export class BigFileViewerPanel {
     this.uri = uri;
     this.context = context;
     this.config = config;
+    this.syntaxHighlight = config.syntaxHighlight !== false;
+    this.language = detectLanguage(path.basename(uri.fsPath));
+    this.tabSize = readEditorTabSize();
     this.S = loadStrings(vscode.env.language);
     this.readyPromise = new Promise<void>((resolve) => {
       this.resolveReady = resolve;
@@ -179,6 +263,7 @@ export class BigFileViewerPanel {
       void vscode.commands.executeCommand('setContext', 'viewbigfileViewerFocused', false);
     }
     void vscode.commands.executeCommand('setContext', 'viewbigfileEditable', false);
+    this.indexer?.cancel();
     try {
       this.reader?.close();
     } catch {
@@ -191,16 +276,29 @@ export class BigFileViewerPanel {
   private openFile(): boolean {
     try {
       // Replace any previous reader: a leaked fd locks rename-over-target on Windows.
+      this.indexer?.cancel();
       try { this.reader.close(); } catch { /* first open: not constructed yet */ }
       const st = fs.statSync(this.uri.fsPath);
       if (!st.isFile()) throw new Error('not a regular file');
       this.openedSize = st.size;
       this.openedMtimeMs = st.mtimeMs;
       this.reader = new ChunkReader(this.uri.fsPath);
-      const head = this.readHead4();
-      this.encoding = detectEncoding(head);
-      this.indexer = new LineIndexer(this.reader, this.encoding, { bomLength: bomLengthFor(head, this.encoding) });
-      this.indexer.startScan((p: ScanProgress) => this.onScanProgress(p));
+      this.headSample = this.readHeadSample();
+      // The config value seeds the first open only: a dropdown choice (or an
+      // 'auto' re-resolution) must survive saves and reopen cycles.
+      if (!this.settingInitialized) {
+        this.encodingSetting = parseEncodingSetting(this.config.encoding);
+        this.configEncoding = this.encodingSetting;
+        this.settingInitialized = true;
+      }
+      this.encoding = this.encodingSetting === 'auto'
+        ? resolveAutoEncoding(this.headSample)
+        : this.encodingSetting;
+      this.indexer = new LineIndexer(this.reader, this.encoding, {
+        bomLength: bomLengthFor(this.headSample, this.encoding),
+      });
+      const idx = this.indexer;
+      idx.startScan((p: ScanProgress) => this.onScanProgress(p, idx));
       return true;
     } catch (e) {
       void vscode.window.showErrorMessage(this.S.openFailed(String(e)));
@@ -208,19 +306,23 @@ export class BigFileViewerPanel {
     }
   }
 
-  private readHead4(): Buffer {
+  /** First 64 KB: BOM detection, UTF-16 parity, UTF-8 validation sample. */
+  private readHeadSample(): Buffer {
     const fd = fs.openSync(this.uri.fsPath, 'r');
     try {
-      const b = Buffer.alloc(4);
-      const n = fs.readSync(fd, b, 0, 4, 0);
+      const len = Math.min(64 * 1024, Math.max(0, this.openedSize));
+      const b = Buffer.alloc(len);
+      const n = len > 0 ? fs.readSync(fd, b, 0, len, 0) : 0;
       return b.subarray(0, n);
     } finally {
       fs.closeSync(fd);
     }
   }
 
-  private onScanProgress(p: ScanProgress): void {
-    if (this.disposed) return;
+  private onScanProgress(p: ScanProgress, source: LineIndexer): void {
+    // An old indexer may still be draining after an encoding switch; never let
+    // its progress overwrite the live indexer's numbers.
+    if (this.disposed || source !== this.indexer) return;
     this.post({ type: 'scanProgress', bytesDone: p.bytesDone, totalBytes: p.totalBytes, lines: p.lines, totalLines: this.indexer.totalLines });
   }
 
@@ -244,6 +346,8 @@ export class BigFileViewerPanel {
 <body>
 <div id="toolbar"></div>
 <div id="scroller"><div id="spacer"></div><div id="rows"></div></div>
+<div id="dialogLayer"></div>
+<div id="toastLayer"></div>
 <script nonce="${nonce}">${bundle}</script>
 </body>
 </html>`;
@@ -297,7 +401,22 @@ export class BigFileViewerPanel {
         void this.toggleEdit();
         break;
       case 'editLine':
-        void this.handleEditLine(m.line, m.newContent).catch((err) => {
+        void this.handleEditLine(m.line, m.newContent).catch(async (err) => {
+          // Roll the row back in the webview: the commit already replaced the
+          // DOM text, but nothing was applied to the session.
+          const prev = this.overlay.get(m.line);
+          if (prev !== undefined) {
+            this.post({ type: 'lineUpdated', line: m.line, text: this.clipText(prev), total: prev.length });
+          } else {
+            try {
+              const r = await this.indexer.getLines(m.line, 1, this.maxChars());
+              if (r.lines.length > 0) {
+                this.post({ type: 'lineUpdated', line: m.line, text: r.lines[0], total: r.totals[0] });
+              }
+            } catch {
+              /* reader may be mid-save; the next fetch repaints the row */
+            }
+          }
           void vscode.window.showErrorMessage(this.S.editFailed(String(err)));
         });
         break;
@@ -308,6 +427,13 @@ export class BigFileViewerPanel {
         // webview clipboard access is unreliable — always via the host
         void vscode.env.clipboard.writeText(m.text);
         break;
+      case 'setEncoding':
+        this.setEncoding(m.setting);
+        break;
+      case 'gotoLineRequest':
+        // 0-based from the webview dialog; clamp to the known line range
+        this.gotoLine(m.line);
+        break;
     }
   }
 
@@ -316,12 +442,32 @@ export class BigFileViewerPanel {
       type: 'init',
       size: this.reader.size,
       encoding: this.encoding,
+      encodingSetting: this.encodingSetting,
+      encodingOptions: encodingOptions(this.S.auto),
       totalLines: this.indexer.totalLines,
       scanDone: this.indexer.scanDone,
       maxLineDisplayChars: Math.floor(this.config.maxLineDisplayChars),
+      tabSize: this.tabSize,
+      syntaxHighlight: this.syntaxHighlight,
+      language: this.language,
       editMode: this.editEnabled,
       dirty: this.session.dirty,
       strings: webviewStrings(this.S),
+    };
+  }
+
+  private reloadMsg(): ReloadMsg {
+    return {
+      type: 'reload',
+      size: this.reader.size,
+      encoding: this.encoding,
+      encodingSetting: this.encodingSetting,
+      encodingOptions: encodingOptions(this.S.auto),
+      totalLines: this.indexer.totalLines,
+      scanDone: this.indexer.scanDone,
+      tabSize: this.tabSize,
+      syntaxHighlight: this.syntaxHighlight,
+      language: this.language,
     };
   }
 
@@ -379,7 +525,7 @@ export class BigFileViewerPanel {
   private async searchCore(needle: string, caseSensitive: boolean, ui: boolean): Promise<SearchHit[] | undefined> {
     if (this.disposed) return undefined;
     if (needle.length === 0) return [];
-    if (this.encoding !== 'utf8' && !caseSensitive) {
+    if (isUtf16(this.encoding) && !caseSensitive) {
       void vscode.window.showErrorMessage(this.S.utf16CaseInsensitive);
       return [];
     }
@@ -483,15 +629,18 @@ export class BigFileViewerPanel {
     if (!this.editEnabled) throw new Error(this.S.editDisabled);
     const span = await this.indexer.lineSpan(line);
     if (!span) throw new Error(`line ${line + 1} does not exist`);
-    const oldOffset = this.linePatchOffset.get(line);
-    if (oldOffset !== undefined) this.session.removePatch(oldOffset); // re-edit replaces, never overlaps
+    // Encode BEFORE touching the pending session: a lossy encoding throws, and
+    // removing the previous patch first would silently drop that earlier edit.
     const term = span.terminatorBytes > 0
       ? await this.reader.read(span.offset + span.contentBytes, span.terminatorBytes)
       : Buffer.alloc(0);
+    const encoded = this.encodeText(newContent);
+    const oldOffset = this.linePatchOffset.get(line);
+    if (oldOffset !== undefined) this.session.removePatch(oldOffset); // re-edit replaces, never overlaps
     const patch: BytePatch = {
       offset: span.offset,
       deleteLength: span.contentBytes + span.terminatorBytes,
-      insert: Buffer.concat([this.encodeText(newContent), term]),
+      insert: Buffer.concat([encoded, term]),
     };
     this.session.applyPatch(patch);
     this.linePatchOffset.set(line, span.offset);
@@ -501,31 +650,13 @@ export class BigFileViewerPanel {
   }
 
   private encodeText(text: string): Buffer {
-    if (this.encoding === 'utf16le') return Buffer.from(text, 'utf16le');
-    if (this.encoding === 'utf16be') {
-      const buf = Buffer.from(text, 'utf16le');
-      for (let i = 0; i + 1 < buf.length; i += 2) {
-        const b = buf[i];
-        buf[i] = buf[i + 1];
-        buf[i + 1] = b;
-      }
-      return buf;
-    }
-    return Buffer.from(text, 'utf8');
+    const r = encodeText(text, this.encoding);
+    if (r.lossy) throw new Error(this.S.editEncodingUnsupported(this.encoding));
+    return r.buf;
   }
 
   private decodeBytes(raw: Buffer): string {
-    if (this.encoding === 'utf16le') return raw.toString('utf16le');
-    if (this.encoding === 'utf16be') {
-      const t = Buffer.from(raw);
-      for (let i = 0; i + 1 < t.length; i += 2) {
-        const b = t[i];
-        t[i] = t[i + 1];
-        t[i + 1] = b;
-      }
-      return t.toString('utf16le');
-    }
-    return raw.toString('utf8');
+    return decodeTextRaw(raw, this.encoding);
   }
 
   // ---- save ----
@@ -576,7 +707,7 @@ export class BigFileViewerPanel {
     if (this.disposed) return { ok: true };
     this.post({ type: 'saveDone', ok: true });
     this.post({ type: 'dirty', dirty: false });
-    this.post({ type: 'reload', size: this.reader.size, encoding: this.encoding, totalLines: this.indexer.totalLines, scanDone: this.indexer.scanDone });
+    this.post(this.reloadMsg());
     return { ok: true };
   }
 
@@ -590,6 +721,11 @@ export class BigFileViewerPanel {
     this.post({ type: 'openSearch' });
   }
 
+  /** Opens the webview's own centered "go to line" dialog (no input box). */
+  focusGoto(): void {
+    this.post({ type: 'openGoto' });
+  }
+
   requestNextHit(): void {
     this.post({ type: 'doSearchNext' });
   }
@@ -598,13 +734,82 @@ export class BigFileViewerPanel {
     this.post({ type: 'doSearchPrev' });
   }
 
+  /** 0-based line; clamped to the currently known line count. */
   gotoLine(line: number): void {
-    this.post({ type: 'gotoLine', line: Math.max(0, Math.floor(line)) });
+    const total = Math.max(1, this.indexer?.totalLines ?? 1);
+    const clamped = Math.max(0, Math.min(Math.floor(line), total - 1));
+    this.post({ type: 'gotoLine', line: clamped });
   }
 
   updateConfig(cfg: ViewerConfig): void {
     this.config = cfg;
-    this.post({ type: 'config', maxLineDisplayChars: Math.max(16, Math.floor(cfg.maxLineDisplayChars)) });
+    this.syntaxHighlight = cfg.syntaxHighlight !== false;
+    // A settings-level encoding change is an explicit user action: apply it to
+    // open panels (no startup snapshots). A dropdown choice is left alone when
+    // only unrelated settings change because configEncoding is unchanged.
+    const nextEnc = parseEncodingSetting(cfg.encoding);
+    if (nextEnc !== this.configEncoding) {
+      this.configEncoding = nextEnc;
+      this.setEncoding(nextEnc);
+    }
+    this.post({
+      type: 'config',
+      maxLineDisplayChars: Math.max(16, Math.floor(cfg.maxLineDisplayChars)),
+      tabSize: this.tabSize,
+      syntaxHighlight: this.syntaxHighlight,
+      language: this.language,
+    });
+  }
+
+  /** `editor.tabSize` changed — display-only (CSS tab-size), never rewrites text. */
+  updateTabSize(): void {
+    const next = readEditorTabSize();
+    if (next === this.tabSize) return;
+    this.tabSize = next;
+    this.post({
+      type: 'config',
+      maxLineDisplayChars: Math.max(16, Math.floor(this.config.maxLineDisplayChars)),
+      tabSize: this.tabSize,
+      syntaxHighlight: this.syntaxHighlight,
+      language: this.language,
+    });
+  }
+
+  /**
+   * Encoding switch from the dropdown. Same-width encodings swap the decoder in
+   * place; a newline-width change (1↔2) rebuilds the index and rescans. Dirty
+   * sessions are refused — offsets of pending patches would be re-interpreted
+   * under a different encoding and could corrupt the file on save.
+   */
+  setEncoding(setting: EncodingSetting): void {
+    if (this.disposed) return;
+    const next = parseEncodingSetting(setting);
+    if (next === this.encodingSetting) return;
+    if (this.session.dirty) {
+      void vscode.window.showWarningMessage(this.S.encodingSwitchDirty);
+      this.post({ type: 'toast', text: this.S.encodingSwitchDirty, kind: 'warn' });
+      this.post(this.reloadMsg()); // revert the dropdown to the live setting
+      return;
+    }
+    const resolved = next === 'auto' ? resolveAutoEncoding(this.headSample) : next;
+    // Never mutate a LIVE scan's codec, and rebuild on any change that moves
+    // the terminator byte grid (UTF-16LE↔BE uses 0A 00 vs 00 0A; 1↔2 width).
+    const rebuild = !this.indexer.scanDone || !scanCompatible(this.encoding, resolved);
+    this.encodingSetting = next;
+    this.encoding = resolved;
+    this.searchGen++; // in-flight searches decode with the old encoding
+    this.hits = [];
+    if (rebuild) {
+      this.indexer?.cancel(); // stop the abandoned scan at the next chunk edge
+      this.indexer = new LineIndexer(this.reader, resolved, {
+        bomLength: bomLengthFor(this.headSample, resolved),
+      });
+      const idx = this.indexer;
+      idx.startScan((p: ScanProgress) => this.onScanProgress(p, idx));
+    } else {
+      this.indexer.updateEncoding(resolved);
+    }
+    this.post(this.reloadMsg());
   }
 
   // ---- test bridge (integration tests; no impact on production paths) ----
@@ -660,4 +865,32 @@ export class BigFileViewerPanel {
       this.html.includes('<script nonce="')
     );
   }
+
+  setEncodingForTest(setting: EncodingSetting): void {
+    this.setEncoding(setting);
+  }
+
+  getEncodingSetting(): EncodingSetting {
+    return this.encodingSetting;
+  }
+
+  getLanguage(): string {
+    return this.language;
+  }
+
+  getTabSize(): number {
+    return this.tabSize;
+  }
+}
+
+/** `editor.tabSize` for CSS tab-size (display only, never expands text). */
+function readEditorTabSize(): number {
+  let v: unknown;
+  try {
+    v = vscode.workspace.getConfiguration('editor').get<number>('tabSize', 4);
+  } catch {
+    v = 4;
+  }
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) && n > 0 && n <= 16 ? n : 4;
 }

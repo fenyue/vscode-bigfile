@@ -19,6 +19,11 @@ export interface BigFileStrings extends WebviewStrings {
   readonly editDisabled: string;
   readonly noFile: string;
   readonly utf16CaseInsensitive: string;
+  readonly encodingLabel: string;
+  readonly encodingSwitchDirty: string;
+  caseInsensitiveUnsupported(enc: string): string;
+  editEncodingUnsupported(enc: string): string;
+  encodingChanged(name: string): string;
   openFailed(err: string): string;
   editFailed(err: string): string;
   searchFailed(err: string): string;
@@ -37,6 +42,11 @@ const en: BigFileStrings = {
   editDisabled: 'Edit mode is not enabled',
   noFile: 'No file to open',
   utf16CaseInsensitive: 'UTF-16 files only support case-sensitive search',
+  encodingLabel: 'Encoding',
+  encodingSwitchDirty: 'Save or discard your changes before switching encoding',
+  caseInsensitiveUnsupported: (enc) => `Case-insensitive search is not supported for ${enc}`,
+  editEncodingUnsupported: (enc) => `Editing lines is not supported for ${enc} (only ASCII can be written back)`,
+  encodingChanged: (name) => `Encoding: ${name}`,
   openFailed: (err) => `Open failed: ${err}`,
   editFailed: (err) => `Edit failed: ${err}`,
   searchFailed: (err) => `Search failed: ${err}`,
@@ -61,6 +71,12 @@ const en: BigFileStrings = {
   indexingFmt: 'indexing {p}%',
   searchingFmt: 'searching {p}%',
   editHint: 'Click a line to edit it. Enter commits and moves down, Esc cancels.',
+  editTruncated: 'This line is display-truncated — editing it would drop the rest. Increase viewbigfile.maxLineDisplayChars or edit it in the built-in editor.',
+  goto: 'Go to',
+  gotoTitle: 'Go to line',
+  go: 'Go',
+  encoding: 'Encoding',
+  auto: 'Auto',
 };
 
 const zh: BigFileStrings = {
@@ -76,6 +92,11 @@ const zh: BigFileStrings = {
   editDisabled: '编辑模式未开启',
   noFile: '没有可打开的文件',
   utf16CaseInsensitive: 'UTF-16 文件仅支持区分大小写的搜索',
+  encodingLabel: '编码',
+  encodingSwitchDirty: '切换编码前请先保存或撤销当前修改',
+  caseInsensitiveUnsupported: (enc) => `该编码（${enc}）仅支持区分大小写的搜索`,
+  editEncodingUnsupported: (enc) => `不支持以 ${enc} 编码写回行内容（仅 ASCII 可安全写回）`,
+  encodingChanged: (name) => `编码: ${name}`,
   openFailed: (err) => `打开失败: ${err}`,
   editFailed: (err) => `编辑失败: ${err}`,
   searchFailed: (err) => `搜索失败: ${err}`,
@@ -100,6 +121,12 @@ const zh: BigFileStrings = {
   indexingFmt: '索引中 {p}%',
   searchingFmt: '搜索中 {p}%',
   editHint: '点击行即可编辑。Enter 提交并下移，Esc 取消。',
+  editTruncated: '该行已按显示上限截断，编辑会丢失剩余内容。请调大 viewbigfile.maxLineDisplayChars，或改用内置编辑器。',
+  goto: '跳转',
+  gotoTitle: '跳转到行',
+  go: '跳转',
+  encoding: '编码',
+  auto: '自动',
 };
 
 export function loadStrings(language: string): BigFileStrings {
@@ -129,5 +156,11 @@ export function webviewStrings(s: BigFileStrings): WebviewStrings {
     indexingFmt: s.indexingFmt,
     searchingFmt: s.searchingFmt,
     editHint: s.editHint,
+    editTruncated: s.editTruncated,
+    goto: s.goto,
+    gotoTitle: s.gotoTitle,
+    go: s.go,
+    encoding: s.encoding,
+    auto: s.auto,
   };
 }

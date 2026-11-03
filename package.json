@@ -2,7 +2,7 @@
   "name": "viewbigfile",
   "displayName": "Big File Viewer",
   "description": "Open huge text/log files (4 GB+) instantly: chunked reads, virtualized scrolling, background line index, streaming search and safe line editing.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "fenyue",
   "repository": {
     "type": "git",
@@ -115,6 +115,30 @@
           "type": "number",
           "default": 2000,
           "description": "%viewbigfile.maxLineDisplayChars.description%"
+        },
+        "viewbigfile.encoding": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "utf8",
+            "utf16le",
+            "utf16be",
+            "gbk",
+            "gb18030",
+            "big5",
+            "shift_jis",
+            "euc-kr",
+            "windows-1252",
+            "iso-8859-1",
+            "ascii"
+          ],
+          "default": "auto",
+          "description": "%viewbigfile.encoding.description%"
+        },
+        "viewbigfile.syntaxHighlight": {
+          "type": "boolean",
+          "default": true,
+          "description": "%viewbigfile.syntaxHighlight.description%"
         }
       }
     }

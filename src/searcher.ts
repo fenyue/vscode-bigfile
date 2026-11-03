@@ -12,9 +12,18 @@
  * UTF-16 searches in the byte-exact domain (Buffer.indexOf), case-sensitive
  * only — case-insensitive UTF-16 throws per plan ("UTF-16 不做不区分大小写
  * 搜索"). Chunk starts stay 2-byte aligned.
+ *
+ * Legacy single/double-byte encodings (GBK/Big5/Shift-JIS/EUC-KR/windows-1252/
+ * ISO-8859-1/ASCII) search in the DECODED domain: Node ships decoders but no
+ * encoders for them, so encoding the needle would silently fail for CJK. Each
+ * chunk is decoded with a TextDecoder and matched with indexOf (case folding
+ * works on the decoded text too); only for chunks that actually contain a hit
+ * is the character index mapped back to a byte offset by streaming the decoder
+ * over the chunk again.
  */
 import type { RandomReadFile } from './chunkReader.js';
 import type { TextEncoding } from './protocol.js';
+import { isUtf16, textDecoderLabel } from './encoding.js';
 
 export interface SearchParams {
   needle: string;
@@ -39,8 +48,11 @@ export async function searchFile(
   if (needle.length === 0) throw new Error('empty needle');
   const chunkBytes = Math.max(16, Math.floor(params.chunkBytes ?? 8 * 1024 * 1024));
   if (encoding === 'utf8') return searchUtf8(reader, needle, caseSensitive, chunkBytes, hooks);
-  if (!caseSensitive) throw new Error('case-insensitive search is not supported for UTF-16');
-  return searchUtf16(reader, needle, encoding, chunkBytes, hooks);
+  if (isUtf16(encoding)) {
+    if (!caseSensitive) throw new Error('case-insensitive search is not supported for UTF-16');
+    return searchUtf16(reader, needle, encoding, chunkBytes, hooks);
+  }
+  return searchDecoded(reader, needle, caseSensitive, encoding, chunkBytes, hooks);
 }
 
 async function searchUtf8(
@@ -130,6 +142,91 @@ async function searchUtf16(
     hooks?.onProgress?.(Math.min(pos, reader.size), reader.size);
   }
   return hits;
+}
+
+/**
+ * Decode-domain search for legacy byte encodings. The chunk window carries a
+ * `needle.length * 2 + 16` byte overlap (at most 2 bytes per decoded char in
+ * these code pages, so a needle starting in the main region always completes
+ * inside the window). Each hit is owned by exactly one chunk: its start must
+ * lie before the chunk's main-region end (the final chunk accepts all).
+ */
+async function searchDecoded(
+  reader: RandomReadFile,
+  needle: string,
+  caseSensitive: boolean,
+  encoding: TextEncoding,
+  chunkBytes: number,
+  hooks?: SearchHooks,
+): Promise<number> {
+  const label = textDecoderLabel(encoding);
+  const cmp = caseSensitive ? needle : needle.toLowerCase();
+  // Up to 4 bytes per decoded char (GB18030 supplementary planes) + slack:
+  // a needle starting near the main-region end must complete inside the window.
+  const overlapBytes = cmp.length * 4 + 32;
+  let pos = 0;
+  let hits = 0;
+  while (pos < reader.size) {
+    if (hooks?.shouldStop?.()) break;
+    const remaining = reader.size - pos;
+    const mainWanted = Math.min(chunkBytes, remaining);
+    const raw = await reader.readDirect(pos, Math.min(mainWanted + overlapBytes, remaining));
+    const lastChunk = pos + raw.length >= reader.size;
+    const text = new TextDecoder(label, { fatal: false }).decode(raw);
+    const hay = caseSensitive ? text : text.toLowerCase();
+    let idx = hay.indexOf(cmp);
+    while (idx !== -1) {
+      const relStart = byteOffsetOfChar(raw, label, idx);
+      const absStart = pos + relStart;
+      if (lastChunk || absStart < pos + mainWanted) {
+        const relEnd = byteOffsetOfChar(raw, label, idx + cmp.length);
+        hits++;
+        hooks?.onHit?.(absStart, Math.max(1, relEnd - relStart));
+        if (hooks?.shouldStop?.()) return hits;
+      }
+      idx = hay.indexOf(cmp, idx + 1); // step 1 char — overlapping matches count
+    }
+    if (lastChunk || mainWanted <= 0) {
+      hooks?.onProgress?.(reader.size, reader.size);
+      break;
+    }
+    pos += mainWanted;
+    hooks?.onProgress?.(Math.min(pos, reader.size), reader.size);
+  }
+  return hits;
+}
+
+/** Byte offset where decoded character `charIndex` starts in `raw`. */
+function byteOffsetOfChar(raw: Buffer, label: string, charIndex: number): number {
+  if (charIndex <= 0) return 0;
+  const td = new TextDecoder(label, { fatal: false });
+  const BLOCK = 8192;
+  let chars = 0;
+  let i = 0;
+  while (i < raw.length) {
+    const end = Math.min(raw.length, i + BLOCK);
+    const piece = td.decode(raw.subarray(i, end), { stream: true });
+    if (chars + piece.length > charIndex) {
+      // The target starts inside [i, end): replay with a decoder restored to
+      // the exact state at i (streaming decode of a prefix is state-identical)
+      // and walk byte by byte.
+      const td2 = new TextDecoder(label, { fatal: false });
+      td2.decode(raw.subarray(0, i), { stream: true });
+      let c = chars;
+      let segStart = i;
+      for (let j = i; j < end; j++) {
+        if (c >= charIndex) return segStart;
+        const out = td2.decode(raw.subarray(j, j + 1), { stream: true });
+        if (out.length === 0) continue; // still buffering a multi-byte char
+        c += out.length;
+        segStart = j + 1;
+      }
+      return segStart;
+    }
+    chars += piece.length;
+    i = end;
+  }
+  return raw.length;
 }
 
 /**

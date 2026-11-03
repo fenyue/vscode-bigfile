@@ -168,3 +168,38 @@ test('onProgress reports monotonically increasing byte positions', async () => {
     assert.equal(progress[progress.length - 1], 1000);
   });
 });
+
+test('GBK: CJK needle straddling the chunk boundary is found once, byte offsets exact', async () => {
+  const gbkZw = Buffer.from([0xd6, 0xd0, 0xce, 0xc4]); // 中文
+  const content = Buffer.concat([Buffer.from('x'.repeat(63)), gbkZw, Buffer.from('tail')]);
+  await withReader(content, async (r) => {
+    const hits: { offset: number; length: number }[] = [];
+    const n = await searchFile(
+      r,
+      { needle: '中文', caseSensitive: true, encoding: 'gbk', chunkBytes: 64 },
+      { onHit: (offset, length) => hits.push({ offset, length }) },
+    );
+    assert.equal(n, 1, 'the hit belongs to exactly one chunk');
+    assert.deepEqual(hits, [{ offset: 63, length: 4 }]);
+    // the same needle is not the byte sequence in windows-1252
+    assert.equal(await searchFile(r, { needle: '中文', caseSensitive: true, encoding: 'windows-1252' }, undefined), 0);
+  });
+});
+
+test('GBK: case-insensitive search works in the decoded domain', async () => {
+  const content = Buffer.concat([
+    Buffer.from('Hello ', 'latin1'),
+    Buffer.from([0xd6, 0xd0]), // 中
+    Buffer.from(' World', 'latin1'),
+  ]);
+  await withReader(content, async (r) => {
+    const hits: number[] = [];
+    const n = await searchFile(
+      r,
+      { needle: 'hello', caseSensitive: false, encoding: 'gbk' },
+      { onHit: (offset) => hits.push(offset) },
+    );
+    assert.equal(n, 1);
+    assert.deepEqual(hits, [0]);
+  });
+});

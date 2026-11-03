@@ -4,7 +4,31 @@
  * bundle and the browser bundle can reference it without pulling dependencies.
  */
 
-export type TextEncoding = 'utf8' | 'utf16le' | 'utf16be';
+/**
+ * Text encodings resolved for a file (never 'auto'). The `utf8`/`utf16le`
+ * spelling is the big-file viewer's own wire vocabulary — do not rename.
+ */
+export type TextEncoding =
+  | 'utf8'
+  | 'utf16le'
+  | 'utf16be'
+  | 'gbk'
+  | 'gb18030'
+  | 'big5'
+  | 'shift_jis'
+  | 'euc-kr'
+  | 'windows-1252'
+  | 'iso-8859-1'
+  | 'ascii';
+
+/** Configuration / dropdown value: an explicit encoding or automatic detection. */
+export type EncodingSetting = 'auto' | TextEncoding;
+
+/** One entry of the encoding dropdown (labels are pre-localized host-side). */
+export interface EncodingOptionJson {
+  id: EncodingSetting;
+  label: string;
+}
 
 /** Plain-string UI labels shipped to the webview (functions cannot cross postMessage). */
 export interface WebviewStrings {
@@ -28,6 +52,13 @@ export interface WebviewStrings {
   readonly indexingFmt: string; // "indexing {p}%"
   readonly searchingFmt: string; // "searching {p}%"
   readonly editHint: string;
+  /** Shown when a truncated line is clicked in edit mode (text is not the full line). */
+  readonly editTruncated: string;
+  readonly goto: string;
+  readonly gotoTitle: string;
+  readonly go: string;
+  readonly encoding: string;
+  readonly auto: string;
 }
 
 export interface SearchHitJson {
@@ -40,9 +71,14 @@ export interface InitMsg {
   type: 'init';
   size: number;
   encoding: TextEncoding;
+  encodingSetting: EncodingSetting;
+  encodingOptions: EncodingOptionJson[];
   totalLines: number;
   scanDone: boolean;
   maxLineDisplayChars: number;
+  tabSize: number;
+  syntaxHighlight: boolean;
+  language: string;
   editMode: boolean;
   dirty: boolean;
   strings: WebviewStrings;
@@ -113,12 +149,25 @@ export interface ReloadMsg {
   type: 'reload';
   size: number;
   encoding: TextEncoding;
+  encodingSetting: EncodingSetting;
+  encodingOptions: EncodingOptionJson[];
   totalLines: number;
   scanDone: boolean;
+  tabSize: number;
+  syntaxHighlight: boolean;
+  language: string;
 }
 export interface ConfigMsg {
   type: 'config';
   maxLineDisplayChars: number;
+  tabSize: number;
+  syntaxHighlight: boolean;
+  language: string;
+}
+export interface ToastMsg {
+  type: 'toast';
+  text: string;
+  kind: 'info' | 'warn' | 'error';
 }
 
 export type HostToWebviewMsg =
@@ -135,7 +184,9 @@ export type HostToWebviewMsg =
   | SaveDoneMsg
   | ReloadMsg
   | ConfigMsg
+  | ToastMsg
   | { type: 'openSearch' }
+  | { type: 'openGoto' }
   | { type: 'doSearchNext' }
   | { type: 'doSearchPrev' };
 
@@ -168,6 +219,14 @@ export interface CopyTextMsg {
   type: 'copyText';
   text: string;
 }
+export interface SetEncodingMsg {
+  type: 'setEncoding';
+  setting: EncodingSetting;
+}
+export interface GotoLineRequestMsg {
+  type: 'gotoLineRequest';
+  line: number;
+}
 
 export type WebviewToHostMsg =
   | { type: 'ready' }
@@ -178,4 +237,6 @@ export type WebviewToHostMsg =
   | { type: 'editToggle' }
   | EditLineMsg
   | { type: 'save' }
-  | CopyTextMsg;
+  | CopyTextMsg
+  | SetEncodingMsg
+  | GotoLineRequestMsg;

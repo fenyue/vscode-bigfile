@@ -14,20 +14,30 @@
  */
 import type { RandomReadFile } from './chunkReader.js';
 import type { TextEncoding } from './protocol.js';
+import { decodeTextRaw, newlineStep, resolveAutoEncoding, scanCompatible } from './encoding.js';
 
 export type { TextEncoding };
 
-/** Detects encoding from the first bytes: EF BB BF / FF FE / FE FF. */
-export function detectEncoding(head4: Buffer): TextEncoding {
-  if (head4.length >= 2 && head4[0] === 0xff && head4[1] === 0xfe) return 'utf16le';
-  if (head4.length >= 2 && head4[0] === 0xfe && head4[1] === 0xff) return 'utf16be';
-  return 'utf8'; // EF BB BF and plain files alike
+/**
+ * Detects encoding from a head sample (up to 64 KB; a 4-byte sample still
+ * works). BOMs are checked first, then `resolveAutoEncoding` handles the
+ * zero-byte / UTF-8-validation / windows-1252 fallback chain.
+ */
+export function detectEncoding(head: Buffer): TextEncoding {
+  if (head.length >= 2 && head[0] === 0xff && head[1] === 0xfe) return 'utf16le';
+  if (head.length >= 2 && head[0] === 0xfe && head[1] === 0xff) return 'utf16be';
+  return resolveAutoEncoding(head);
 }
 
-/** BOM length for the detected encoding (0 when absent). */
-export function bomLengthFor(head4: Buffer, encoding: TextEncoding): number {
-  if (encoding === 'utf16le' || encoding === 'utf16be') return head4.length >= 2 ? 2 : 0;
-  if (head4.length >= 3 && head4[0] === 0xef && head4[1] === 0xbb && head4[2] === 0xbf) return 3;
+/**
+ * BOM length to skip at the file head. Any BOM is skipped regardless of the
+ * currently selected encoding (a forced UTF-16 decode of a UTF-8-BOM file must
+ * not treat the BOM as content); only UTF-16 without any BOM has none.
+ */
+export function bomLengthFor(head: Buffer, _encoding: TextEncoding): number {
+  if (head.length >= 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) return 3;
+  if (head.length >= 2 && head[0] === 0xff && head[1] === 0xfe) return 2;
+  if (head.length >= 2 && head[0] === 0xfe && head[1] === 0xff) return 2;
   return 0;
 }
 
@@ -69,7 +79,12 @@ export class LineIndexer {
   readonly sampleEvery: number;
   readonly dataStart: number;
   private readonly reader: RandomReadFile;
-  private readonly encoding: TextEncoding;
+  /**
+   * Mutable via `updateEncoding`: the decoder can be swapped in place only
+   * when the newline width is unchanged (1↔1 or 2↔2). A width change would
+   * invalidate every recorded offset and must rebuild the indexer.
+   */
+  encoding: TextEncoding;
   private samples = new Float64Array(1024);
   private sampleCount = 0;
   private scanPromise: Promise<void> | undefined;
@@ -78,6 +93,8 @@ export class LineIndexer {
   private completedLines = 0;
   private scannedBytes: number;
   private progressCb?: (p: ScanProgress) => void;
+  /** Set by cancel(): an abandoned scanner stops at the next chunk boundary. */
+  private cancelled = false;
 
   constructor(reader: RandomReadFile, encoding: TextEncoding, opts?: LineIndexerOptions) {
     this.reader = reader;
@@ -103,6 +120,23 @@ export class LineIndexer {
   startScan(onProgress?: (p: ScanProgress) => void): Promise<void> {
     this.ensureScanStarted(onProgress);
     return this.scanPromise as Promise<void>;
+  }
+
+  /**
+   * Swaps the decoder without rescanning. Only legal when the terminator byte
+   * grid is unchanged (`scanCompatible`: ASCII-compatible encodings share
+   * 0x0A; UTF-16LE/BE use 0A 00 vs 00 0A and need a rebuild). Returns false
+   * when the caller must rebuild instead.
+   */
+  updateEncoding(encoding: TextEncoding): boolean {
+    if (!scanCompatible(this.encoding, encoding)) return false;
+    this.encoding = encoding;
+    return true;
+  }
+
+  /** Stop an abandoned background scan at the next chunk boundary. */
+  cancel(): void {
+    this.cancelled = true;
   }
 
   ensureScanStarted(onProgress?: (p: ScanProgress) => void): void {
@@ -232,7 +266,7 @@ export class LineIndexer {
   /** Walks line spans starting at the nearest sample ≤ startLine. */
   private async *spansFrom(startLine: number): AsyncGenerator<{ line: number; span: LineSpan }> {
     const size = this.reader.size;
-    const step = this.encoding === 'utf8' ? 1 : 2;
+    const step = newlineStep(this.encoding);
     let k = Math.floor(startLine / this.sampleEvery);
     if (k >= this.sampleCount) k = this.sampleCount - 1;
     if (k < 0) k = 0;
@@ -303,19 +337,9 @@ export class LineIndexer {
     return buf[i];
   }
 
+  /** Line text in the current encoding; control chars are kept verbatim. */
   private decodeBytes(raw: Buffer): string {
-    if (this.encoding === 'utf16le') return raw.toString('utf16le');
-    if (this.encoding === 'utf16be') {
-      // swap to LE — avoids depending on the utf-16be TextDecoder label
-      const t = Buffer.from(raw);
-      for (let i = 0; i + 1 < t.length; i += 2) {
-        const b = t[i];
-        t[i] = t[i + 1];
-        t[i + 1] = b;
-      }
-      return t.toString('utf16le');
-    }
-    return raw.toString('utf8');
+    return decodeTextRaw(raw, this.encoding);
   }
 
   private greatestSampleAtOrBefore(offset: number): number {
@@ -344,12 +368,13 @@ export class LineIndexer {
   }
 
   private async doScan(): Promise<void> {
-    const step = this.encoding === 'utf8' ? 1 : 2;
+    const step = newlineStep(this.encoding);
     let pos = this.dataStart;
     let pendingCR = false;
     let lineNo = 0;
     let lineStart = this.dataStart;
     while (pos < this.reader.size) {
+      if (this.cancelled) return; // abandoned indexer — leave scanDone false
       let len = Math.min(SCAN_CHUNK, this.reader.size - pos);
       if (step === 2) len = Math.floor(len / 2) * 2;
       if (len <= 0) break;

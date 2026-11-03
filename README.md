@@ -19,8 +19,22 @@ and data dumps.
   UTF-8 files support case-insensitive search; UTF-16 files are searched in
   the byte-exact domain (case-sensitive only).
 - **Go to line (Ctrl+G)** — 1-based line jump.
-- **Encoding support** — UTF-8, UTF-16LE and UTF-16BE (BOM-detected), with
-  `\n`, `\r\n` and lone `\r` line endings.
+- **Encoding support** — auto-detect (BOM + 64 KB sample) or choose UTF-8,
+  UTF-16LE/BE, GBK, GB18030, Big5, Shift-JIS, EUC-KR, Windows-1252,
+  ISO-8859-1 or ASCII from the toolbar. ASCII-compatible encodings keep the
+  same 0x0A line grid; a UTF-16 endianness or 1-byte↔2-byte switch rebuilds
+  the line index automatically. Legacy CJK encodings
+  decode for viewing and search, and accept ASCII-only line edits (Node ships
+  no encoder for those code pages).
+- **Syntax highlighting** — a lightweight per-line highlighter for
+  JavaScript/TypeScript, JSON, C/C++, Python, shell, Go, Rust, Java, SQL,
+  YAML, INI, markup, CSS and Markdown, plus timestamp/log-level coloring in
+  `.log` files. Toggle with `viewbigfile.syntaxHighlight` (default on).
+- **Editor tab width** — Tab characters render at your `editor.tabSize`
+  (display only: the file is never rewritten with expanded spaces).
+- **Centered, draggable dialogs** — Find (`Ctrl+F`) and Go to Line (`Ctrl+G`)
+  open in a self-drawn dialog you can move anywhere; transient messages appear
+  in a centered, draggable toast.
 - **Line editing, opt-in** — the viewer is read-only until you explicitly
   enable editing (with a confirmation). Editing replaces whole lines; Save
   (Ctrl+S) patches same-length lines in place and rewrites the file when any
@@ -39,6 +53,30 @@ and data dumps.
 - `viewbigfile.maxLineDisplayChars` (default `2000`) — characters fetched and
   rendered per line; longer lines are truncated with an ellipsis marker
   (display only — the file is never modified).
+- `viewbigfile.encoding` (default `auto`) — text encoding used for line
+  decoding and search. `auto` uses a BOM and a 64 KB heuristic; explicit
+  values: `utf8`, `utf16le`, `utf16be`, `gbk`, `gb18030`, `big5`,
+  `shift_jis`, `euc-kr`, `windows-1252`, `iso-8859-1`, `ascii`.
+- `viewbigfile.syntaxHighlight` (default `true`) — per-line syntax coloring
+  of the visible rows (see the language list above).
+
+## Performance (measured)
+
+Environment: Windows 11, AMD Ryzen 7 7840HS, NVMe SSD (`F:`), Node 26.4.0,
+VSCode 1.144.0. The 1 GiB text is a synthetic log; the 12.4 GB and 53.3 GB
+files are VMware disk images used as large stress files — for a big-file
+viewer a "line" is a byte `0x0A`/`0x0D` split, so their line counts describe
+the stress input, not log content.
+
+| File | Size | Open | First paint | Full line index | 100 random 60-line windows | Full-file search |
+| --- | --- | --- | --- | --- | --- | --- |
+| Synthetic log | 1.0 GiB (8,460,120 lines) | 2.4 ms | 0.6 ms | 2.97 s | 86 ms | 0.46 s (120 hits) |
+| VM disk image | 12.4 GB (100.5 M lines) | 2.8 ms | 53 ms | 106.2 s | 122 ms | 16.8 s (0 hits) |
+| VM disk image | 53.3 GB (425.9 M lines) | 4.0 ms | 155 ms | 427.3 s | 241 ms | 265.0 s (0 hits) |
+
+Search is a cold full scan for a needle that does not occur (0 hits), so the
+number is the whole-file throughput; the 1 GiB log search finds the planted
+needle 120 times.
 
 ## How it stays fast
 
@@ -65,6 +103,15 @@ and data dumps.
   patched in place.
 - No automatic reload on external changes: the save-time size + mtime check
   refuses to overwrite a file that changed on disk.
+- Legacy CJK encodings (GBK/Big5/Shift-JIS/EUC-KR) have no encoder in Node:
+  lines are editable only while the new text stays ASCII; non-ASCII edits are
+  refused rather than written as garbage.
+- Display-truncated lines (longer than `viewbigfile.maxLineDisplayChars`) are
+  not editable — committing the visible slice would delete the rest of the
+  line. Raise the limit or use the built-in editor.
+- Syntax highlighting is per line: block comments and multi-line strings are
+  not tracked across lines (a big-file viewer must never scan the file to
+  color a viewport row).
 
 ## Build & install locally
 
@@ -76,7 +123,7 @@ npm run compile
 npm test                    # unit + smoke tests (no VSCode needed)
 npm run test:integration    # real VSCode host via @vscode/test-electron
 npx vsce package --allow-missing-repository
-code --install-extension viewbigfile-0.1.0.vsix --force
+code --install-extension viewbigfile-0.2.0.vsix --force
 ```
 
 ## Support

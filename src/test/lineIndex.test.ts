@@ -5,6 +5,8 @@ import * as path from 'path';
 import * as os from 'os';
 import { ChunkReader, RandomReadFile } from '../chunkReader.js';
 import { LineIndexer, detectEncoding, bomLengthFor } from '../lineIndex.js';
+import type { TextEncoding } from '../protocol.js';
+import { decodeTextRaw } from '../encoding.js';
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -15,16 +17,15 @@ function tmpFile(data: Buffer): string {
   return f;
 }
 
-async function makeIndex(content: Buffer, opts?: { sampleEvery?: number; encoding?: 'utf8' | 'utf16le' | 'utf16be'; bomLength?: number }): Promise<{ indexer: LineIndexer; reader: ChunkReader; file: string }> {
+async function makeIndex(content: Buffer, opts?: { sampleEvery?: number; encoding?: TextEncoding; bomLength?: number }): Promise<{ indexer: LineIndexer; reader: ChunkReader; file: string }> {
   const file = tmpFile(content);
   const reader = new ChunkReader(file);
   const encoding = opts?.encoding ?? 'utf8';
-  const head = reader.size > 0 ? Buffer.from(content.subarray(0, 4)) : Buffer.alloc(0);
+  const utf16 = encoding === 'utf16le' || encoding === 'utf16be';
   const indexer = new LineIndexer(reader, encoding, {
     sampleEvery: opts?.sampleEvery ?? 1024,
-    bomLength: opts?.bomLength ?? (opts?.encoding ? 2 : 0),
+    bomLength: opts?.bomLength ?? (utf16 ? 2 : 0),
   });
-  void head;
   await indexer.startScan();
   return { indexer, reader, file };
 }
@@ -246,5 +247,73 @@ test('empty file and BOM-only file have zero lines', async () => {
   } finally {
     r2.close();
     fs.rmSync(path.dirname(f2), { recursive: true, force: true });
+  }
+});
+
+test('GBK file: 0x0A terminators and GBK-decoded line text', async () => {
+  const gbk = Buffer.concat([
+    Buffer.from([0xd6, 0xd0, 0xce, 0xc4]), // 中文
+    Buffer.from([0x0a]),
+    Buffer.from([0xc4, 0xe3, 0xba, 0xc3]), // 你好
+    Buffer.from([0x0a]),
+  ]);
+  const { indexer, reader, file } = await makeIndex(gbk, { encoding: 'gbk' });
+  try {
+    assert.equal(indexer.totalLines, 2);
+    const res = await indexer.getLines(0, 5);
+    assert.deepEqual(res.lines, ['中文', '你好']);
+    assert.deepEqual(res.offsets, [0, 5]);
+    const span = await indexer.lineSpan(1);
+    assert.deepEqual(span, { offset: 5, contentBytes: 4, terminatorBytes: 1 });
+    assert.equal(decodeTextRaw(gbk.subarray(5, 9), 'gbk'), '你好');
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('bomLengthFor: any BOM is skipped regardless of the selected encoding', () => {
+  const utf8Bom = Buffer.from([0xef, 0xbb, 0xbf, 0x61]);
+  const leBom = Buffer.from([0xff, 0xfe, 0x61, 0x00]);
+  const beBom = Buffer.from([0xfe, 0xff, 0x00, 0x61]);
+  for (const enc of ['utf8', 'utf16le', 'utf16be', 'gbk', 'windows-1252'] as const) {
+    assert.equal(bomLengthFor(utf8Bom, enc), 3, `utf-8 BOM / ${enc}`);
+    assert.equal(bomLengthFor(leBom, enc), 2, `FF FE BOM / ${enc}`);
+    assert.equal(bomLengthFor(beBom, enc), 2, `FE FF BOM / ${enc}`);
+    assert.equal(bomLengthFor(Buffer.from('abc'), enc), 0, `no BOM / ${enc}`);
+  }
+});
+
+test('updateEncoding: in place only when the newline width is unchanged', async () => {
+  const { indexer, reader, file } = await makeIndex(Buffer.from('a\nb\nc\n'));
+  try {
+    assert.equal(indexer.updateEncoding('windows-1252'), true);
+    assert.equal(indexer.encoding, 'windows-1252');
+    assert.equal(indexer.updateEncoding('gbk'), true);
+    assert.equal(indexer.encoding, 'gbk');
+    assert.equal(indexer.updateEncoding('utf16le'), false, '1→2 must be refused');
+    assert.equal(indexer.encoding, 'gbk', 'a refused swap keeps the old encoding');
+    assert.equal(indexer.updateEncoding('utf16be'), false);
+    const res = await indexer.getLines(0, 3);
+    assert.deepEqual(res.lines, ['a', 'b', 'c']);
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('updateEncoding: only the same terminator byte grid is accepted', async () => {
+  const content = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('one\ntwo', 'utf16le')]);
+  const { indexer, reader, file } = await makeIndex(content, { encoding: 'utf16le' });
+  try {
+    assert.equal(indexer.totalLines, 2);
+    assert.equal(indexer.updateEncoding('utf16le'), true, 'same endianness keeps the 0A 00 grid');
+    assert.equal(indexer.updateEncoding('utf16be'), false, 'LE→BE moves the grid to 00 0A');
+    assert.equal(indexer.encoding, 'utf16le', 'a refused swap keeps the old encoding');
+    assert.equal(indexer.updateEncoding('utf8'), false);
+    assert.equal(indexer.encoding, 'utf16le');
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
   }
 });

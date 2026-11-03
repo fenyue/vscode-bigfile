@@ -16,6 +16,8 @@ export function activate(context: vscode.ExtensionContext): void {
     return {
       autoOpenThresholdMB: Number(cfg.get('autoOpenThresholdMB', 100)) || 0,
       maxLineDisplayChars: Math.max(16, Math.floor(Number(cfg.get('maxLineDisplayChars', 2000)) || 2000)),
+      encoding: String(cfg.get('encoding', 'auto')),
+      syntaxHighlight: cfg.get<boolean>('syntaxHighlight', true) !== false,
     };
   };
   let config = readConfig();
@@ -51,16 +53,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('viewbigfile.searchPrev', () => {
       activeViewerPanel()?.requestPrevHit();
     }),
-    vscode.commands.registerCommand('viewbigfile.gotoLine', async () => {
-      const panel = activeViewerPanel();
-      if (!panel) return;
-      const input = await vscode.window.showInputBox({
-        prompt: S.gotoPlaceholder,
-        validateInput: (v: string) => (/^\d+$/.test(v.trim()) ? undefined : S.gotoInvalid),
-      });
-      if (!input) return;
-      const line = parseInt(input.trim(), 10);
-      if (Number.isFinite(line)) panel.gotoLine(line - 1); // 1-based input → 0-based
+    vscode.commands.registerCommand('viewbigfile.gotoLine', () => {
+      // The viewer owns a centered, draggable dialog (native input box would
+      // float over the whole window and lose the panel context).
+      activeViewerPanel()?.focusGoto();
     }),
   );
 
@@ -92,9 +88,14 @@ export function activate(context: vscode.ExtensionContext): void {
   // Hot config swap — push the fresh values into every open viewer panel.
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (!e.affectsConfiguration('viewbigfile')) return;
-      config = readConfig();
-      forEachPanel((p) => p.updateConfig(config));
+      if (e.affectsConfiguration('viewbigfile')) {
+        config = readConfig();
+        forEachPanel((p) => p.updateConfig(config));
+      }
+      // Tab width is display-only (CSS tab-size) and follows the editor.
+      if (e.affectsConfiguration('editor.tabSize')) {
+        forEachPanel((p) => p.updateTabSize());
+      }
     }),
   );
 }
