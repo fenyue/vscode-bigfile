@@ -75,11 +75,17 @@ let STR: WebviewStrings = {
   go: 'Go',
   encoding: 'Encoding',
   auto: 'Auto',
+  wrap: 'Wrap',
 };
 
 let totalLines = 0;
 let scanDone = false;
 let spacerH = ROW_H;
+/** Visual row height: ROW_H normally, ROW_H * visual-lines in wrap mode. */
+let rowH = ROW_H;
+let wordWrap = false;
+let wrapLines = 0; // 0 = auto (derived from viewport + maxChars)
+let contentWidth = 0; // horizontal scroll width (non-wrap mode)
 let maxChars = 2000;
 let size = 0;
 let encoding = 'utf8';
@@ -128,13 +134,14 @@ const goBtn = mkBtn('', 'secondary');
 const searchBtn = mkBtn('', 'secondary');
 const editBtn = mkBtn('', 'secondary');
 const saveBtn = mkBtn('', 'secondary');
+const wrapBtn = mkBtn('', 'secondary', true);
 const encodingSel = document.createElement('select');
 encodingSel.className = 'encoding';
 const statusEl = document.createElement('span');
 statusEl.className = 'status';
 const hintEl = document.createElement('span');
 hintEl.className = 'status';
-toolbar.append(searchBtn, editBtn, saveBtn, encodingSel, statusEl);
+toolbar.append(searchBtn, editBtn, saveBtn, wrapBtn, encodingSel, statusEl);
 
 function mkBtn(label: string, cls: string, toggle = false): HTMLButtonElement {
   const b = document.createElement('button');
@@ -238,6 +245,7 @@ function applyStrings(): void {
   searchBtn.textContent = STR.search;
   editBtn.textContent = STR.edit;
   saveBtn.textContent = STR.save;
+  wrapBtn.textContent = STR.wrap;
   goBtn.textContent = STR.go;
   gotoInput.placeholder = STR.gotoTitle;
   hintEl.textContent = STR.editHint;
@@ -283,6 +291,7 @@ closeBtn.addEventListener('click', () => closeDialog());
 searchBtn.addEventListener('click', () => openDialog('find'));
 editBtn.addEventListener('click', () => vscode.postMessage({ type: 'editToggle' }));
 saveBtn.addEventListener('click', () => vscode.postMessage({ type: 'save' }));
+wrapBtn.addEventListener('click', () => vscode.postMessage({ type: 'setWordWrap', enabled: !wordWrap }));
 encodingSel.addEventListener('change', () => {
   vscode.postMessage({ type: 'setEncoding', setting: encodingSel.value });
 });
@@ -338,9 +347,73 @@ function renderEncoding(): void {
   encodingSel.title = `${STR.encoding}: ${labelOf(encodingSetting)}`;
 }
 
+// ---- row metrics / horizontal scroll / word wrap ----
+function measureCharWidth(): number {
+  const m = document.createElement('span');
+  m.style.cssText =
+    'position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;font:inherit;';
+  m.textContent = 'M'.repeat(100);
+  document.body.appendChild(m);
+  const w = m.offsetWidth / 100;
+  m.remove();
+  return w > 0 ? w : 8;
+}
+
+/** Wrap mode needs a fixed row height; derive the visual-line cap from the viewport. */
+function computeRowH(): number {
+  if (!wordWrap) return ROW_H;
+  const avail = Math.max(120, (scroller.clientWidth || 800) - 80);
+  const charsPerLine = Math.max(10, Math.floor(avail / measureCharWidth()));
+  // Wide CJK glyphs halve the effective count; 0.75 keeps the cap honest while
+  // still fitting ASCII logs. Users can pin wrapLines for an exact budget.
+  const effective = Math.max(8, Math.floor(charsPerLine * 0.75));
+  const needed = Math.min(100, Math.ceil(maxChars / effective) + 1);
+  const lines = wrapLines > 0 ? Math.min(100, wrapLines) : needed;
+  return ROW_H * Math.max(1, lines);
+}
+
+function applyRowMetrics(): void {
+  rowH = computeRowH();
+  document.documentElement.style.setProperty('--row-h', `${rowH}px`);
+  document.body.classList.toggle('wrap', wordWrap);
+}
+
+function resetContentWidth(): void {
+  contentWidth = 0;
+  spacer.style.right = '0';
+  spacer.style.width = '100%';
+  rowsEl.style.right = '0';
+  rowsEl.style.width = '100%';
+  scroller.scrollLeft = 0;
+}
+
+/** Grow (never shrink) the horizontal scroll range to the widest rendered line. */
+function applyContentWidth(): void {
+  if (wordWrap) {
+    resetContentWidth();
+    return;
+  }
+  let measured = 0;
+  for (const [, r] of rowEls) {
+    // scrollWidth == clientWidth means the current width already fits; only an
+    // actual overflow earns the trailing padding (otherwise every render would
+    // add 12px and the scrollbar would creep wider forever).
+    const pad = r.ct.scrollWidth > r.ct.clientWidth ? 12 : 0;
+    measured = Math.max(measured, r.ln.offsetWidth + r.ct.scrollWidth + pad);
+  }
+  const target = Math.max(scroller.clientWidth, measured);
+  if (target > contentWidth) {
+    contentWidth = target;
+    spacer.style.right = 'auto';
+    spacer.style.width = `${contentWidth}px`;
+    rowsEl.style.right = 'auto';
+    rowsEl.style.width = `${contentWidth}px`;
+  }
+}
+
 // ---- virtual scroll ----
 function relayout(): void {
-  spacerH = spacerHeight(totalLines, ROW_H, SPACER_MAX);
+  spacerH = spacerHeight(totalLines, rowH, SPACER_MAX);
   spacer.style.height = `${spacerH}px`;
   render();
 }
@@ -355,8 +428,20 @@ scroller.addEventListener('scroll', () => {
   });
 });
 
+window.addEventListener('resize', () => {
+  const top = firstVisible();
+  const prevRowH = rowH;
+  applyRowMetrics();
+  resetContentWidth();
+  relayout();
+  if (rowH !== prevRowH) {
+    scroller.scrollTop = lineToScroll(top, totalLines, spacerH, rowH, scroller.clientHeight);
+    render();
+  }
+});
+
 function firstVisible(): number {
-  return scrollToLine(scroller.scrollTop, totalLines, spacerH, ROW_H, scroller.clientHeight);
+  return scrollToLine(scroller.scrollTop, totalLines, spacerH, rowH, scroller.clientHeight);
 }
 
 function topOffset(): number {
@@ -367,10 +452,11 @@ function render(): void {
   if (totalLines <= 0) {
     for (const [, r] of rowEls) r.root.remove();
     rowEls.clear();
+    resetContentWidth();
     return;
   }
   const first = firstVisible();
-  const visible = Math.ceil((scroller.clientHeight || 400) / ROW_H) + 1;
+  const visible = Math.ceil((scroller.clientHeight || 400) / rowH) + 1;
   const lo = Math.max(0, first - OVERSCAN);
   const hi = Math.min(totalLines, first + visible + OVERSCAN);
 
@@ -404,9 +490,10 @@ function render(): void {
       rowEls.set(i, r);
       if (editMode) wireRowEdit(i, r);
     }
-    r.root.style.top = `${(i - first) * ROW_H}px`;
+    r.root.style.top = `${(i - first) * rowH}px`;
     fillRow(i, r, entry);
   }
+  applyContentWidth();
   if (missing) {
     const key = `${lo}:${hi}`;
     if (inflightKey !== key) {
@@ -689,6 +776,7 @@ function updateCount(): void {
 function updateToolbar(): void {
   saveBtn.classList.toggle('dirty', dirtyFlag);
   editBtn.classList.toggle('on', editMode);
+  wrapBtn.classList.toggle('on', wordWrap);
   const parts: string[] = [fmtSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), labelOf(encoding as EncodingSetting)];
   if (!scanDone) parts.push(STR.indexingFmt.replace('{p}', String(indexPct)));
   if (searchPct >= 0) parts.push(STR.searchingFmt.replace('{p}', String(searchPct)));
@@ -735,6 +823,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       applyTabSize(m.tabSize);
       syntaxHighlight = m.syntaxHighlight;
       language = m.language;
+      wordWrap = m.wordWrap === true;
+      wrapLines = m.wrapLines ?? 0;
       totalLines = m.totalLines;
       scanDone = m.scanDone;
       maxChars = m.maxLineDisplayChars;
@@ -743,17 +833,31 @@ window.addEventListener('message', (ev: MessageEvent) => {
       searchPct = -1;
       resetTokenCache();
       applyStrings();
+      applyRowMetrics();
+      resetContentWidth();
       relayout();
       break;
-    case 'config':
+    case 'config': {
+      const top = firstVisible(); // old rowH/spacerH — the line the user is looking at
+      const prevRowH = rowH;
       maxChars = m.maxLineDisplayChars;
       applyTabSize(m.tabSize);
       syntaxHighlight = m.syntaxHighlight;
       language = m.language;
+      wordWrap = m.wordWrap === true;
+      wrapLines = m.wrapLines ?? 0;
+      applyRowMetrics();
       resetCache();
       applyStrings();
-      render();
+      if (rowH !== prevRowH) {
+        relayout();
+        scroller.scrollTop = lineToScroll(top, totalLines, spacerH, rowH, scroller.clientHeight);
+        render();
+      } else {
+        render();
+      }
       break;
+    }
     case 'lines': {
       inflightKey = '';
       totalLines = m.totalLines;
@@ -789,14 +893,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'gotoOffset':
       curHit = m.index;
       pendingMark = { line: m.line, start: m.charStart, end: m.charEnd };
-      scroller.scrollTop = lineToScroll(m.line, totalLines, spacerH, ROW_H, scroller.clientHeight);
+      scroller.scrollTop = lineToScroll(m.line, totalLines, spacerH, rowH, scroller.clientHeight);
       vscode.postMessage({ type: 'reqLinesAtOffset', offset: m.offset, count: 60 });
       updateToolbar();
       break;
     case 'gotoLine':
       closeDialog();
       pendingMark = null;
-      scroller.scrollTop = lineToScroll(m.line, totalLines, spacerH, ROW_H, scroller.clientHeight);
+      scroller.scrollTop = lineToScroll(m.line, totalLines, spacerH, rowH, scroller.clientHeight);
       render();
       break;
     case 'editMode':
@@ -839,6 +943,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       applyTabSize(m.tabSize);
       syntaxHighlight = m.syntaxHighlight;
       language = m.language;
+      wordWrap = m.wordWrap === true;
+      wrapLines = m.wrapLines ?? 0;
       totalLines = m.totalLines;
       scanDone = m.scanDone;
       pendingMark = null;
@@ -846,6 +952,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       hits = [];
       hitsTruncated = false;
       searchFinished = false;
+      applyRowMetrics();
+      resetContentWidth();
       resetCache();
       applyStrings();
       relayout();

@@ -35,6 +35,13 @@ and data dumps.
 - **Centered, draggable dialogs** — Find (`Ctrl+F`) and Go to Line (`Ctrl+G`)
   open in a self-drawn dialog you can move anywhere; transient messages appear
   in a centered, draggable toast.
+- **Horizontal scrolling** — long lines get a real horizontal scrollbar; line
+  numbers stay pinned to the left while you scroll sideways.
+- **Word wrap (optional)** — toolbar **Wrap** toggle or `viewbigfile.wordWrap`.
+  Wrap mode trades scanning density for readability by using a fixed row
+  height sized from the viewport and `maxLineDisplayChars`; pin the visual-line
+  budget with `viewbigfile.wrapLines` if the automatic estimate is too small
+  or too large.
 - **Line editing, opt-in** — the viewer is read-only until you explicitly
   enable editing (with a confirmation). Editing replaces whole lines; Save
   (Ctrl+S) patches same-length lines in place and rewrites the file when any
@@ -59,6 +66,12 @@ and data dumps.
   `shift_jis`, `euc-kr`, `windows-1252`, `iso-8859-1`, `ascii`.
 - `viewbigfile.syntaxHighlight` (default `true`) — per-line syntax coloring
   of the visible rows (see the language list above).
+- `viewbigfile.wordWrap` (default `false`) — wrap long lines instead of using
+  the horizontal scrollbar. The toolbar **Wrap** button toggles the same mode
+  for the current panel.
+- `viewbigfile.wrapLines` (default `0`) — visual lines per wrapped row:
+  `0` = auto (derive from viewport width and `maxLineDisplayChars`), `1`–`100`
+  = fixed cap. Only used when `wordWrap` is on.
 
 ## Performance (measured)
 
@@ -123,7 +136,7 @@ npm run compile
 npm test                    # unit + smoke tests (no VSCode needed)
 npm run test:integration    # real VSCode host via @vscode/test-electron
 npx vsce package --allow-missing-repository
-code --install-extension viewbigfile-0.2.0.vsix --force
+code --install-extension viewbigfile-0.2.1.vsix --force
 ```
 
 ## Support

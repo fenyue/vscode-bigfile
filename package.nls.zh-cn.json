@@ -10,5 +10,7 @@
   "viewbigfile.autoOpenThresholdMB.description": "内置编辑器打开超过该大小（MB）的文本文件时，提示改用 Big File Viewer 打开。设为 0 可禁用提示。",
   "viewbigfile.maxLineDisplayChars.description": "每行获取并渲染的最大字符数。超长行会被截断并显示省略标记（截断只影响显示，不会修改文件本身）。",
   "viewbigfile.encoding.description": "解码文件所用的文本编码。auto 先看 BOM，再用 64KB 采样识别（无 BOM 的 UTF-16、UTF-8 校验、最后回退 windows-1252）。在查看器中切换编码时，若换行宽度变化会自动重建行索引。",
-  "viewbigfile.syntaxHighlight.description": "对可视行做语法高亮（JavaScript/TypeScript、JSON、C/C++、Python、shell、Go、Rust、Java、SQL、YAML、INI、标记语言、CSS、Markdown），并着色时间戳与日志级别。仅逐行处理，不追踪跨行块状态。"
+  "viewbigfile.syntaxHighlight.description": "对可视行做语法高亮（JavaScript/TypeScript、JSON、C/C++、Python、shell、Go、Rust、Java、SQL、YAML、INI、标记语言、CSS、Markdown），并着色时间戳与日志级别。仅逐行处理，不追踪跨行块状态。",
+  "viewbigfile.wordWrap.description": "长行自动换行，而非使用横向滚动条。换行模式的行高由视口宽度与 maxLineDisplayChars 推导且固定，因此每屏显示的行数会减少——适合阅读，不适合快速扫描。",
+  "viewbigfile.wrapLines.description": "换行后每行占用的可视行数：0 = 自动（按视口宽度与 maxLineDisplayChars 推导），1-100 = 固定上限。仅在开启 wordWrap 时生效。"
 }

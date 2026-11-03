@@ -77,6 +77,7 @@ const en: BigFileStrings = {
   go: 'Go',
   encoding: 'Encoding',
   auto: 'Auto',
+  wrap: 'Wrap',
 };
 
 const zh: BigFileStrings = {
@@ -127,6 +128,7 @@ const zh: BigFileStrings = {
   go: '跳转',
   encoding: '编码',
   auto: '自动',
+  wrap: '自动换行',
 };
 
 export function loadStrings(language: string): BigFileStrings {
@@ -162,5 +164,6 @@ export function webviewStrings(s: BigFileStrings): WebviewStrings {
     go: s.go,
     encoding: s.encoding,
     auto: s.auto,
+    wrap: s.wrap,
   };
 }

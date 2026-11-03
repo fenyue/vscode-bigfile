@@ -59,6 +59,8 @@ export interface WebviewStrings {
   readonly go: string;
   readonly encoding: string;
   readonly auto: string;
+  /** Toolbar label for the word-wrap toggle. */
+  readonly wrap: string;
 }
 
 export interface SearchHitJson {
@@ -79,6 +81,9 @@ export interface InitMsg {
   tabSize: number;
   syntaxHighlight: boolean;
   language: string;
+  wordWrap: boolean;
+  /** 0 = auto (derive the visual line cap from the viewport); 1..100 = fixed. */
+  wrapLines: number;
   editMode: boolean;
   dirty: boolean;
   strings: WebviewStrings;
@@ -156,6 +161,8 @@ export interface ReloadMsg {
   tabSize: number;
   syntaxHighlight: boolean;
   language: string;
+  wordWrap: boolean;
+  wrapLines: number;
 }
 export interface ConfigMsg {
   type: 'config';
@@ -163,6 +170,8 @@ export interface ConfigMsg {
   tabSize: number;
   syntaxHighlight: boolean;
   language: string;
+  wordWrap: boolean;
+  wrapLines: number;
 }
 export interface ToastMsg {
   type: 'toast';
@@ -227,6 +236,10 @@ export interface GotoLineRequestMsg {
   type: 'gotoLineRequest';
   line: number;
 }
+export interface SetWordWrapMsg {
+  type: 'setWordWrap';
+  enabled: boolean;
+}
 
 export type WebviewToHostMsg =
   | { type: 'ready' }
@@ -239,4 +252,5 @@ export type WebviewToHostMsg =
   | { type: 'save' }
   | CopyTextMsg
   | SetEncodingMsg
-  | GotoLineRequestMsg;
+  | GotoLineRequestMsg
+  | SetWordWrapMsg;

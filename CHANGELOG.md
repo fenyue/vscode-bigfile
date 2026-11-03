@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.1 — 2026-11-03
+
+### Added
+
+- **Horizontal scrollbar**: long lines are no longer clipped; the scroll range
+  grows to the widest rendered line and the line-number gutter stays pinned on
+  the left.
+- **Word wrap** (toolbar button, `viewbigfile.wordWrap`): wraps long lines in a
+  fixed-height row derived from the viewport and `maxLineDisplayChars`;
+  `viewbigfile.wrapLines` pins the visual-line budget (`0` = auto).
+
+### Fixed
+
+- A long line previously vanished at the right edge with no way to reach it.
+
 ## 0.2.0 — 2026-11-03
 
 ### Added

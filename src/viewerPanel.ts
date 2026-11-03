@@ -43,6 +43,9 @@ export interface ViewerConfig {
   /** Raw `viewbigfile.encoding` setting ('auto' or an encoding id). */
   encoding: string;
   syntaxHighlight: boolean;
+  wordWrap: boolean;
+  /** 0 = auto (derive from viewport + maxLineDisplayChars); 1..100 fixed. */
+  wrapLines: number;
 }
 
 export type SaveResult = { ok: true } | { ok: false; error: string };
@@ -106,16 +109,20 @@ body { display: flex; flex-direction: column;
 #scroller { flex: 1 1 auto; position: relative; overflow: auto; }
 #spacer { position: absolute; top: 0; left: 0; right: 1px; }
 #rows { position: absolute; top: 0; left: 0; right: 0; }
-.row { position: absolute; left: 0; right: 0; height: 18px; line-height: 18px;
+.row { position: absolute; left: 0; right: 0; height: var(--row-h, 18px); line-height: 18px;
   white-space: pre; display: flex; }
 .row .ln { flex: 0 0 auto; min-width: 56px; padding-right: 10px; text-align: right;
+  position: sticky; left: 0; z-index: 1;
+  background: var(--vscode-editor-background);
   color: var(--vscode-editorLineNumber-foreground, #888); user-select: none; }
-.row .ct { flex: 1 1 auto; overflow: hidden; tab-size: var(--tab-size, 4); }
+.row .ct { flex: 1 1 auto; overflow: hidden; white-space: pre; tab-size: var(--tab-size, 4); }
+body.wrap .row .ct { white-space: pre-wrap; overflow-wrap: anywhere; height: 100%; }
 .row.has-hit .ct { background: var(--vscode-editor-findMatchBackground, rgba(234,179,8,.37)); }
 .row mark { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234,179,8,.55));
   color: inherit; }
 .row .ct[contenteditable="true"] { background: var(--vscode-input-background, rgba(128,128,128,.15));
   outline: 1px solid var(--vscode-focusBorder, #007fd4); white-space: pre; overflow: visible; }
+body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
 /* syntax tokens — theme-aware where VSCode exposes a variable, fixed otherwise */
 .tok-comment { color: var(--vscode-debugTokenExpression-string, #6a9955); font-style: italic; }
 .tok-string { color: var(--vscode-debugTokenExpression-string, #ce9178); }
@@ -187,6 +194,11 @@ export class BigFileViewerPanel {
   private syntaxHighlight = true;
   private language = 'plain';
   private tabSize = 4;
+  private wordWrap = false;
+  private wrapLines = 0;
+  /** Last settings values; a toolbar toggle must survive unrelated config saves. */
+  private configWordWrap = false;
+  private configWrapLines = 0;
   private openedSize = 0;
   private openedMtimeMs = 0;
 
@@ -209,6 +221,10 @@ export class BigFileViewerPanel {
     this.context = context;
     this.config = config;
     this.syntaxHighlight = config.syntaxHighlight !== false;
+    this.wordWrap = config.wordWrap === true;
+    this.wrapLines = Math.max(0, Math.min(100, Math.floor(config.wrapLines || 0)));
+    this.configWordWrap = this.wordWrap;
+    this.configWrapLines = this.wrapLines;
     this.language = detectLanguage(path.basename(uri.fsPath));
     this.tabSize = readEditorTabSize();
     this.S = loadStrings(vscode.env.language);
@@ -434,6 +450,9 @@ export class BigFileViewerPanel {
         // 0-based from the webview dialog; clamp to the known line range
         this.gotoLine(m.line);
         break;
+      case 'setWordWrap':
+        this.setWordWrap(m.enabled === true);
+        break;
     }
   }
 
@@ -450,6 +469,8 @@ export class BigFileViewerPanel {
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
+      wordWrap: this.wordWrap,
+      wrapLines: this.wrapLines,
       editMode: this.editEnabled,
       dirty: this.session.dirty,
       strings: webviewStrings(this.S),
@@ -468,6 +489,8 @@ export class BigFileViewerPanel {
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
+      wordWrap: this.wordWrap,
+      wrapLines: this.wrapLines,
     };
   }
 
@@ -744,6 +767,19 @@ export class BigFileViewerPanel {
   updateConfig(cfg: ViewerConfig): void {
     this.config = cfg;
     this.syntaxHighlight = cfg.syntaxHighlight !== false;
+    // Only an ACTUAL settings change overrides a toolbar wrap toggle; each
+    // value is tracked independently so changing wrapLines does not reset the
+    // session wrap on/off choice.
+    const nextWrap = cfg.wordWrap === true;
+    const nextWrapLines = Math.max(0, Math.min(100, Math.floor(cfg.wrapLines || 0)));
+    if (nextWrap !== this.configWordWrap) {
+      this.configWordWrap = nextWrap;
+      this.wordWrap = nextWrap;
+    }
+    if (nextWrapLines !== this.configWrapLines) {
+      this.configWrapLines = nextWrapLines;
+      this.wrapLines = nextWrapLines;
+    }
     // A settings-level encoding change is an explicit user action: apply it to
     // open panels (no startup snapshots). A dropdown choice is left alone when
     // only unrelated settings change because configEncoding is unchanged.
@@ -758,6 +794,8 @@ export class BigFileViewerPanel {
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
+      wordWrap: this.wordWrap,
+      wrapLines: this.wrapLines,
     });
   }
 
@@ -772,6 +810,22 @@ export class BigFileViewerPanel {
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
+      wordWrap: this.wordWrap,
+      wrapLines: this.wrapLines,
+    });
+  }
+
+  /** Toolbar word-wrap toggle (session-only; the setting seeds new panels). */
+  setWordWrap(enabled: boolean): void {
+    this.wordWrap = enabled;
+    this.post({
+      type: 'config',
+      maxLineDisplayChars: Math.max(16, Math.floor(this.config.maxLineDisplayChars)),
+      tabSize: this.tabSize,
+      syntaxHighlight: this.syntaxHighlight,
+      language: this.language,
+      wordWrap: this.wordWrap,
+      wrapLines: this.wrapLines,
     });
   }
 
