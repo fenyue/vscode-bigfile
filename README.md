@@ -32,9 +32,10 @@ and data dumps.
   `.log` files. Toggle with `viewbigfile.syntaxHighlight` (default on).
 - **Editor tab width** — Tab characters render at your `editor.tabSize`
   (display only: the file is never rewritten with expanded spaces).
-- **Centered, draggable dialogs** — Find (`Ctrl+F`) and Go to Line (`Ctrl+G`)
-  open in a self-drawn dialog you can move anywhere; transient messages appear
-  in a centered, draggable toast.
+- **Top-anchored, draggable dialogs** — Find (`Ctrl+F`) and Go to Line
+  (`Ctrl+G`) open just below the toolbar and can be moved anywhere; the viewer
+  below stays fully interactive while the dialog is open. Transient messages
+  appear in a centered, draggable toast.
 - **Horizontal scrolling** — long lines get a real horizontal scrollbar; line
   numbers stay pinned to the left while you scroll sideways.
 - **Word wrap (default on)** — toolbar **Wrap** toggle or

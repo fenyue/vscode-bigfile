@@ -143,10 +143,11 @@ body.fullwrap #spacer { height: 0 !important; }
 body.fullwrap .row { position: relative; left: auto; right: auto; top: auto !important;
   height: auto; min-height: var(--unit-row-h, 18px); }
 body.fullwrap .row .ct { height: auto; }
-/* Row tint stays faint on purpose: --vscode-editor-findMatchBackground is the
-   "current match" tint (alpha ≥ .27 in stock themes) and reads as too dark
-   behind a whole row; the word-level mark below keeps the stronger color. */
-.row.has-hit .ct { background: rgba(234,179,8,.15); }
+/* Hit-row tint: neutral faint grey on purpose — the user asked for a light
+   grey row, and the amber theme tints (alpha >= .27) read as a dark slab
+   behind a whole virtualized row. The word-level <mark> keeps its stronger
+   amber so the matched text still pops against the grey row. */
+.row.has-hit .ct { background: rgba(128,128,128,.16); }
 .row mark { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234,179,8,.55));
   color: inherit; }
 .row .ct[contenteditable="true"] { background: var(--vscode-input-background, rgba(128,128,128,.15));
@@ -165,11 +166,15 @@ body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
 .tok-log-info { color: var(--vscode-debugTokenExpression-type, #4ec9b0); }
 .tok-log-debug { color: var(--vscode-descriptionForeground, #9d9d9d); }
 .tok-time { color: var(--vscode-descriptionForeground, #808080); }
-/* centered, draggable dialogs */
-#dialogLayer { position: fixed; inset: 0; display: none; align-items: center;
-  justify-content: center; background: rgba(0,0,0,.25); z-index: 20; }
+/* Top-anchored, draggable dialogs. The layer itself is click-transparent:
+   with pointer-events on the full-screen layer, an open Find dialog used to
+   swallow every click and dim the content (rgba .25 veil), blocking all
+   interaction below until Esc. The dialog re-enables clicks for itself. */
+#dialogLayer { position: fixed; inset: 0; display: none; align-items: flex-start;
+  justify-content: center; pointer-events: none; z-index: 20; }
 #dialogLayer.open { display: flex; }
 .dialog { position: relative; min-width: 320px; max-width: min(760px, 92vw);
+  margin-top: 38px; pointer-events: auto;
   background: var(--vscode-editorWidget-background, #252526);
   border: 1px solid var(--vscode-editorWidget-border, #454545); border-radius: 6px;
   box-shadow: 0 6px 24px rgba(0,0,0,.45); color: var(--vscode-foreground); }
