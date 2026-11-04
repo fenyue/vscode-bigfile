@@ -143,7 +143,10 @@ body.fullwrap #spacer { height: 0 !important; }
 body.fullwrap .row { position: relative; left: auto; right: auto; top: auto !important;
   height: auto; min-height: var(--unit-row-h, 18px); }
 body.fullwrap .row .ct { height: auto; }
-.row.has-hit .ct { background: var(--vscode-editor-findMatchBackground, rgba(234,179,8,.37)); }
+/* Row tint stays faint on purpose: --vscode-editor-findMatchBackground is the
+   "current match" tint (alpha ≥ .27 in stock themes) and reads as too dark
+   behind a whole row; the word-level mark below keeps the stronger color. */
+.row.has-hit .ct { background: rgba(234,179,8,.15); }
 .row mark { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234,179,8,.55));
   color: inherit; }
 .row .ct[contenteditable="true"] { background: var(--vscode-input-background, rgba(128,128,128,.15));
