@@ -148,7 +148,10 @@ body.fullwrap .row .ct { height: auto; }
    behind a whole virtualized row. The word-level <mark> keeps its stronger
    amber so the matched text still pops against the grey row. */
 .row.has-hit .ct { background: rgba(128,128,128,.16); }
-.row mark { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234,179,8,.55));
+/* Matched keyword: saturated amber-orange on purpose — the user wants a
+   clearly visible yellow/orange keyword over the light-grey hit row, and the
+   theme highlight variable varies per theme (it washed out here). */
+.row mark { background: rgba(245,166,35,.45);
   color: inherit; }
 .row .ct[contenteditable="true"] { background: var(--vscode-input-background, rgba(128,128,128,.15));
   outline: 1px solid var(--vscode-focusBorder, #007fd4); white-space: pre; overflow: visible; }
