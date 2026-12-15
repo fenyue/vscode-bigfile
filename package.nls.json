@@ -15,5 +15,6 @@
   "viewbigfile.encoding.description": "Text encoding used to decode the file. 'auto' detects a BOM first, then a 64 KB sample (BOM-less UTF-16, UTF-8 validation, windows-1252 fallback). Switching encoding in the viewer rebuilds the line index when the newline width changes.",
   "viewbigfile.syntaxHighlight.description": "Highlight the syntax of the visible lines (JavaScript/TypeScript, JSON, C/C++, Python, shell, Go, Rust, Java, SQL, YAML, INI, markup, CSS, Markdown) plus timestamp and log-level coloring. Per-line only: no cross-line block state.",
   "viewbigfile.wordWrap.description": "Wrap long lines instead of showing a horizontal scrollbar. Wrap mode uses a fixed row height derived from the viewport and maxLineDisplayChars, so fewer lines are visible per screen — intended for reading, not scanning.",
-  "viewbigfile.wrapLines.description": "Visual lines per wrapped row: 0 = auto (derived from the viewport width and maxLineDisplayChars), 1-100 = fixed cap. Only used when wordWrap is enabled."
+  "viewbigfile.wrapLines.description": "Visual lines per wrapped row: 0 = auto (derived from the viewport width and maxLineDisplayChars), 1-100 = fixed cap. Only used when wordWrap is enabled.",
+  "viewbigfile.saveBackup.description": "Ask on every save, always create a backup copy (<file>.bak, or <file>.bak-YYYYMMDD-HHmmss when one already exists), or never back up. A declined or failed backup cancels the save."
 }

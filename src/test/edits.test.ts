@@ -3,7 +3,15 @@ import assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { EditSession, applyPatchesInPlace, applyPatchesRewrite, fileUnchanged, BytePatch } from '../edits.js';
+import {
+  EditSession,
+  applyPatchesInPlace,
+  applyPatchesRewrite,
+  fileUnchanged,
+  patchesForHits,
+  backupTargetPath,
+  BytePatch,
+} from '../edits.js';
 
 function tmpFile(content: string | Buffer): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bigfile-ed-'));
@@ -132,4 +140,57 @@ test('fileUnchanged: true initially, false after mtime or size change', async ()
   } finally {
     cleanup(f);
   }
+});
+
+test('patchesForHits: empty hits, offset sorting, shared insert buffer, patch shape', () => {
+  assert.deepEqual(patchesForHits([], Buffer.from('x')), []);
+  const insert = Buffer.from('REPL', 'utf8');
+  const patches = patchesForHits(
+    [
+      { offset: 20, length: 3 },
+      { offset: 5, length: 2 },
+    ],
+    insert,
+  );
+  // sorted ascending, deleteLength = hit length, insert = the encoded replacement
+  assert.deepEqual(
+    patches.map((p) => [p.offset, p.deleteLength]),
+    [
+      [5, 2],
+      [20, 3],
+    ],
+  );
+  for (const p of patches) {
+    assert.equal(p.insert, insert); // one shared buffer — writers only read it
+    assert.equal(Buffer.compare(p.insert, insert), 0);
+  }
+});
+
+test('patchesForHits: adjacent hits form a legal session; multi-byte UTF-8 insert', () => {
+  const insert = Buffer.from('日本語', 'utf8'); // 9 bytes / 3 chars — multi-byte replacement
+  assert.equal(insert.length, 9);
+  const hits = [
+    { offset: 0, length: 3 },
+    { offset: 3, length: 3 }, // adjacent (touching) — legal, not an overlap
+    { offset: 6, length: 2 },
+  ];
+  const s = new EditSession();
+  for (const p of patchesForHits(hits, insert)) s.applyPatch(p);
+  assert.deepEqual(s.patches.map((p) => p.offset), [0, 3, 6]);
+  assert.equal(s.dirty, true);
+  assert.deepEqual(s.patches.map((p) => p.insert.length), [9, 9, 9]);
+});
+
+test('backupTargetPath: plain .bak first, zero-padded local-time stamp when taken', () => {
+  const f = path.join('dir', 'log.txt');
+  assert.equal(backupTargetPath(f, false, new Date(2026, 0, 2, 3, 4, 5)), path.join('dir', 'log.txt.bak'));
+  assert.equal(
+    backupTargetPath(f, true, new Date(2026, 11, 31, 7, 5, 3)),
+    path.join('dir', 'log.txt.bak-20261231-070503'),
+  );
+  // single-digit fields must stay two digits wide
+  assert.equal(
+    backupTargetPath(f, true, new Date(2026, 0, 2, 3, 4, 5)),
+    path.join('dir', 'log.txt.bak-20260102-030405'),
+  );
 });

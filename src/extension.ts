@@ -8,6 +8,11 @@ import * as fs from 'fs';
 import { createOrShow, activeViewerPanel, forEachPanel, ViewerConfig } from './viewerPanel.js';
 import { loadStrings } from './i18n.js';
 
+/** Fail-closed saveBackup parsing: anything but 'always'/'never' falls back to 'ask'. */
+function parseSaveBackup(v: unknown): 'ask' | 'always' | 'never' {
+  return v === 'always' || v === 'never' ? v : 'ask';
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const S = loadStrings(vscode.env.language);
 
@@ -20,6 +25,7 @@ export function activate(context: vscode.ExtensionContext): void {
       syntaxHighlight: cfg.get<boolean>('syntaxHighlight', true) !== false,
       wordWrap: cfg.get<boolean>('wordWrap', true) !== false,
       wrapLines: Math.max(0, Math.min(100, Math.floor(Number(cfg.get('wrapLines', 0)) || 0))),
+      saveBackup: parseSaveBackup(cfg.get('saveBackup', 'ask')),
     };
   };
   let config = readConfig();

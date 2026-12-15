@@ -37,6 +37,17 @@ declare function acquireVsCodeApi(): { postMessage(msg: unknown): void };
 
 const vscode = acquireVsCodeApi();
 
+/**
+ * Strings + the replace-dialog labels (T2). protocol.ts is frozen, so the
+ * host ships those three as extra properties on the init strings object and
+ * the webview reads them through this local intersection type.
+ */
+type WebviewStringsEx = WebviewStrings & {
+  replace: string;
+  replaceAll: string;
+  replacePlaceholder: string;
+};
+
 const ROW_H = 18;
 const OVERSCAN = 10;
 const SPACER_MAX = 1 << 20;
@@ -59,8 +70,11 @@ interface Mark {
 }
 
 // English placeholders until the host init message lands (labels swap then).
-let STR: WebviewStrings = {
+let STR: WebviewStringsEx = {
   search: 'Search',
+  replace: 'Replace',
+  replaceAll: 'Replace All',
+  replacePlaceholder: 'Replace with…',
   caseSensitive: 'Match case',
   nextHit: 'Next match',
   prevHit: 'Previous match',
@@ -150,7 +164,14 @@ const prevBtn = mkBtn('▲', 'secondary');
 const nextBtn = mkBtn('▼', 'secondary');
 const countLabel = document.createElement('span');
 countLabel.className = 'count';
-const closeBtn = mkBtn('✕', 'secondary');
+const closeBtn = mkBtn('✕', 'secondary close');
+const replaceInput = document.createElement('input');
+replaceInput.type = 'text';
+const replaceBtn = mkBtn('', 'secondary');
+const replaceAllBtn = mkBtn('', 'secondary');
+const replaceRow = document.createElement('div');
+replaceRow.className = 'dlg-replace';
+replaceRow.append(replaceInput, replaceBtn, replaceAllBtn);
 const gotoInput = document.createElement('input');
 gotoInput.type = 'text';
 const goBtn = mkBtn('', 'secondary');
@@ -185,7 +206,7 @@ dlgTitle.className = 'dlg-title';
 dlgHead.appendChild(dlgTitle);
 const dlgBody = document.createElement('div');
 dlgBody.className = 'dlg-body';
-dlgBody.append(searchInput, caseBtn, prevBtn, nextBtn, countLabel, gotoInput, goBtn, closeBtn);
+dlgBody.append(searchInput, caseBtn, prevBtn, nextBtn, countLabel, gotoInput, goBtn, closeBtn, replaceRow);
 dialog.append(dlgHead, dlgBody);
 dialogLayer.appendChild(dialog);
 makeDraggable(dlgHead, dialog);
@@ -196,7 +217,7 @@ function openDialog(mode: 'find' | 'goto'): void {
   dialogMode = mode;
   const isFind = mode === 'find';
   dlgTitle.textContent = isFind ? STR.search : STR.gotoTitle;
-  for (const el of [searchInput, caseBtn, prevBtn, nextBtn, countLabel]) el.style.display = isFind ? '' : 'none';
+  for (const el of [searchInput, caseBtn, prevBtn, nextBtn, countLabel, replaceRow]) el.style.display = isFind ? '' : 'none';
   gotoInput.style.display = isFind ? 'none' : '';
   goBtn.style.display = isFind ? 'none' : '';
   centerDialog();
@@ -262,6 +283,9 @@ function showToast(text: string, kind: 'info' | 'warn' | 'error' = 'info'): void
 
 function applyStrings(): void {
   searchInput.placeholder = STR.searchPlaceholder;
+  replaceInput.placeholder = STR.replacePlaceholder;
+  replaceBtn.textContent = STR.replace;
+  replaceAllBtn.textContent = STR.replaceAll;
   caseBtn.textContent = STR.caseSensitive;
   nextBtn.textContent = STR.nextHit;
   prevBtn.textContent = STR.prevHit;
@@ -312,6 +336,37 @@ caseBtn.addEventListener('click', () => {
 nextBtn.addEventListener('click', () => vscode.postMessage({ type: 'searchNext', fromOffset: topOffset() }));
 prevBtn.addEventListener('click', () => vscode.postMessage({ type: 'searchPrev', fromOffset: topOffset() }));
 closeBtn.addEventListener('click', () => closeDialog());
+
+// ---- replace row (T2): replaces run in edit mode only (save requires it too) ----
+function canReplace(): boolean {
+  return editMode && searchFinished && hits.length > 0;
+}
+
+function updateReplaceUi(): void {
+  const on = canReplace();
+  replaceBtn.disabled = !on;
+  replaceAllBtn.disabled = !on;
+}
+
+function submitReplaceOne(): void {
+  if (!canReplace()) return;
+  // No current hit yet → replace the first one; otherwise the marked hit.
+  vscode.postMessage({ type: 'replaceOne', index: curHit >= 0 ? curHit : 0, replacement: replaceInput.value });
+}
+
+replaceBtn.addEventListener('click', () => submitReplaceOne());
+replaceAllBtn.addEventListener('click', () => {
+  if (canReplace()) vscode.postMessage({ type: 'replaceAll', replacement: replaceInput.value });
+});
+replaceInput.addEventListener('keydown', (e: KeyboardEvent) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    submitReplaceOne();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeDialog();
+  }
+});
 searchBtn.addEventListener('click', () => openDialog('find'));
 editBtn.addEventListener('click', () => vscode.postMessage({ type: 'editToggle' }));
 saveBtn.addEventListener('click', () => vscode.postMessage({ type: 'save' }));
@@ -1036,6 +1091,7 @@ function updateCount(): void {
   } else {
     countLabel.textContent = searchNeedle.length > 0 && searchFinished ? STR.noHits : '';
   }
+  updateReplaceUi();
 }
 
 function updateToolbar(): void {
@@ -1085,7 +1141,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
   const m = ev.data as HostToWebviewMsg;
   switch (m.type) {
     case 'init':
-      STR = m.strings;
+      STR = m.strings as WebviewStringsEx;
       size = m.size;
       encoding = m.encoding;
       encodingSetting = m.encodingSetting;

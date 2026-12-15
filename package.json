@@ -188,6 +188,16 @@
           "minimum": 0,
           "maximum": 100,
           "description": "%viewbigfile.wrapLines.description%"
+        },
+        "viewbigfile.saveBackup": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "always",
+            "never"
+          ],
+          "default": "ask",
+          "description": "%viewbigfile.saveBackup.description%"
         }
       }
     }

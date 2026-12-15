@@ -8,6 +8,10 @@
  * Saving first verifies the file is unchanged on disk (size + mtimeMs, red
  * line #4), then picks: same-length patches → positioned in-place writes;
  * any length change → stream rewrite into a sibling temp file + rename.
+ *
+ * Search-replace uses the same patch vocabulary (T2): every hit becomes one
+ * original-coordinate patch (patchesForHits), and saving a file whose backup
+ * setting demands one copies it to backupTargetPath() first.
  */
 import { promises as fsp } from 'fs';
 import * as path from 'path';
@@ -153,4 +157,28 @@ export async function fileUnchanged(filePath: string, size: number, mtimeMs: num
   } catch {
     return false;
   }
+}
+
+/** Maps search hits to original-coordinate patches that all insert the same
+ * encoded replacement (one shared buffer — writers only read it). Callers
+ * must pass non-overlapping hits; EditSession re-checks as a backstop. */
+export function patchesForHits(
+  hits: ReadonlyArray<{ offset: number; length: number }>,
+  insert: Buffer,
+): BytePatch[] {
+  return [...hits]
+    .sort((a, b) => a.offset - b.offset)
+    .map((h) => ({ offset: h.offset, deleteLength: h.length, insert }));
+}
+
+/** Backup copy target for a save: `<name>.bak`, or `<name>.bak-YYYYMMDD-HHmmss`
+ * (local timezone) when the plain name already exists — never overwrite. */
+export function backupTargetPath(filePath: string, backupExists: boolean, now: Date): string {
+  const base = `${filePath}.bak`;
+  if (!backupExists) return base;
+  const p2 = (n: number): string => String(n).padStart(2, '0');
+  const stamp =
+    `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}` +
+    `-${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}`;
+  return `${base}-${stamp}`;
 }

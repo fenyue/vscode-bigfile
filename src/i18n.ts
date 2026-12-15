@@ -27,6 +27,21 @@ export interface BigFileStrings extends WebviewStrings {
   openFailed(err: string): string;
   editFailed(err: string): string;
   searchFailed(err: string): string;
+  /** Shown when save/replace collides with a running replace-all. */
+  readonly replaceInProgress: string;
+  replaceAllDone(n: number): string;
+  /** Matches on lines the user edited by hand are left untouched. */
+  replaceSkipped(n: number): string;
+  replaceFailed(err: string): string;
+  readonly backupAskTitle: string;
+  readonly backupAndSave: string;
+  readonly saveWithoutBackup: string;
+  readonly cancel: string;
+  backupFailed(err: string): string;
+  // replace-dialog labels (webview subset; shipped via webviewStrings extras)
+  readonly replace: string;
+  readonly replaceAll: string;
+  readonly replacePlaceholder: string;
 }
 
 const en: BigFileStrings = {
@@ -50,8 +65,20 @@ const en: BigFileStrings = {
   openFailed: (err) => `Open failed: ${err}`,
   editFailed: (err) => `Edit failed: ${err}`,
   searchFailed: (err) => `Search failed: ${err}`,
+  replaceInProgress: 'A replace is still running — try again once it finishes',
+  replaceAllDone: (n) => `Replaced ${n} match${n === 1 ? '' : 'es'}`,
+  replaceSkipped: (n) => `skipped ${n} on lines edited by hand`,
+  replaceFailed: (err) => `Replace failed: ${err}`,
+  backupAskTitle: 'Create a backup of the original file before saving?',
+  backupAndSave: 'Backup and Save',
+  saveWithoutBackup: 'Save without Backup',
+  cancel: 'Cancel',
+  backupFailed: (err) => `Backup failed, save cancelled: ${err}`,
   // webview subset
   search: 'Search',
+  replace: 'Replace',
+  replaceAll: 'Replace All',
+  replacePlaceholder: 'Replace with…',
   caseSensitive: 'Match case',
   nextHit: 'Next match',
   prevHit: 'Previous match',
@@ -102,8 +129,20 @@ const zh: BigFileStrings = {
   openFailed: (err) => `打开失败: ${err}`,
   editFailed: (err) => `编辑失败: ${err}`,
   searchFailed: (err) => `搜索失败: ${err}`,
+  replaceInProgress: '替换仍在进行中，请等待完成后再试',
+  replaceAllDone: (n) => `已替换 ${n} 处`,
+  replaceSkipped: (n) => `手工编辑过的行上跳过 ${n} 处`,
+  replaceFailed: (err) => `替换失败: ${err}`,
+  backupAskTitle: '保存前是否备份原文件？',
+  backupAndSave: '备份并保存',
+  saveWithoutBackup: '直接保存',
+  cancel: '取消',
+  backupFailed: (err) => `备份失败，已取消保存: ${err}`,
   // webview subset
   search: '搜索',
+  replace: '替换',
+  replaceAll: '全部替换',
+  replacePlaceholder: '替换为…',
   caseSensitive: '区分大小写',
   nextHit: '下一个匹配',
   prevHit: '上一个匹配',
@@ -137,10 +176,19 @@ export function loadStrings(language: string): BigFileStrings {
   return language.toLowerCase().startsWith('zh') ? zh : en;
 }
 
-/** The plain-string subset safe to send through postMessage. */
-export function webviewStrings(s: BigFileStrings): WebviewStrings {
+/**
+ * The plain-string subset safe to send through postMessage. The replace-dialog
+ * labels (T2) ride along as extra properties: protocol.ts is frozen, so the
+ * webview reads them through a local intersection type instead.
+ */
+export function webviewStrings(
+  s: BigFileStrings,
+): WebviewStrings & { readonly replace: string; readonly replaceAll: string; readonly replacePlaceholder: string } {
   return {
     search: s.search,
+    replace: s.replace,
+    replaceAll: s.replaceAll,
+    replacePlaceholder: s.replacePlaceholder,
     caseSensitive: s.caseSensitive,
     nextHit: s.nextHit,
     prevHit: s.prevHit,

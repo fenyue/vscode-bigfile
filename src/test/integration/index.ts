@@ -67,6 +67,14 @@ export async function run(): Promise<void> {
   assert.ok(ext, 'extension fenyue.viewbigfile not found in test host');
   await ext.activate();
 
+  // The save-time backup prompt (default 'ask') would surface an unclickable
+  // dialog in this headless host and abort every save below — pin 'never' for
+  // the suite. The ask/always flows are covered manually + by unit tests of
+  // the pure backup-name helper.
+  await vscode.workspace
+    .getConfiguration('viewbigfile')
+    .update('saveBackup', 'never', vscode.ConfigurationTarget.Global);
+
   // 1. open a 2000-line file: lines, exact totals, newline variants, BOM variant
   const lines = Array.from({ length: 2000 }, (_, i) => `row-${i}-payload`).join('\n') + '\n';
   const f1 = makeFile('big-2000.log', lines);

@@ -15,7 +15,15 @@ import { ChunkReader } from './chunkReader.js';
 import { LineIndexer, bomLengthFor } from './lineIndex.js';
 import type { LinesResult, ScanProgress } from './lineIndex.js';
 import { searchFile } from './searcher.js';
-import { EditSession, applyPatchesInPlace, applyPatchesRewrite, fileUnchanged, BytePatch } from './edits.js';
+import {
+  EditSession,
+  applyPatchesInPlace,
+  applyPatchesRewrite,
+  fileUnchanged,
+  patchesForHits,
+  backupTargetPath,
+  BytePatch,
+} from './edits.js';
 import { loadStrings, webviewStrings, BigFileStrings } from './i18n.js';
 import {
   EncodingSetting,
@@ -47,6 +55,8 @@ export interface ViewerConfig {
   wordWrap: boolean;
   /** 0 = auto (derive from viewport + maxLineDisplayChars); 1..100 fixed. */
   wrapLines: number;
+  /** Save-time backup of the original file: ask / always / never. */
+  saveBackup: 'ask' | 'always' | 'never';
 }
 
 export type SaveResult = { ok: true } | { ok: false; error: string };
@@ -54,6 +64,28 @@ export type SaveResult = { ok: true } | { ok: false; error: string };
 interface SearchHit {
   offset: number;
   length: number;
+}
+
+/**
+ * Replace-dialog messages (T2). protocol.ts is frozen, so these two live next
+ * to their only consumer; the handler switch unions them with WebviewToHostMsg.
+ */
+export interface ReplaceOneMsg {
+  type: 'replaceOne';
+  /** Index into the webview's current hit list (-1 → first hit). */
+  index: number;
+  replacement: string;
+}
+export interface ReplaceAllMsg {
+  type: 'replaceAll';
+  replacement: string;
+}
+
+/** Result of one replace batch (host bookkeeping + webview line repaints). */
+interface ReplaceOutcome {
+  replaced: number;
+  skipped: number;
+  updatedLines: { line: number; text: string }[];
 }
 
 const MAX_HITS = 10000;
@@ -194,7 +226,11 @@ body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
 .dialog button.secondary { color: var(--vscode-button-secondaryForeground, #ccc);
   background: var(--vscode-button-secondaryBackground, #3a3d41); }
 .dialog button.on { outline: 2px solid var(--vscode-button-background, #0e639c); }
-.dialog .count { min-width: 70px; color: var(--vscode-descriptionForeground, #888); font-size: 11px; }
+.dialog button:disabled { opacity: .45; cursor: default; }
+.dialog .close { margin-left: auto; } /* keep Close pinned to the right edge */
+/* replace row: own full-width line under the search row (flex-basis 100%) */
+.dialog .dlg-replace { display: flex; flex: 1 1 100%; gap: 6px; align-items: center; }
+.dialog .count { min-width: 70px; white-space: nowrap; flex: none; color: var(--vscode-descriptionForeground, #888); font-size: 11px; }
 /* centered toasts (drag a toast to move it; it disappears after 3 s) */
 #toastLayer { position: fixed; inset: 0; display: flex; flex-direction: column; gap: 8px;
   align-items: center; justify-content: center; pointer-events: none; z-index: 30; }
@@ -243,11 +279,24 @@ export class BigFileViewerPanel {
 
   private readonly session = new EditSession();
   private readonly overlay = new Map<number, string>(); // line → edited text
-  private readonly linePatchOffset = new Map<number, number>();
+  /** Line → offsets of every pending patch covering it: one whole-line edit
+   * patch, or several replace patches (T2). Cleared wholesale on re-edit. */
+  private readonly linePatchOffset = new Map<number, number[]>();
   private editEnabled = false;
 
   private searchGen = 0;
   private hits: SearchHit[] = [];
+  /** Mirrors the webview's "truncated" flag for the last completed search. */
+  private hitsTruncated = false;
+  /** Needle/options of the last UI search — replace-all re-scans with them. */
+  private lastSearch: { needle: string; caseSensitive: boolean } | undefined;
+  /** True while a replace-all is running: save and further replaces must wait. */
+  private replaceBusy = false;
+  /** Original-coordinate offsets of hits already replaced (idempotency). */
+  private readonly replacedOffsets = new Set<number>();
+  /** Line → cumulative char delta replace patches contributed to the overlay
+   * text; a value here marks the line as replace-owned (not user-edited). */
+  private readonly replaceLineDelta = new Map<number, number>();
 
   private html = '';
   private webviewReady = false;
@@ -427,7 +476,7 @@ export class BigFileViewerPanel {
 
   private onMessage(e: unknown): void {
     if (this.disposed) return;
-    const m = e as WebviewToHostMsg;
+    const m = e as WebviewToHostMsg | ReplaceOneMsg | ReplaceAllMsg;
     switch (m.type) {
       case 'ready':
         this.webviewReady = true;
@@ -460,6 +509,12 @@ export class BigFileViewerPanel {
         break;
       case 'searchPrev':
         void this.jumpHit(m.fromOffset, -1);
+        break;
+      case 'replaceOne':
+        void this.handleReplaceOne(m.index, m.replacement);
+        break;
+      case 'replaceAll':
+        void this.handleReplaceAll(m.replacement);
         break;
       case 'editToggle':
         void this.toggleEdit();
@@ -605,8 +660,13 @@ export class BigFileViewerPanel {
   // ---- search ----
 
   private async runSearch(needle: string, caseSensitive: boolean): Promise<void> {
+    if (this.replaceBusy) return; // hit offsets are mutating — search after the replace settles
+    this.lastSearch = { needle, caseSensitive };
     const hits = await this.searchCore(needle, caseSensitive, true);
-    if (hits !== undefined) this.post({ type: 'searchDone', hits, truncated: hits.length >= MAX_HITS });
+    if (hits !== undefined) {
+      this.hitsTruncated = hits.length >= MAX_HITS;
+      this.post({ type: 'searchDone', hits, truncated: this.hitsTruncated });
+    }
   }
 
   private async searchCore(needle: string, caseSensitive: boolean, ui: boolean): Promise<SearchHit[] | undefined> {
@@ -694,6 +754,210 @@ export class BigFileViewerPanel {
     return { line, charStart: prefix.length, charEnd: prefix.length + hitText.length };
   }
 
+  // ---- search replace (T2) ----
+
+  /** Replaces the webview's current hit, then jumps to the next remaining one. */
+  private async handleReplaceOne(index: number, replacement: string): Promise<void> {
+    if (this.disposed || this.replaceBusy) return;
+    if (!this.editEnabled) {
+      this.post({ type: 'toast', text: this.S.editDisabled, kind: 'warn' });
+      return;
+    }
+    const hit = this.hits[index];
+    if (!hit || this.replacedOffsets.has(hit.offset)) return;
+    let insert: Buffer;
+    try {
+      insert = this.encodeText(replacement);
+    } catch (e) {
+      this.post({ type: 'toast', text: String(e), kind: 'error' });
+      return;
+    }
+    let r: ReplaceOutcome;
+    try {
+      r = await this.applyHitReplacements([hit], insert, replacement);
+    } catch (e) {
+      void vscode.window.showErrorMessage(this.S.replaceFailed(String(e)));
+      return;
+    }
+    if (r.replaced === 0) {
+      if (r.skipped > 0) this.post({ type: 'toast', text: this.S.replaceSkipped(r.skipped), kind: 'warn' });
+      return;
+    }
+    for (const u of r.updatedLines) {
+      this.post({ type: 'lineUpdated', line: u.line, text: this.clipText(u.text), total: u.text.length });
+    }
+    this.post({ type: 'dirty', dirty: this.session.dirty });
+    // Consume hits overlapping the replaced range (self-overlapping needles
+    // like "aa"): their bytes were rewritten, a second patch would overlap.
+    const end = hit.offset + hit.length;
+    this.hits = this.hits.filter((h) => h === hit || h.offset + h.length <= hit.offset || h.offset >= end);
+    this.post({ type: 'searchDone', hits: this.hits, truncated: this.hitsTruncated });
+    await this.jumpHit(hit.offset, 1); // "replace and move to the next match"
+  }
+
+  /**
+   * Replace-all: rounds of ≤MAX_HITS fresh hits → batch patches, until a scan
+   * finds nothing past the processed watermark (a truncated round re-runs).
+   * Every round scans the reader (original bytes — session patches are not on
+   * disk yet), so hit offsets are stable across rounds.
+   */
+  private async handleReplaceAll(replacement: string): Promise<void> {
+    if (this.disposed || this.replaceBusy) return;
+    if (!this.editEnabled) {
+      this.post({ type: 'toast', text: this.S.editDisabled, kind: 'warn' });
+      return;
+    }
+    const params = this.lastSearch;
+    if (!params || params.needle.length === 0) return;
+    if (isUtf16(this.encoding) && !params.caseSensitive) {
+      void vscode.window.showErrorMessage(this.S.utf16CaseInsensitive);
+      return;
+    }
+    let insert: Buffer;
+    try {
+      insert = this.encodeText(replacement);
+    } catch (e) {
+      this.post({ type: 'toast', text: String(e), kind: 'error' });
+      return;
+    }
+    this.replaceBusy = true;
+    this.searchGen++; // cancel any in-flight UI search — hit offsets are about to move
+    let total = 0;
+    let skipped = 0;
+    let watermark = -1; // original-coordinate end of the last processed hit
+    try {
+      for (;;) {
+        const batch: SearchHit[] = [];
+        let batchEnd = -1;
+        await searchFile(
+          this.reader,
+          { needle: params.needle, caseSensitive: params.caseSensitive, encoding: this.encoding },
+          {
+            onHit: (offset, length) => {
+              // Greedy leftmost: drop matches inside an already-kept one and
+              // everything replaced earlier (replace-one or a previous round).
+              if (offset <= watermark || offset < batchEnd || this.replacedOffsets.has(offset)) return;
+              batch.push({ offset, length });
+              batchEnd = offset + length;
+            },
+            shouldStop: () => this.disposed || batch.length >= MAX_HITS,
+          },
+        );
+        if (this.disposed) return;
+        if (batch.length === 0) break;
+        const r = await this.applyHitReplacements(batch, insert, replacement);
+        total += r.replaced;
+        skipped += r.skipped;
+        const last = batch[batch.length - 1];
+        watermark = last.offset + last.length;
+        if (batch.length < MAX_HITS) break; // scan reached EOF — nothing left behind
+      }
+    } catch (e) {
+      if (!this.disposed) void vscode.window.showErrorMessage(this.S.replaceFailed(String(e)));
+    } finally {
+      this.replaceBusy = false;
+    }
+    this.hits = [];
+    this.post({ type: 'dirty', dirty: this.session.dirty });
+    if (total > 0) this.post(this.reloadMsg()); // repaint every affected line via the overlay
+    const text =
+      skipped > 0 ? `${this.S.replaceAllDone(total)} · ${this.S.replaceSkipped(skipped)}` : this.S.replaceAllDone(total);
+    this.post({ type: 'toast', text, kind: 'info' });
+  }
+
+  /**
+   * Shared replace core: one original-coordinate patch per hit (patchesForHits)
+   * plus the matching overlay text for each affected line, composed in the
+   * decoded domain through the existing edit chain (overlay + linePatchOffset).
+   * Line offsets are never recomputed here — display shifts ride on
+   * replaceLineDelta the same way line edits ride on linePatchOffset.
+   */
+  private async applyHitReplacements(
+    hits: readonly SearchHit[],
+    insert: Buffer,
+    replacement: string,
+  ): Promise<{ replaced: number; skipped: number; updatedLines: { line: number; text: string }[] }> {
+    const sorted = [...hits].sort((a, b) => a.offset - b.offset);
+    const patches = patchesForHits(sorted, insert);
+    let replaced = 0;
+    let skipped = 0;
+    const updatedLines: { line: number; text: string }[] = [];
+    // Per-line composition state: hits arrive ascending, so consecutive hits
+    // on one line are spliced into the same base text (cursor + delta math).
+    let line = -1;
+    let lineEnd = -1;
+    let text = '';
+    let charCursor = 0; // original-domain chars of the line consumed up to byteCursor
+    let byteCursor = -1; // original-coordinate read cursor inside the line
+    let delta = 0; // cumulative char delta prior replacements contributed
+    let pendingOffsets: number[] = [];
+    let dirty = false;
+    const flushLine = (): void => {
+      if (!dirty) return;
+      this.overlay.set(line, text);
+      this.linePatchOffset.set(line, pendingOffsets);
+      this.replaceLineDelta.set(line, delta);
+      updatedLines.push({ line, text });
+      dirty = false;
+    };
+    for (let i = 0; i < sorted.length; i++) {
+      const hit = sorted[i];
+      if (this.replacedOffsets.has(hit.offset)) {
+        skipped++;
+        continue;
+      }
+      if (hit.offset < byteCursor || hit.offset >= lineEnd) {
+        flushLine();
+        const r = await this.indexer.getLinesAtOffset(hit.offset, 1, this.maxChars());
+        const span = r.lines.length > 0 ? await this.indexer.lineSpan(r.firstLine) : undefined;
+        if (!span || r.offsets.length === 0) {
+          skipped++;
+          line = -1;
+          lineEnd = -1;
+          byteCursor = -1;
+          continue;
+        }
+        line = r.firstLine;
+        lineEnd = span.offset + span.contentBytes + span.terminatorBytes;
+        const priorDelta = this.replaceLineDelta.get(line);
+        if (this.overlay.has(line) && priorDelta === undefined) {
+          // The user rewrote this line by hand: original-coordinate hit
+          // positions have no meaning inside that text — leave it untouched.
+          skipped++;
+          line = -1;
+          lineEnd = -1;
+          byteCursor = -1;
+          continue;
+        }
+        text =
+          priorDelta !== undefined && this.overlay.has(line)
+            ? (this.overlay.get(line) as string) // base already carries earlier replacements
+            : this.decodeBytes(await this.reader.read(span.offset, span.contentBytes));
+        charCursor = 0;
+        byteCursor = span.offset;
+        delta = priorDelta ?? 0;
+        pendingOffsets = [...(this.linePatchOffset.get(line) ?? [])];
+      }
+      if (hit.offset > byteCursor) {
+        charCursor += this.decodeBytes(await this.reader.read(byteCursor, hit.offset - byteCursor)).length;
+        byteCursor = hit.offset;
+      }
+      const hitChars = this.decodeBytes(await this.reader.read(hit.offset, hit.length)).length;
+      const start = charCursor + delta;
+      text = text.slice(0, start) + replacement + text.slice(start + hitChars);
+      delta += replacement.length - hitChars;
+      charCursor += hitChars;
+      byteCursor = hit.offset + hit.length;
+      this.session.applyPatch(patches[i]);
+      pendingOffsets.push(patches[i].offset);
+      this.replacedOffsets.add(hit.offset);
+      replaced++;
+      dirty = true;
+    }
+    flushLine();
+    return { replaced, skipped, updatedLines };
+  }
+
   // ---- editing ----
 
   async toggleEdit(): Promise<void> {
@@ -722,15 +986,22 @@ export class BigFileViewerPanel {
       ? await this.reader.read(span.offset + span.contentBytes, span.terminatorBytes)
       : Buffer.alloc(0);
     const encoded = this.encodeText(newContent);
-    const oldOffset = this.linePatchOffset.get(line);
-    if (oldOffset !== undefined) this.session.removePatch(oldOffset); // re-edit replaces, never overlaps
+    // Re-editing replaces, never overlaps: drop every pending patch that
+    // covers this line first — the whole-line edit patch AND any search-replace
+    // patches (T2) inside it. Their occurrences are gone with the old text.
+    const oldOffsets = this.linePatchOffset.get(line);
+    if (oldOffsets !== undefined) {
+      for (const off of oldOffsets) this.session.removePatch(off);
+      for (const off of oldOffsets) this.replacedOffsets.delete(off);
+      this.replaceLineDelta.delete(line);
+    }
     const patch: BytePatch = {
       offset: span.offset,
       deleteLength: span.contentBytes + span.terminatorBytes,
       insert: Buffer.concat([encoded, term]),
     };
     this.session.applyPatch(patch);
-    this.linePatchOffset.set(line, span.offset);
+    this.linePatchOffset.set(line, [span.offset]);
     this.overlay.set(line, newContent);
     this.post({ type: 'lineUpdated', line, text: this.clipText(newContent), total: newContent.length });
     this.post({ type: 'dirty', dirty: this.session.dirty });
@@ -765,6 +1036,41 @@ export class BigFileViewerPanel {
       this.post({ type: 'saveDone', ok: false, error: r.error });
       return r;
     }
+    // Save must not race a running replace-all (patches are still mutating).
+    if (this.replaceBusy) {
+      const r: SaveResult = { ok: false, error: this.S.replaceInProgress };
+      this.post({ type: 'saveDone', ok: false, error: r.error });
+      return r;
+    }
+    // Backup gate (T2): per setting, before any byte is written. A failed or
+    // declined backup aborts the save — the file stays exactly as it was.
+    if (this.config.saveBackup !== 'never') {
+      let doBackup = this.config.saveBackup === 'always';
+      if (this.config.saveBackup === 'ask') {
+        const pick = await vscode.window.showWarningMessage(
+          this.S.backupAskTitle,
+          this.S.backupAndSave,
+          this.S.saveWithoutBackup,
+          this.S.cancel,
+        );
+        if (pick === this.S.backupAndSave) doBackup = true;
+        else if (pick !== this.S.saveWithoutBackup) {
+          const r: SaveResult = { ok: false, error: this.S.cancel };
+          this.post({ type: 'saveDone', ok: false, error: r.error });
+          return r;
+        }
+      }
+      if (doBackup) {
+        try {
+          const target = backupTargetPath(this.uri.fsPath, fs.existsSync(`${this.uri.fsPath}.bak`), new Date());
+          await fs.promises.copyFile(this.uri.fsPath, target);
+        } catch (e) {
+          const r: SaveResult = { ok: false, error: this.S.backupFailed(String(e)) };
+          this.post({ type: 'saveDone', ok: false, error: r.error });
+          return r;
+        }
+      }
+    }
     const patches = [...this.session.patches];
     const sameLength = patches.every((p) => p.deleteLength === p.insert.length);
     if (!sameLength) {
@@ -789,6 +1095,8 @@ export class BigFileViewerPanel {
     this.session.clear();
     this.overlay.clear();
     this.linePatchOffset.clear();
+    this.replacedOffsets.clear();
+    this.replaceLineDelta.clear();
     this.searchGen++; // in-flight search reads a stale fd — cancel it
     this.openFile(); // reopen: fresh size/mtime, fresh reader + index scan
     if (this.disposed) return { ok: true };
