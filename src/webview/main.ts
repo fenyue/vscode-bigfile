@@ -14,6 +14,7 @@
  * toolbar only carries mode buttons, the encoding dropdown and the status).
  */
 import { lineToScroll, scrollToLine, spacerHeight } from './scrollMath.js';
+import { formatFileSize } from './sizeFormat.js';
 import {
   DEFAULT_FONT_PX,
   accumulateWheel,
@@ -1024,13 +1025,6 @@ function moveEdit(base: number, delta: number): void {
 }
 
 // ---- status / toolbar state ----
-function fmtSize(n: number): string {
-  if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)} MB`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)} KB`;
-  return `${n} B`;
-}
-
 function fmtInt(n: number): string {
   return n.toLocaleString('en-US');
 }
@@ -1048,7 +1042,7 @@ function updateToolbar(): void {
   saveBtn.classList.toggle('dirty', dirtyFlag);
   editBtn.classList.toggle('on', editMode);
   wrapBtn.classList.toggle('on', wordWrap);
-  const parts: string[] = [fmtSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), labelOf(encoding as EncodingSetting)];
+  const parts: string[] = [formatFileSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), labelOf(encoding as EncodingSetting)];
   if (!scanDone) parts.push(STR.indexingFmt.replace('{p}', String(indexPct)));
   if (searchPct >= 0) parts.push(STR.searchingFmt.replace('{p}', String(searchPct)));
   if (editMode) {

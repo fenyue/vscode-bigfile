@@ -116,7 +116,7 @@ body { display: flex; flex-direction: column;
   border: 1px solid var(--vscode-dropdown-border, rgba(128,128,128,.35));
   padding: 2px 4px; }
 #toolbar .status { color: var(--vscode-descriptionForeground, #888); font-size: 11px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46ch; }
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 60ch; }
 /* Zoom changes the row font through body.style.fontSize; the chrome keeps the
    theme font so the toolbar/dialogs never grow with the viewer text. */
 #toolbar, .dialog, .toast { font-size: var(--vscode-editor-font-size, 13px); }
