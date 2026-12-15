@@ -1,6 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lineToScroll, scrollToLine, spacerHeight, maxScrollOf } from '../webview/scrollMath.js';
+import {
+  lineToScroll,
+  scrollToLine,
+  spacerHeight,
+  maxScrollOf,
+  topOfLine,
+  visLinesOf,
+  wrapLineToScroll,
+  wrapNaturalHeight,
+  wrapScrollToLine,
+  wrapSpacerHeight,
+} from '../webview/scrollMath.js';
 
 const ROW_H = 18;
 const SPACER_MAX = 1 << 20;
@@ -90,4 +101,156 @@ test('NaN and negative scrollTop guard; maxScroll never negative', () => {
   assert.equal(scrollToLine(Number.NaN, 100, sp, ROW_H, CLIENT_H), 0);
   assert.equal(scrollToLine(-3, 100, sp, ROW_H, CLIENT_H), 0);
   assert.equal(maxScrollOf(500, 800), 0); // spacer smaller than viewport: no scroll
+});
+
+// ---- per-line wrap layout over prefix sums ----
+
+/** Prefix tops from per-line px heights: tops[i] = Σ heights[0..i). */
+function buildRowTops(heights: number[]): number[] {
+  const tops: number[] = [];
+  let acc = 0;
+  for (const h of heights) {
+    tops.push(acc);
+    acc += h;
+  }
+  return tops;
+}
+
+test('visLinesOf: the old auto formula — bytes/effective columns, capped at 100', () => {
+  assert.equal(visLinesOf(10, 40), 2); // ceil(10/40)+1
+  assert.equal(visLinesOf(80, 40), 3);
+  assert.equal(visLinesOf(39, 40), 2);
+  assert.equal(visLinesOf(40, 40), 2);
+  assert.equal(visLinesOf(4000, 40), 100); // visual-line cap
+  assert.equal(visLinesOf(0, 40), 1); // empty line still occupies one row
+  assert.equal(visLinesOf(-5, 40), 1); // unknown bytes degrade to a single row
+  assert.equal(visLinesOf(80, 0), 81); // guard: non-positive budget degrades to 1 column
+});
+
+test('uniform rows degenerate to the old formulas exactly (lineToScroll) / ±1 line (inverse)', () => {
+  // Native regime, uniform 18px, empty table (all-estimate) — both models agree.
+  for (const total of [2, 100, 1000]) {
+    const sp = spacerHeight(total, ROW_H, SPACER_MAX);
+    for (const l of [0, 1, 7, Math.floor(total / 2), total - 1]) {
+      assert.equal(wrapLineToScroll(l, [], ROW_H, total, CLIENT_H, SPACER_MAX), lineToScroll(l, total, sp, ROW_H, CLIENT_H));
+    }
+  }
+  // Compressed regime, 1e9 rows: px-proportional ratio equals index-proportional.
+  const spc = spacerHeight(1e9, ROW_H, SPACER_MAX);
+  for (const l of [0, 12345, Math.floor(1e9 / 2), 1e9 - 1]) {
+    assert.equal(wrapLineToScroll(l, [], ROW_H, 1e9, CLIENT_H, SPACER_MAX), lineToScroll(l, 1e9, spc, ROW_H, CLIENT_H));
+  }
+  // Inverse: the wrap model floors into the line whose top band contains the
+  // position; the old model rounds — same line except at mid-row half points.
+  for (const l of [0, 7, 500]) {
+    const y = lineToScroll(l, 1000, spacerHeight(1000, ROW_H, SPACER_MAX), ROW_H, CLIENT_H);
+    assert.ok(Math.abs(wrapScrollToLine(y, [], ROW_H, 1000, CLIENT_H, SPACER_MAX) - l) <= 1);
+  }
+});
+
+test('mixed heights: topOfLine prefix identity and native exact positioning', () => {
+  const heights = [18, 36, 18, 180, 54, 18]; // short line between tall wraps
+  const tops = buildRowTops(heights);
+  for (let i = 0; i < heights.length; i++) assert.equal(topOfLine(i, tops, 18), tops[i]);
+  assert.equal(topOfLine(-3, tops, 18), 0);
+  assert.equal(topOfLine(2.9, tops, 18), tops[2]); // fractional line floors
+  const total = heights.length;
+  const sp = wrapSpacerHeight(tops, 18, total, SPACER_MAX);
+  assert.equal(sp, tops[total - 1] + heights[total - 1]); // natural height fits
+  // DOM-reachable lines top-align exactly; tail lines clamp to maxScroll and
+  // stay visible at the viewport bottom (same contract as the uniform model).
+  const maxScroll = maxScrollOf(sp, CLIENT_H);
+  for (let i = 0; i < total; i++) {
+    assert.equal(wrapLineToScroll(i, tops, 18, total, CLIENT_H, SPACER_MAX), Math.min(tops[i], maxScroll));
+  }
+});
+
+test('mixed heights: scrollToLine ↔ lineToScroll round trip within 1px (native and compressed)', () => {
+  const heights = [18, 360, 18, 1800, 54, 90, 18, 540];
+  const tops = buildRowTops(heights);
+  const total = heights.length;
+  for (const cap of [SPACER_MAX, 2000]) {
+    // cap=2000 forces the compressed regime (natural 2898 px)
+    const maxScroll = maxScrollOf(wrapSpacerHeight(tops, 18, total, cap), CLIENT_H);
+    // Only DOM-reachable lines round-trip: tail lines sit at the viewport
+    // bottom because scrollTop caps at (spacer - clientH).
+    const reachable = tops.filter((t) => t <= maxScroll).length;
+    for (let l = 0; l < reachable; l++) {
+      const y = wrapLineToScroll(l, tops, 18, total, CLIENT_H, cap);
+      const back = wrapScrollToLine(y, tops, 18, total, CLIENT_H, cap);
+      const y2 = wrapLineToScroll(back, tops, 18, total, CLIENT_H, cap);
+      assert.ok(Math.abs(y2 - y) <= 1, `cap=${cap} line=${l}: y=${y} back=${back} y2=${y2}`);
+      assert.ok(Math.abs(back - l) <= 1, `cap=${cap} line=${l}: inverse landed on ${back}`);
+    }
+  }
+});
+
+test('estimate segment: materialized prefix + estRowH extrapolation is consistent', () => {
+  const heights = [18, 18, 18, 36, 18, 18, 18, 18, 36, 18]; // 10 scanned lines
+  const tops = buildRowTops(heights);
+  const est = 36; // average guess for the unseen tail
+  const total = 100;
+  // top of line 50 = exact prefix top of line 9 + 41 estimated rows
+  assert.equal(topOfLine(50, tops, est), tops[9] + 41 * est);
+  assert.equal(wrapNaturalHeight(tops, est, total), tops[9] + 91 * est);
+  assert.equal(wrapSpacerHeight(tops, est, total, SPACER_MAX), tops[9] + 91 * est);
+  // Mapping stays monotone through the materialized→estimated seam...
+  let prev = -1;
+  for (const l of [0, 5, 9, 10, 11, 50, 99]) {
+    const y = wrapLineToScroll(l, tops, est, total, CLIENT_H, SPACER_MAX);
+    assert.ok(y > prev, `line ${l} not monotone: ${y} <= ${prev}`);
+    prev = y;
+  }
+  // ...and round-trips within a pixel inside the estimate segment (lines the
+  // DOM can still top-align — the tail sits at the viewport bottom).
+  const maxScroll = maxScrollOf(wrapSpacerHeight(tops, est, total, SPACER_MAX), CLIENT_H);
+  for (const l of [15, 50, 99].filter((l) => topOfLine(l, tops, est) <= maxScroll)) {
+    const y = wrapLineToScroll(l, tops, est, total, CLIENT_H, SPACER_MAX);
+    const back = wrapScrollToLine(y, tops, est, total, CLIENT_H, SPACER_MAX);
+    assert.ok(Math.abs(wrapLineToScroll(back, tops, est, total, CLIENT_H, SPACER_MAX) - y) <= 1);
+  }
+});
+
+test('degenerate totals: empty file and single line stay safe (wrap layout)', () => {
+  const tops = buildRowTops([18, 36]);
+  assert.equal(wrapScrollToLine(999, tops, 18, 0, CLIENT_H, SPACER_MAX), 0);
+  assert.equal(wrapLineToScroll(0, tops, 18, 0, CLIENT_H, SPACER_MAX), 0);
+  assert.equal(wrapSpacerHeight(tops, 18, 0, SPACER_MAX), 18);
+  assert.equal(wrapScrollToLine(999, tops, 18, 1, CLIENT_H, SPACER_MAX), 0);
+  assert.equal(wrapLineToScroll(0, tops, 18, 1, CLIENT_H, SPACER_MAX), 0);
+  assert.equal(wrapLineToScroll(7, tops, 18, 1, CLIENT_H, SPACER_MAX), 0);
+  assert.equal(wrapNaturalHeight(tops, 18, 0), 0);
+  // NaN guards
+  assert.equal(wrapScrollToLine(Number.NaN, tops, 18, 100, CLIENT_H, SPACER_MAX), 0);
+  assert.equal(wrapLineToScroll(Number.NaN, tops, 18, 100, CLIENT_H, SPACER_MAX), 0);
+  // A non-positive estimate still produces a sane, monotone table.
+  assert.equal(topOfLine(5, [], 0), 5); // guarded to 1px per line
+});
+
+test('SPACER_MAX cap boundary: below stays native, above compresses and keeps the tail reachable', () => {
+  const below = Math.floor(SPACER_MAX / ROW_H); // natural = 58254 × 18 < 2^20
+  assert.equal(wrapSpacerHeight([], ROW_H, below, SPACER_MAX), below * ROW_H);
+  assert.equal(wrapLineToScroll(7, [], ROW_H, below, CLIENT_H, SPACER_MAX), 7 * ROW_H);
+  const above = below + 1; // natural crosses the cap by one row
+  assert.equal(wrapSpacerHeight([], ROW_H, above, SPACER_MAX), SPACER_MAX);
+  const maxScroll = maxScrollOf(SPACER_MAX, CLIENT_H);
+  assert.equal(wrapLineToScroll(above - 1, [], ROW_H, above, CLIENT_H, SPACER_MAX), maxScroll);
+  assert.equal(wrapScrollToLine(maxScroll, [], ROW_H, above, CLIENT_H, SPACER_MAX), above - 1);
+});
+
+test('zoom: rebuilding rowTops at a scaled unitRowH keeps every line anchored', () => {
+  const vis = [1, 2, 1, 10, 3, 1, 2]; // visual lines per line (effective fixed)
+  const tops1 = buildRowTops(vis.map((v) => v * 18));
+  const tops2 = buildRowTops(vis.map((v) => v * 27)); // 18 → 27 (× 1.5)
+  const total = vis.length;
+  for (let i = 0; i < total; i++) assert.equal(topOfLine(i, tops2, 27), Math.round(topOfLine(i, tops1, 18) * 1.5));
+  // The line under a given scroll position before the zoom is the line the
+  // scaled position lands on afterwards (anchor semantics).
+  for (let l = 0; l < total; l++) {
+    const y1 = wrapLineToScroll(l, tops1, 18, total, CLIENT_H, SPACER_MAX);
+    const line1 = wrapScrollToLine(y1, tops1, 18, total, CLIENT_H, SPACER_MAX);
+    const y2 = wrapLineToScroll(line1, tops2, 27, total, CLIENT_H, SPACER_MAX);
+    const line2 = wrapScrollToLine(y2, tops2, 27, total, CLIENT_H, SPACER_MAX);
+    assert.equal(line2, line1, `line ${l}: anchor moved after zoom`);
+  }
 });

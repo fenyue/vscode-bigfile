@@ -13,7 +13,16 @@
  * Search / go-to-line / toasts live in self-drawn centered overlays (the host
  * toolbar only carries mode buttons, the encoding dropdown and the status).
  */
-import { lineToScroll, scrollToLine, spacerHeight } from './scrollMath.js';
+import {
+  lineToScroll,
+  scrollToLine,
+  spacerHeight,
+  topOfLine,
+  visLinesOf,
+  wrapLineToScroll,
+  wrapScrollToLine,
+  wrapSpacerHeight,
+} from './scrollMath.js';
 import { formatFileSize } from './sizeFormat.js';
 import {
   DEFAULT_FONT_PX,
@@ -53,6 +62,11 @@ const ROW_H = 18;
  * height, so wrap mode's tall rows shrink the margin instead of overshooting. */
 const OVERSCAN_PX = 300;
 const SPACER_MAX = 1 << 20;
+/** Cap on tracked wrap-layout lines (lineOffsets/rowTops): bounds memory no
+ * matter how far a search hit or goto jumps ahead of the viewport. Lines
+ * beyond the cap stay in the estimate segment — no worse than the old uniform
+ * model — and refine if scrolling brings them back into a fetched window. */
+const WRAP_TRACK_MAX = 2_000_000;
 const CACHE_LIMIT = 8000;
 /** Progressive-eviction hysteresis: evict above 3/4 of CACHE_LIMIT, stop at 1/2. */
 const CACHE_EVICT_HI = Math.floor((CACHE_LIMIT * 3) / 4);
@@ -122,8 +136,19 @@ let wordWrap = false;
 let wrapLines = 0; // 0 = auto (derived from viewport + maxChars)
 let contentWidth = 0; // horizontal scroll width (non-wrap mode)
 let maxChars = 2000;
-/** Longest line content seen by the background index (bytes). */
-let maxLineBytes = 0;
+// ---- per-line wrap layout (wordWrap + auto wrapLines, virtual branch) ----
+/** Byte offset of each tracked line start, -1 = unknown; fed by `lines` batches. */
+let lineOffsets: number[] = [];
+/** px top of each tracked line: rowTops[i] = Σ_{j<i} unitRowH × visLines_j.
+ * The single source all three consumers read — spacer, scroll mapping, render. */
+let rowTops: number[] = [];
+/** Wrap column budget derived from the viewport (computeEffectiveChars). */
+let effectiveChars = 0;
+/** Running Σ visLines / count over lines with known bytes — the tail estimate. */
+let visSum = 0;
+let visCount = 0;
+/** A metric change (zoom/resize/mode) moved real row heights: re-anchor next. */
+let wrapLayoutChanged = false;
 /** Natural-height full render (small files) instead of uniform virtual rows. */
 let fullWrap = false;
 let fullLinesReady = false;
@@ -452,21 +477,130 @@ function measureCharWidth(): number {
   return w > 0 ? w : 8;
 }
 
-/** Wrap mode needs a fixed row height; derive the visual-line cap from the viewport. */
-function computeRowH(): number {
-  if (!wordWrap) return unitRowH;
+/** Wrap column budget from the viewport. Wide CJK glyphs halve the effective
+ * count; 0.75 keeps the budget honest while still fitting ASCII logs. */
+function computeEffectiveChars(): number {
   const avail = Math.max(120, (scroller.clientWidth || 800) - 80);
   const charsPerLine = Math.max(10, Math.floor(avail / measureCharWidth()));
-  // Wide CJK glyphs halve the effective count; 0.75 keeps the cap honest while
-  // still fitting ASCII logs. Users can pin wrapLines for an exact budget.
-  const effective = Math.max(8, Math.floor(charsPerLine * 0.75));
-  // Size the row from the longest line actually present (bytes as a conservative
-  // column count) instead of maxLineDisplayChars, which made short-line files
-  // look like a ladder with huge blank gaps.
-  const maxCols = Math.max(1, maxLineBytes > 0 ? maxLineBytes : maxChars);
-  const needed = Math.min(100, Math.ceil(maxCols / effective) + 1);
-  const lines = wrapLines > 0 ? Math.min(100, wrapLines) : needed;
-  return unitRowH * Math.max(1, lines);
+  return Math.max(8, Math.floor(charsPerLine * 0.75));
+}
+
+/**
+ * CSS fallback row height only. Auto wrap sizing no longer lives here: each
+ * wrap row carries its own inline height from the per-line prefix-sum layout
+ * (rebuildWrapLayout / ingestWrapOffsets), so a short line never inherits the
+ * file's longest line's box. --row-h still feeds the non-wrap grid and rows
+ * before their inline height lands.
+ */
+function computeRowH(): number {
+  if (!wordWrap) return unitRowH;
+  // Manual wrapLines keeps the uniform budget: every row = wrapLines visual lines.
+  if (wrapLines > 0) return unitRowH * Math.max(1, Math.min(100, wrapLines));
+  return unitRowH;
+}
+
+// ---- per-line wrap layout (auto wrapLines, virtual branch) ----
+function wrapPerLine(): boolean {
+  return wordWrap && !fullWrap && wrapLines === 0;
+}
+
+/** Tail estimate: running average of known rows, seeded from the maxChars cap
+ * until the first batch lands (the old uniform guess — refined, not frozen). */
+function estVisFrom(sum: number, count: number): number {
+  if (count > 0) return Math.max(1, Math.round(sum / count));
+  return Math.max(1, visLinesOf(maxChars, effectiveChars));
+}
+
+function estVisLines(): number {
+  return estVisFrom(visSum, visCount);
+}
+
+/** Row height of the estimated segment and unknown lines, in px. */
+function estRowH(): number {
+  return unitRowH * estVisLines();
+}
+
+/** Content bytes of line i from chained line-start offsets (-1 = unknown).
+ * The file's final line measures against `size` instead of a next offset. */
+function lineBytesAt(i: number): number {
+  const o = lineOffsets[i];
+  if (o === undefined || o < 0) return -1;
+  const next = lineOffsets[i + 1];
+  if (next !== undefined && next >= 0 && next > o) return next - o;
+  if (i === totalLines - 1 && size > o) return size - o;
+  return -1;
+}
+
+/** Visual lines of line i: exact from its bytes, otherwise the tail estimate
+ * (manual wrapLines never reaches here — wrapPerLine() gates the callers). */
+function visLinesAt(i: number): number {
+  const b = lineBytesAt(i);
+  return b >= 0 ? visLinesOf(b, effectiveChars) : estVisLines();
+}
+
+/** Box height of line i in px (per-line in wrap, uniform grid otherwise). */
+function rowBoxH(i: number): number {
+  return wrapPerLine() ? unitRowH * visLinesAt(i) : rowH;
+}
+
+/** O(W) rebuild for metric changes (zoom / resize / mode switch): recompute
+ * every visual-line count from the stored offsets, then the prefix sums. */
+function rebuildWrapLayout(): void {
+  effectiveChars = computeEffectiveChars();
+  let sum = 0;
+  let count = 0;
+  let acc = 0;
+  for (let i = 0; i < lineOffsets.length; i++) {
+    rowTops[i] = acc;
+    const b = lineBytesAt(i);
+    const v = b >= 0 ? visLinesOf(b, effectiveChars) : estVisFrom(sum, count);
+    acc += unitRowH * v;
+    if (b >= 0) {
+      sum += v;
+      count++;
+    }
+  }
+  visSum = sum;
+  visCount = count;
+}
+
+/**
+ * Incremental prefix update for a landed `lines` batch: store its offsets,
+ * credit newly-known byte counts into the running sums, then rewrite the
+ * shifted tops from the line above the batch onward. Sequential scrolling
+ * only touches the just-landed window (the rewrite tail is the batch itself);
+ * a refetch far behind pays one bounded pass, and the estimated tail beyond
+ * the table shrinks or grows with the fresh average without any re-anchor.
+ */
+function ingestWrapOffsets(firstLine: number, offsets: number[]): void {
+  const n = offsets.length;
+  if (n <= 0 || !wrapPerLine() || firstLine >= WRAP_TRACK_MAX) return;
+  const from = Math.max(0, firstLine - 1); // the line above gains its byte count
+  const end = Math.min(firstLine + n, WRAP_TRACK_MAX);
+  while (lineOffsets.length < end) lineOffsets.push(-1);
+  // Byte-count deltas for the batch plus the line above it (its end offset is
+  // this batch's first offset). Offsets already known are never regressed.
+  for (let k = -1; k < n; k++) {
+    const i = firstLine + k;
+    if (i < from || i >= end) continue;
+    const b0 = lineBytesAt(i);
+    if (k >= 0) lineOffsets[i] = offsets[k];
+    const b1 = lineBytesAt(i);
+    const v0 = b0 >= 0 ? visLinesOf(b0, effectiveChars) : 0;
+    const v1 = b1 >= 0 ? visLinesOf(b1, effectiveChars) : 0;
+    if (v1 !== v0) {
+      visSum += v1 - v0;
+      if (b0 < 0 && b1 >= 0) visCount++;
+      else if (b0 >= 0 && b1 < 0) visCount--;
+    }
+  }
+  // Rewrite the shifted prefix tops; unknown lines use the fresh average.
+  let acc = from > 0 ? rowTops[from - 1] : 0;
+  for (let i = from; i < lineOffsets.length; i++) {
+    rowTops[i] = acc;
+    const b = lineBytesAt(i);
+    acc += unitRowH * (b >= 0 ? visLinesOf(b, effectiveChars) : estVisLines());
+  }
 }
 
 /** Theme font size — only valid while userFontPx === 0 (an inline style shadows it). */
@@ -487,11 +621,39 @@ function currentFontPx(): number {
  * wrapped lines by the multi-line row height.
  */
 function applyRowMetrics(): void {
+  const prevUnit = unitRowH;
+  const prevEff = effectiveChars;
+  const wasPerLine = wrapPerLine();
   unitRowH = unitRowHeight(currentFontPx());
+  if (wrapPerLine()) {
+    rebuildWrapLayout();
+    // Flag re-anchoring only when a row's real height actually moved (zoom,
+    // resize or the mode itself) — else the viewport already sits right.
+    wrapLayoutChanged = unitRowH !== prevUnit || effectiveChars !== prevEff || !wasPerLine;
+  } else {
+    wrapLayoutChanged = false;
+  }
   document.documentElement.style.setProperty('--unit-row-h', `${unitRowH}px`);
   rowH = computeRowH();
   document.documentElement.style.setProperty('--row-h', `${rowH}px`);
   document.body.classList.toggle('wrap', wordWrap);
+}
+
+/** Line → scrollTop, choosing the per-line wrap model or the uniform grid.
+ * The wrap estimate segment rides on the same rowTops table as the render. */
+function scrollToY(line: number): number {
+  if (wrapPerLine()) {
+    return wrapLineToScroll(line, rowTops, estRowH(), totalLines, scroller.clientHeight, SPACER_MAX);
+  }
+  return lineToScroll(line, totalLines, spacerH, rowH, scroller.clientHeight);
+}
+
+/** scrollTop → first visible line, mirroring scrollToY. */
+function lineAtY(y: number): number {
+  if (wrapPerLine()) {
+    return wrapScrollToLine(y, rowTops, estRowH(), totalLines, scroller.clientHeight, SPACER_MAX);
+  }
+  return scrollToLine(y, totalLines, spacerH, rowH, scroller.clientHeight);
 }
 
 const FONT_PERSIST_MS = 400;
@@ -530,8 +692,8 @@ function fontAnchorAt(clientY: number): FontAnchor | undefined {
   const rect = scroller.getBoundingClientRect();
   const cursorY = clientY - rect.top;
   const contentY = cursorY + scroller.scrollTop;
-  const line = scrollToLine(contentY, totalLines, spacerH, rowH, scroller.clientHeight);
-  const offset = contentY - lineToScroll(line, totalLines, spacerH, rowH, scroller.clientHeight);
+  const line = lineAtY(contentY);
+  const offset = contentY - scrollToY(line);
   return { line, offset, cursorY };
 }
 
@@ -553,12 +715,9 @@ function applyFontSize(size: number, anchor?: FontAnchor): void {
   if (fullWrap) {
     scroller.scrollTop = Math.round(prevTop * (prevUnit > 0 ? unitRowH / prevUnit : 1));
   } else if (anchor) {
-    scroller.scrollTop = Math.max(
-      0,
-      lineToScroll(anchor.line, totalLines, spacerH, rowH, scroller.clientHeight) + anchor.offset - anchor.cursorY,
-    );
+    scroller.scrollTop = Math.max(0, scrollToY(anchor.line) + anchor.offset - anchor.cursorY);
   } else {
-    scroller.scrollTop = lineToScroll(top, totalLines, spacerH, rowH, scroller.clientHeight);
+    scroller.scrollTop = scrollToY(top);
   }
   render();
 }
@@ -713,7 +872,11 @@ function relayout(): void {
     spacer.style.height = '0px';
     return;
   }
-  spacerH = spacerHeight(totalLines, rowH, SPACER_MAX);
+  // The wrap spacer reads the same rowTops table the renderer positions rows
+  // with — estimate segment included — so scrollbar and rows never disagree.
+  spacerH = wrapPerLine()
+    ? wrapSpacerHeight(rowTops, estRowH(), totalLines, SPACER_MAX)
+    : spacerHeight(totalLines, rowH, SPACER_MAX);
   spacer.style.height = `${spacerH}px`;
   render();
 }
@@ -765,7 +928,7 @@ scroller.addEventListener('keydown', (e: KeyboardEvent) => {
     if (fullLinesReady) scrollToFullLine(line);
     return;
   }
-  scroller.scrollTop = lineToScroll(line, totalLines, spacerH, rowH, scroller.clientHeight);
+  scroller.scrollTop = scrollToY(line);
   render();
 });
 
@@ -775,15 +938,44 @@ window.addEventListener('resize', () => {
   applyRowMetrics();
   resetContentWidth();
   relayout();
-  if (rowH !== prevRowH) {
-    scroller.scrollTop = lineToScroll(top, totalLines, spacerH, rowH, scroller.clientHeight);
+  if (wrapLayoutChanged || rowH !== prevRowH) {
+    scroller.scrollTop = scrollToY(top);
     render();
   }
+  wrapLayoutChanged = false;
 });
 
 function firstVisible(): number {
   if (fullWrap) return firstVisibleFull();
-  return scrollToLine(scroller.scrollTop, totalLines, spacerH, rowH, scroller.clientHeight);
+  return lineAtY(scroller.scrollTop);
+}
+
+/**
+ * Render window [lo, hi): viewport plus the pixel overscan. The uniform grid
+ * counts fixed-height rows; the wrap layout walks real row heights, so a
+ * screen of tall rows never pulls in a screenful of short ones.
+ */
+function visibleRange(): { lo: number; hi: number } {
+  const first = firstVisible();
+  if (!wrapPerLine()) {
+    const visible = Math.ceil((scroller.clientHeight || 400) / rowH) + 1;
+    const os = overscanRows();
+    return { lo: Math.max(0, first - os), hi: Math.min(totalLines, first + visible + os) };
+  }
+  const budget = (scroller.clientHeight || 400) + OVERSCAN_PX;
+  let hi = first;
+  let y = 0;
+  while (hi < totalLines && y < budget) {
+    y += rowBoxH(hi);
+    hi++;
+  }
+  let lo = first;
+  let back = 0;
+  while (lo > 0 && back < OVERSCAN_PX) {
+    lo--;
+    back += rowBoxH(lo);
+  }
+  return { lo, hi };
 }
 
 function topOffset(): number {
@@ -807,9 +999,7 @@ function render(): void {
     return;
   }
   const first = firstVisible();
-  const visible = Math.ceil((scroller.clientHeight || 400) / rowH) + 1;
-  const lo = Math.max(0, first - overscanRows());
-  const hi = Math.min(totalLines, first + visible + overscanRows());
+  const { lo, hi } = visibleRange();
 
   for (const [line, r] of rowEls) {
     if (line < lo || line >= hi) {
@@ -821,9 +1011,12 @@ function render(): void {
       if (editingLine === line) editingLine = -1;
     }
   }
-  rowsEl.style.transform = `translateY(${(first / totalLines) * spacerH}px)`;
+  // Same source as the scroll mapping: the block's top is exactly where
+  // scrollToY(first) puts the viewport (uniform grid keeps the old ratio form).
+  rowsEl.style.transform = `translateY(${wrapPerLine() ? scrollToY(first) : (first / totalLines) * spacerH}px)`;
 
   let missing = false;
+  const baseTop = wrapPerLine() ? topOfLine(first, rowTops, estRowH()) : 0;
   for (let i = lo; i < hi; i++) {
     const entry = lineCache.get(i);
     if (!entry) missing = true;
@@ -841,7 +1034,15 @@ function render(): void {
       rowEls.set(i, r);
       wireRowEdit(i, r);
     }
-    r.root.style.top = `${(i - first) * rowH}px`;
+    if (wrapPerLine()) {
+      // Per-line box from rowTops (relative to the viewport top row) — this is
+      // what kills the short-line blank gaps of the uniform model.
+      r.root.style.height = `${rowBoxH(i)}px`;
+      r.root.style.top = `${topOfLine(i, rowTops, estRowH()) - baseTop}px`;
+    } else {
+      r.root.style.height = ''; // drop a stale per-line height after a mode switch
+      r.root.style.top = `${(i - first) * rowH}px`;
+    }
     fillRow(i, r, entry);
   }
   applyContentWidth();
@@ -1170,10 +1371,7 @@ function resetCache(): void {
  */
 function evictCache(): void {
   if (lineCache.size <= CACHE_EVICT_HI) return;
-  const first = firstVisible();
-  const visible = Math.ceil((scroller.clientHeight || 400) / rowH) + 1;
-  const lo = Math.max(0, first - overscanRows());
-  const hi = Math.min(totalLines, first + visible + overscanRows());
+  const { lo, hi } = visibleRange();
   // Map iteration is insertion-ordered (≈ line order), so the oldest entries
   // leave first; entries inside the window are never touched.
   for (const key of lineCache.keys()) {
@@ -1208,7 +1406,6 @@ window.addEventListener('message', (ev: MessageEvent) => {
       totalLines = m.totalLines;
       scanDone = m.scanDone;
       maxChars = m.maxLineDisplayChars;
-      maxLineBytes = m.maxLineBytes ?? 0;
       editMode = m.editMode;
       dirtyFlag = m.dirty;
       searchPct = -1;
@@ -1245,13 +1442,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
       applyStrings();
       updateFullWrapMode();
       if (fullWrap) break;
-      if (rowH !== prevRowH) {
+      if (wrapLayoutChanged || rowH !== prevRowH) {
         relayout();
-        scroller.scrollTop = lineToScroll(top, totalLines, spacerH, rowH, scroller.clientHeight);
+        scroller.scrollTop = scrollToY(top);
         render();
       } else {
         render();
       }
+      wrapLayoutChanged = false;
       break;
     }
     case 'lines': {
@@ -1261,6 +1459,9 @@ window.addEventListener('message', (ev: MessageEvent) => {
       for (let i = 0; i < m.lines.length; i++) {
         lineCache.set(m.firstLine + i, { text: m.lines[i], total: m.totals[i], offset: m.offsets[i] });
       }
+      // Feed the per-line wrap layout before any relayout/render so spacer,
+      // scroll mapping and row tops all see the same refreshed prefix sums.
+      ingestWrapOffsets(m.firstLine, m.offsets);
       if (fullWrap) {
         if (m.firstLine === fullNextLine) {
           fullLoading = false;
@@ -1282,30 +1483,15 @@ window.addEventListener('message', (ev: MessageEvent) => {
       }
       break;
     }
-    case 'scanProgress': {
-      const prevMax = maxLineBytes;
-      maxLineBytes = m.maxLineBytes ?? maxLineBytes;
+    case 'scanProgress':
+      // Scan growth lands in the estimate segment: the spacer extends, the
+      // materialized prefix never re-layouts — nothing re-anchors here, so
+      // progressive discovery cannot jump the viewport.
       totalLines = m.totalLines;
       indexPct = m.totalBytes > 0 ? Math.floor((m.bytesDone / m.totalBytes) * 100) : 0;
-      // The scan discovers the real longest line; shrink the auto wrap row as
-      // soon as a meaningful sample exists instead of keeping the maxChars cap.
-      const grow =
-        wordWrap &&
-        wrapLines === 0 &&
-        maxLineBytes > 0 &&
-        (prevMax === 0 || maxLineBytes > prevMax * 1.15);
-      if (grow) {
-        const top = firstVisible();
-        applyRowMetrics();
-        relayout();
-        scroller.scrollTop = lineToScroll(top, totalLines, spacerH, rowH, scroller.clientHeight);
-        render();
-      } else {
-        relayout();
-      }
+      relayout();
       updateToolbar();
       break;
-    }
     case 'searchProgress':
       searchPct = m.totalBytes > 0 ? Math.floor((m.bytesDone / m.totalBytes) * 100) : 0;
       updateToolbar();
@@ -1338,7 +1524,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
         updateToolbar();
         break;
       }
-      scroller.scrollTop = lineToScroll(m.line, totalLines, spacerH, rowH, scroller.clientHeight);
+      scroller.scrollTop = scrollToY(m.line);
       vscode.postMessage({ type: 'reqLinesAtOffset', offset: m.offset, count: 60 });
       updateToolbar();
       break;
@@ -1350,7 +1536,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
         if (fullLinesReady) scrollToFullLine(m.line);
         break;
       }
-      scroller.scrollTop = lineToScroll(m.line, totalLines, spacerH, rowH, scroller.clientHeight);
+      scroller.scrollTop = scrollToY(m.line);
       render();
       break;
     case 'editMode':
@@ -1403,13 +1589,17 @@ window.addEventListener('message', (ev: MessageEvent) => {
       wrapLines = m.wrapLines ?? 0;
       totalLines = m.totalLines;
       scanDone = m.scanDone;
-      maxLineBytes = m.maxLineBytes ?? 0;
       pendingMark = null;
       curHit = -1;
       hits = [];
       hitsTruncated = false;
       searchFinished = false;
       const top = firstVisible();
+      // The file changed on disk: the per-line wrap layout goes with the cache.
+      lineOffsets = [];
+      rowTops = [];
+      visSum = 0;
+      visCount = 0;
       applyRowMetrics();
       resetContentWidth();
       resetCache();

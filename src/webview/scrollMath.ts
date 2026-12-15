@@ -50,3 +50,137 @@ export function scrollToLine(scrollTop: number, total: number, spacerH: number, 
   const raw = (Math.min(scrollTop, maxScroll) / maxScroll) * (total - 1);
   return Math.min(total - 1, Math.max(0, Math.round(raw)));
 }
+
+// ---- per-line wrap layout over prefix sums ----
+// The uniform-row model sized EVERY row from the file's longest line, which
+// blank-gapped short-line files. The wrap model instead keeps rowTops[i], the
+// px top of line i (Σ unitRowH × visual lines of all earlier lines), exact for
+// the materialized prefix rowTops[0..len) and a straight estRowH extrapolation
+// beyond it. Spacer height, scroll mapping and row positioning all read this
+// one table, so the three consumers can never disagree about a line's place.
+
+/** Visual lines a line of `lineBytes` content bytes needs when the wrap
+ * column budget is `effectiveChars`. Bytes serve as a conservative column
+ * count (the old auto formula): wide CJK glyphs wrap sooner, never later. */
+export function visLinesOf(lineBytes: number, effectiveChars: number): number {
+  const b = Number.isFinite(lineBytes) && lineBytes > 0 ? lineBytes : 0;
+  const e = Number.isFinite(effectiveChars) && effectiveChars > 0 ? effectiveChars : 1;
+  return Math.min(100, Math.ceil(b / e) + 1);
+}
+
+/** Natural px top of `line`: exact from the materialized rowTops prefix, then
+ * `estRowH` per line for the estimated tail (also covers a table that has not
+ * started yet — an empty rowTops is all-estimate). */
+export function topOfLine(line: number, rowTops: number[], estRowH: number): number {
+  const eh = estRowH > 0 ? estRowH : 1;
+  const l = Number.isFinite(line) ? Math.floor(line) : 0;
+  if (l <= 0) return 0;
+  const n = rowTops.length;
+  if (n === 0) return l * eh;
+  if (l < n) return rowTops[l];
+  return rowTops[n - 1] + (l - (n - 1)) * eh;
+}
+
+/** Natural (uncapped) px height of `totalLines` lines — the bottom of the tail. */
+export function wrapNaturalHeight(rowTops: number[], estRowH: number, totalLines: number): number {
+  if (totalLines <= 0) return 0;
+  return topOfLine(totalLines, rowTops, estRowH);
+}
+
+/** Capped spacer height for a wrap layout (same contract as spacerHeight). */
+export function wrapSpacerHeight(rowTops: number[], estRowH: number, totalLines: number, maxSpacer: number): number {
+  if (totalLines <= 0) return Math.max(1, estRowH);
+  const natural = wrapNaturalHeight(rowTops, estRowH, totalLines);
+  return Math.min(maxSpacer, Math.max(natural, Math.max(1, estRowH)));
+}
+
+/** Largest line whose natural top is ≤ y (topOfLine is strictly monotone:
+ * every row is at least one unit tall, so a binary search cannot stick). */
+function lineAtNatural(y: number, rowTops: number[], estRowH: number, totalLines: number): number {
+  if (!(y > 0)) return 0;
+  let lo = 0;
+  let hi = totalLines - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2); // plain division: totalLines can pass 2^31
+    if (topOfLine(mid, rowTops, estRowH) <= y) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/** Scroll position that puts `line`'s top at the viewport top (wrap layout).
+ * Native regime: the line's exact px, never past what the DOM can scroll.
+ * Compressed regime: px-proportional onto the capped spacer — with uniform
+ * rows the ratio equals the old index-proportional formula, and the last line
+ * still lands on maxScroll (P1-1 guard). */
+export function wrapLineToScroll(
+  line: number,
+  rowTops: number[],
+  estRowH: number,
+  totalLines: number,
+  clientH: number,
+  maxSpacer: number,
+): number {
+  if (totalLines <= 0) return 0;
+  const raw = Number.isFinite(line) ? Math.floor(line) : 0;
+  const clamped = Math.min(Math.max(raw, 0), totalLines - 1);
+  const eh = estRowH > 0 ? estRowH : 1;
+  const spacer = wrapSpacerHeight(rowTops, eh, totalLines, maxSpacer);
+  const maxScroll = maxScrollOf(spacer, clientH);
+  const top = topOfLine(clamped, rowTops, eh);
+  if (wrapNaturalHeight(rowTops, eh, totalLines) <= spacer) {
+    return Math.min(top, maxScroll); // native regime: exact pixels
+  }
+  if (maxScroll <= 0 || totalLines <= 1) return 0;
+  const denom = topOfLine(totalLines - 1, rowTops, eh);
+  if (denom <= 0) return 0;
+  return Math.round((top / denom) * maxScroll);
+}
+
+/** First visible line for a scroll position (wrap layout). Native regime:
+ * the line whose top band contains the position. Compressed regime: the same
+ * search over the ROUNDED forward images — inverting the exact px while the
+ * forward map rounds would land a band early (round-trip error up to a whole
+ * row); inverting the images themselves makes scrollToLine(lineToScroll(l))
+ * land back on l (±1 when several lines share one scroll pixel). */
+export function wrapScrollToLine(
+  scrollTop: number,
+  rowTops: number[],
+  estRowH: number,
+  totalLines: number,
+  clientH: number,
+  maxSpacer: number,
+): number {
+  if (totalLines <= 0) return 0;
+  if (totalLines === 1) return 0;
+  if (!(scrollTop > 0)) return 0; // NaN / negative guard
+  const eh = estRowH > 0 ? estRowH : 1;
+  const spacer = wrapSpacerHeight(rowTops, eh, totalLines, maxSpacer);
+  const maxScroll = maxScrollOf(spacer, clientH);
+  const y = Math.min(scrollTop, maxScroll);
+  if (wrapNaturalHeight(rowTops, eh, totalLines) <= spacer) {
+    return lineAtNatural(y, rowTops, eh, totalLines); // native regime
+  }
+  if (maxScroll <= 0) return 0;
+  const denom = topOfLine(totalLines - 1, rowTops, eh);
+  if (denom <= 0) return 0;
+  const k = maxScroll / denom;
+  let lo = 0;
+  let hi = totalLines - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2); // plain division: totalLines can pass 2^31
+    if (Math.round(topOfLine(mid, rowTops, eh) * k) <= y) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
