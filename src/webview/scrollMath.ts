@@ -81,6 +81,23 @@ export function topOfLine(line: number, rowTops: number[], estRowH: number): num
   return rowTops[n - 1] + (l - (n - 1)) * eh;
 }
 
+/** Rewrite seed for a `lines` batch landing at `from` when the table does not
+ * reach it yet (a goto/search jump far past the materialized window): the
+ * plain `rowTops[from - 1]` read would be undefined and NaN-poison every top
+ * below. Backfills [len, from) with estimate tops — the table stays DENSE, no
+ * holes — and returns the natural top of line `from - 1` (topOfLine
+ * semantics: tail value + estRowH × gap) to seed the batch's own rewrite. */
+export function seedWrapTops(rowTops: number[], from: number, estRowH: number): number {
+  if (!(from > 0)) return 0;
+  const eh = estRowH > 0 ? estRowH : 1;
+  const n = rowTops.length;
+  if (from <= n) return rowTops[from - 1];
+  // Extrapolate from the tail; -eh seeds the empty-table case so top(0) = 0.
+  const prev = n > 0 ? rowTops[n - 1] : -eh;
+  for (let i = n; i < from; i++) rowTops[i] = prev + eh * (i - n + 1);
+  return rowTops[from - 1];
+}
+
 /** Natural (uncapped) px height of `totalLines` lines — the bottom of the tail. */
 export function wrapNaturalHeight(rowTops: number[], estRowH: number, totalLines: number): number {
   if (totalLines <= 0) return 0;

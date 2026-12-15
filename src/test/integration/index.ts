@@ -83,10 +83,13 @@ export async function run(): Promise<void> {
   // The save-time backup prompt (default 'ask') would surface an unclickable
   // dialog in this headless host and abort every save below — pin 'never' for
   // the suite. The ask/always flows are covered manually + by unit tests of
-  // the pure backup-name helper.
-  await vscode.workspace
-    .getConfiguration('viewbigfile')
-    .update('saveBackup', 'never', vscode.ConfigurationTarget.Global);
+  // the pure backup-name helper. Pinned in a try/finally: the user's Global
+  // setting is restored even when an assert fails mid-suite.
+  const cfg = vscode.workspace.getConfiguration('viewbigfile');
+  const prevSaveBackup = cfg.inspect<string>('saveBackup')?.globalValue;
+  await cfg.update('saveBackup', 'never', vscode.ConfigurationTarget.Global);
+  // Body keeps its indentation: the whole suite runs inside this guard.
+  try {
 
   // 1. open a 2000-line file: lines, exact totals, newline variants, BOM variant
   const lines = Array.from({ length: 2000 }, (_, i) => `row-${i}-payload`).join('\n') + '\n';
@@ -300,6 +303,12 @@ export async function run(): Promise<void> {
     bp.dispose();
   } finally {
     rm(fBin);
+  }
+  } finally {
+    // Restore the user's own value (undefined = drop the override entirely).
+    await vscode.workspace
+      .getConfiguration('viewbigfile')
+      .update('saveBackup', prevSaveBackup, vscode.ConfigurationTarget.Global);
   }
 
   console.log(`INTEGRATION PASS: viewbigfile @${vscode.env.language}`);

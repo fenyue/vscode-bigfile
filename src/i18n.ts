@@ -29,6 +29,9 @@ export interface BigFileStrings extends WebviewStrings {
   searchFailed(err: string): string;
   /** Shown when save/replace collides with a running replace-all. */
   readonly replaceInProgress: string;
+  /** Shown when a replace or a second save lands while a save (its backup
+   * prompt included) is still running. */
+  readonly saveInProgress: string;
   replaceAllDone(n: number): string;
   /** Matches on lines the user edited by hand are left untouched. */
   replaceSkipped(n: number): string;
@@ -60,6 +63,8 @@ export interface BigFileStrings extends WebviewStrings {
   pasteDoneFmt(n: number): string;
   /** Refused paste: `need` bytes wanted, `avail` left until EOF at the target. */
   pasteTooLong(need: number, avail: number): string;
+  /** Copy/cut refused: the selection exceeds the byte cap. */
+  selectionTooLargeFmt(max: number): string;
   /** Search needle can be neither parsed as hex nor encoded with the panel encoding. */
   binarySearchUnsupported(enc: string): string;
   /** Clipboard content cannot be encoded with the panel encoding (paste). */
@@ -88,6 +93,7 @@ const en: BigFileStrings = {
   editFailed: (err) => `Edit failed: ${err}`,
   searchFailed: (err) => `Search failed: ${err}`,
   replaceInProgress: 'A replace is still running — try again once it finishes',
+  saveInProgress: 'A save is already running — try again once it finishes',
   replaceAllDone: (n) => `Replaced ${n} match${n === 1 ? '' : 'es'}`,
   replaceSkipped: (n) => `skipped ${n} on lines edited by hand`,
   replaceFailed: (err) => `Replace failed: ${err}`,
@@ -141,6 +147,7 @@ const en: BigFileStrings = {
   cutDoneFmt: (n) => `Cut ${n} byte(s) (overwritten with 0x00)`,
   pasteDoneFmt: (n) => `Pasted ${n} byte(s)`,
   pasteTooLong: (need, avail) => `Paste of ${need} byte(s) crosses EOF (${avail} available at the target)`,
+  selectionTooLargeFmt: (max) => `Selection exceeds the ${max}-byte copy/cut cap — shrink it and retry`,
   binarySearchUnsupported: (enc) => `This needle cannot be encoded as ${enc}`,
   pasteUnsupportedFmt: (enc) => `The clipboard content cannot be encoded as ${enc}`,
 };
@@ -167,6 +174,7 @@ const zh: BigFileStrings = {
   editFailed: (err) => `编辑失败: ${err}`,
   searchFailed: (err) => `搜索失败: ${err}`,
   replaceInProgress: '替换仍在进行中，请等待完成后再试',
+  saveInProgress: '保存正在进行中，请等待完成后再试',
   replaceAllDone: (n) => `已替换 ${n} 处`,
   replaceSkipped: (n) => `手工编辑过的行上跳过 ${n} 处`,
   replaceFailed: (err) => `替换失败: ${err}`,
@@ -220,6 +228,7 @@ const zh: BigFileStrings = {
   cutDoneFmt: (n) => `已剪切 ${n} 字节（覆写为 0x00）`,
   pasteDoneFmt: (n) => `已粘贴 ${n} 字节`,
   pasteTooLong: (need, avail) => `粘贴 ${need} 字节超出文件尾（目标处仅剩 ${avail} 字节）`,
+  selectionTooLargeFmt: (max) => `选区超过复制/剪切上限（${max} 字节），请缩小选区后重试`,
   binarySearchUnsupported: (enc) => `当前编码（${enc}）无法表示该搜索内容`,
   pasteUnsupportedFmt: (enc) => `剪贴板内容无法以当前编码（${enc}）编码`,
 };

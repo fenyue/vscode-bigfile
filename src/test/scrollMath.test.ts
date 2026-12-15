@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   lineToScroll,
   scrollToLine,
+  seedWrapTops,
   spacerHeight,
   maxScrollOf,
   topOfLine,
@@ -253,4 +254,46 @@ test('zoom: rebuilding rowTops at a scaled unitRowH keeps every line anchored', 
     const line2 = wrapScrollToLine(y2, tops2, 27, total, CLIENT_H, SPACER_MAX);
     assert.equal(line2, line1, `line ${l}: anchor moved after zoom`);
   }
+});
+
+test('seedWrapTops: a sparse batch (materialized 2000, batch at 499999) stays finite, dense and monotone', () => {
+  // Table materialized to 2000 lines at a uniform 36 px/line (2 visual lines).
+  const EST = 36;
+  const tops: number[] = [];
+  let acc = 0;
+  for (let i = 0; i < 2000; i++) {
+    tops.push(acc);
+    acc += EST;
+  }
+  // P0 regression: a batch landing at firstLine=499999 used to seed from
+  // rowTops[499998] === undefined → NaN poisons every top below and the gap
+  // [2000, 499999) stays a hole of undefined entries.
+  const seed = seedWrapTops(tops, 499999, EST);
+  assert.ok(Number.isFinite(seed), `seed must be finite (got ${seed})`);
+  assert.equal(tops.length, 499999, 'the gap must be backfilled, not left as a hole');
+  assert.equal(seed, tops[499998], 'seed = natural top of the line above the batch');
+  for (let i = 2000; i < tops.length; i++) {
+    if (!Number.isFinite(tops[i])) {
+      assert.fail(`tops[${i}] is not finite`);
+    }
+    assert.ok(tops[i] > tops[i - 1], `tops must stay strictly monotone at ${i}`);
+  }
+  assert.equal(tops[2000], 2000 * EST, 'gap tops extrapolate from the table tail');
+  // Spacer and scroll mapping over the seeded table stay usable.
+  const sp = wrapSpacerHeight(tops, EST, 500099, SPACER_MAX);
+  assert.ok(Number.isFinite(sp) && sp > 0, `spacer must be finite (got ${sp})`);
+  // A follow-up CONTIGUOUS batch (the window after the sparse one) still
+  // seeds from the real table and keeps growing monotonically.
+  const seed2 = seedWrapTops(tops, 500099, EST);
+  assert.ok(Number.isFinite(seed2) && seed2 > seed, `contiguous seed must extend the table (got ${seed2})`);
+  assert.equal(seed2, seed + 100 * EST, 'estimated rows advance by est × gap');
+});
+
+test('seedWrapTops: dense table and degenerate inputs behave like the plain read', () => {
+  const tops = buildRowTops([18, 36, 54, 72]);
+  assert.equal(seedWrapTops(tops, 2, 18), tops[1], 'from inside the table reads rowTops[from-1] verbatim');
+  assert.equal(seedWrapTops(tops, 0, 18), 0, 'from 0 seeds at the file top');
+  assert.equal(seedWrapTops([], 3, 18), 2 * 18, 'empty table is all-estimate: top(i) = (i-1+1) × est');
+  assert.equal(seedWrapTops(tops, Number.NaN, 18), 0, 'non-finite from fails closed to 0');
+  assert.equal(seedWrapTops(tops, 2, 0), tops[1], 'non-positive estimate still reads the dense table');
 });

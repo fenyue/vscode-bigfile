@@ -19,9 +19,9 @@ import {
   EditSession,
   applyPatchesInPlace,
   applyPatchesRewrite,
+  copyBackupFile,
   fileUnchanged,
   patchesForHits,
-  backupTargetPath,
   BytePatch,
 } from './edits.js';
 import { loadStrings, webviewStrings, BigFileStrings } from './i18n.js';
@@ -94,14 +94,20 @@ export interface ReplaceAllMsg {
   replacement: string;
 }
 
-/** Result of one replace batch (host bookkeeping + webview line repaints). */
+/** Result of one replace batch (host bookkeeping + webview line repaints).
+ * byteDelta = signed byte-length change the line's patches contributed — the
+ * webview shifts every later line's byte offset by it (wrap row heights). */
 interface ReplaceOutcome {
   replaced: number;
   skipped: number;
-  updatedLines: { line: number; text: string }[];
+  updatedLines: { line: number; text: string; byteDelta: number }[];
 }
 
 const MAX_HITS = 10000;
+/** Copy/cut selection byte cap: a GB-scale selection must not be read into a
+ * single Buffer (memory spike + clipboard limits). Beyond it the request is
+ * refused with a toast (selectionTooLargeFmt). */
+const SELECTION_MAX_BYTES = 16 << 20;
 /** globalState key: persisted zoom (0 = follow the theme editor font size). */
 const FONT_SIZE_KEY = 'viewbigfile.fontSize';
 
@@ -343,6 +349,10 @@ export class BigFileViewerPanel {
   private lastSearch: { needle: string; caseSensitive: boolean } | undefined;
   /** True while a replace-all is running: save and further replaces must wait. */
   private replaceBusy = false;
+  /** True while a save is running (backup gate prompt included): replaces and
+   * re-entrant saves must wait, or they interleave with the patch snapshot,
+   * the session clear and the reopen — a torn file lands on disk. */
+  private saveBusy = false;
   /** Original-coordinate offsets of hits already replaced (idempotency). */
   private readonly replacedOffsets = new Set<number>();
   /** Line → cumulative char delta replace patches contributed to the overlay
@@ -562,7 +572,21 @@ export class BigFileViewerPanel {
             this.firstDataSent = true;
             this.checkReady();
           })
-          .catch(() => undefined);
+          .catch(() => {
+            // A silent swallow leaves the webview's inflight key set forever —
+            // its viewport would blank out and never re-request. An empty
+            // batch still clears the key (reader swapped mid-save → the next
+            // render refetches the window).
+            if (this.disposed) return;
+            this.post({
+              type: 'rows',
+              firstRow: Math.max(0, Math.floor(m.firstRow)),
+              rows: [],
+              totalRows: this.totalBinaryRows(),
+              size: this.reader.size,
+              bytesPerRow: this.bytesPerRow,
+            });
+          });
         break;
       case 'selectionChanged':
         // Session-memory selection (hexfile convention): pointer/keyboard
@@ -884,15 +908,31 @@ export class BigFileViewerPanel {
 
   // ---- search replace (T2) ----
 
-  /** Replaces the webview's current hit, then jumps to the next remaining one. */
+  /** Replaces the webview's current hit, then jumps to the next remaining one.
+   * Holds replaceBusy across its awaits — same contract as replace-all — so a
+   * second replace or a save cannot interleave with the patch being applied. */
   private async handleReplaceOne(index: number, replacement: string): Promise<void> {
     if (this.disposed || this.replaceBusy) return;
     if (!this.editEnabled) {
       this.post({ type: 'toast', text: this.S.editDisabled, kind: 'warn' });
       return;
     }
+    // A save in flight (its backup prompt included) must not race a patch.
+    if (this.saveBusy) {
+      this.post({ type: 'toast', text: this.S.saveInProgress, kind: 'warn' });
+      return;
+    }
     const hit = this.hits[index];
     if (!hit || this.replacedOffsets.has(hit.offset)) return;
+    this.replaceBusy = true;
+    try {
+      await this.replaceOneBusy(hit, replacement);
+    } finally {
+      this.replaceBusy = false;
+    }
+  }
+
+  private async replaceOneBusy(hit: SearchHit, replacement: string): Promise<void> {
     let insert: Buffer;
     try {
       insert = this.encodeText(replacement);
@@ -912,7 +952,7 @@ export class BigFileViewerPanel {
       return;
     }
     for (const u of r.updatedLines) {
-      this.post({ type: 'lineUpdated', line: u.line, text: this.clipText(u.text), total: u.text.length });
+      this.post({ type: 'lineUpdated', line: u.line, text: this.clipText(u.text), total: u.text.length, byteDelta: u.byteDelta });
     }
     this.post({ type: 'dirty', dirty: this.session.dirty });
     // Consume hits overlapping the replaced range (self-overlapping needles
@@ -933,6 +973,11 @@ export class BigFileViewerPanel {
     if (this.disposed || this.replaceBusy) return;
     if (!this.editEnabled) {
       this.post({ type: 'toast', text: this.S.editDisabled, kind: 'warn' });
+      return;
+    }
+    // A save in flight (its backup prompt included) must not race a patch.
+    if (this.saveBusy) {
+      this.post({ type: 'toast', text: this.S.saveInProgress, kind: 'warn' });
       return;
     }
     const params = this.lastSearch;
@@ -1004,12 +1049,12 @@ export class BigFileViewerPanel {
     hits: readonly SearchHit[],
     insert: Buffer,
     replacement: string,
-  ): Promise<{ replaced: number; skipped: number; updatedLines: { line: number; text: string }[] }> {
+  ): Promise<{ replaced: number; skipped: number; updatedLines: { line: number; text: string; byteDelta: number }[] }> {
     const sorted = [...hits].sort((a, b) => a.offset - b.offset);
     const patches = patchesForHits(sorted, insert);
     let replaced = 0;
     let skipped = 0;
-    const updatedLines: { line: number; text: string }[] = [];
+    const updatedLines: { line: number; text: string; byteDelta: number }[] = [];
     // Per-line composition state: hits arrive ascending, so consecutive hits
     // on one line are spliced into the same base text (cursor + delta math).
     let line = -1;
@@ -1018,6 +1063,7 @@ export class BigFileViewerPanel {
     let charCursor = 0; // original-domain chars of the line consumed up to byteCursor
     let byteCursor = -1; // original-coordinate read cursor inside the line
     let delta = 0; // cumulative char delta prior replacements contributed
+    let byteDelta = 0; // cumulative BYTE delta of this line's patches (drives the webview's lineOffsets shift)
     let pendingOffsets: number[] = [];
     let dirty = false;
     const flushLine = (): void => {
@@ -1025,7 +1071,7 @@ export class BigFileViewerPanel {
       this.overlay.set(line, text);
       this.linePatchOffset.set(line, pendingOffsets);
       this.replaceLineDelta.set(line, delta);
-      updatedLines.push({ line, text });
+      updatedLines.push({ line, text, byteDelta });
       dirty = false;
     };
     for (let i = 0; i < sorted.length; i++) {
@@ -1064,6 +1110,7 @@ export class BigFileViewerPanel {
         charCursor = 0;
         byteCursor = span.offset;
         delta = priorDelta ?? 0;
+        byteDelta = 0;
         pendingOffsets = [...(this.linePatchOffset.get(line) ?? [])];
       }
       if (hit.offset > byteCursor) {
@@ -1074,6 +1121,7 @@ export class BigFileViewerPanel {
       const start = charCursor + delta;
       text = text.slice(0, start) + replacement + text.slice(start + hitChars);
       delta += replacement.length - hitChars;
+      byteDelta += insert.length - hit.length; // insert is the shared encoded buffer
       charCursor += hitChars;
       byteCursor = hit.offset + hit.length;
       this.session.applyPatch(patches[i]);
@@ -1131,7 +1179,15 @@ export class BigFileViewerPanel {
     this.session.applyPatch(patch);
     this.linePatchOffset.set(line, [span.offset]);
     this.overlay.set(line, newContent);
-    this.post({ type: 'lineUpdated', line, text: this.clipText(newContent), total: newContent.length });
+    // byteDelta: same terminator on both sides — encoded vs original content
+    // bytes; the webview shifts later lineOffsets by it (wrap heights).
+    this.post({
+      type: 'lineUpdated',
+      line,
+      text: this.clipText(newContent),
+      total: newContent.length,
+      byteDelta: encoded.length - span.contentBytes,
+    });
     this.post({ type: 'dirty', dirty: this.session.dirty });
   }
 
@@ -1147,7 +1203,28 @@ export class BigFileViewerPanel {
 
   // ---- save ----
 
+  /**
+   * Save is exclusive: the backup gate is a NON-modal prompt, so while it
+   * waits a replace could otherwise start and interleave with the patch
+   * snapshot / session clear / reopen — tearing what lands on disk. Re-entrant
+   * saves are refused the same way.
+   */
   async handleSave(): Promise<SaveResult> {
+    if (this.disposed) return { ok: false, error: 'panel disposed' };
+    if (this.saveBusy) {
+      const r: SaveResult = { ok: false, error: this.S.saveInProgress };
+      this.post({ type: 'saveDone', ok: false, error: r.error });
+      return r;
+    }
+    this.saveBusy = true;
+    try {
+      return await this.doSave();
+    } finally {
+      this.saveBusy = false;
+    }
+  }
+
+  private async doSave(): Promise<SaveResult> {
     if (this.disposed) return { ok: false, error: 'panel disposed' };
     if (this.binaryMode) return this.handleBinarySave();
     if (!this.editEnabled) {
@@ -1233,8 +1310,9 @@ export class BigFileViewerPanel {
     }
     if (!doBackup) return null;
     try {
-      const target = backupTargetPath(this.uri.fsPath, fs.existsSync(`${this.uri.fsPath}.bak`), new Date());
-      await fs.promises.copyFile(this.uri.fsPath, target);
+      // TOCTOU-safe (never overwrite): the final copy re-checks existence via
+      // COPYFILE_EXCL and re-derives a ms/sequence suffix when taken.
+      await copyBackupFile(this.uri.fsPath, new Date());
     } catch (e) {
       return { ok: false, error: this.S.backupFailed(String(e)) };
     }
@@ -1259,12 +1337,12 @@ export class BigFileViewerPanel {
     const totalRows = this.totalBinaryRows();
     const size = this.reader.size;
     if (totalRows <= 0 || !Number.isFinite(firstRow)) {
-      return { type: 'rows', firstRow: 0, rows: [], totalRows, size };
+      return { type: 'rows', firstRow: 0, rows: [], totalRows, size, bytesPerRow: bpr };
     }
     const first = Math.max(0, Math.min(Math.floor(firstRow), totalRows - 1));
     const n = Math.max(0, Math.min(Math.floor(count), totalRows - first));
     if (n <= 0) {
-      return { type: 'rows', firstRow: first, rows: [], totalRows, size };
+      return { type: 'rows', firstRow: first, rows: [], totalRows, size, bytesPerRow: bpr };
     }
     const start = first * bpr;
     const end = Math.min(size, (first + n) * bpr);
@@ -1290,7 +1368,7 @@ export class BigFileViewerPanel {
       }
       rows.push({ offset, bytes, edited, text: cells.slice(from, from + len) });
     }
-    return { type: 'rows', firstRow: first, rows, totalRows, size };
+    return { type: 'rows', firstRow: first, rows, totalRows, size, bytesPerRow: bpr };
   }
 
   /**
@@ -1350,24 +1428,40 @@ export class BigFileViewerPanel {
     this.post({ type: 'gotoLine', line: row });
   }
 
-  private setPendingByte(offset: number, value: number): void {
-    if (!Number.isInteger(offset) || offset < 0 || offset >= this.reader.size) return;
-    if (!Number.isInteger(value) || value < 0 || value > 0xff) return;
+  /** Stores a pending byte; false when offset/value is out of range. */
+  private setPendingByte(offset: number, value: number): boolean {
+    if (!Number.isInteger(offset) || offset < 0 || offset >= this.reader.size) return false;
+    if (!Number.isInteger(value) || value < 0 || value > 0xff) return false;
     this.hexEdits.setByte(offset, value);
+    return true;
   }
 
   /** Webview keystroke (hex nibble / ascii char): store + report dirty. The
-   * webview already applied the byte optimistically — no repaint needed. */
+   * webview already applied the byte optimistically — no repaint needed. A
+   * rejected byte posts NO dirty: the session did not change, and a false
+   * dirty flag would make the toolbar offer a save that edits nothing. */
   private handleEditByte(offset: number, value: number): void {
     if (this.disposed || !this.editEnabled) return;
-    this.setPendingByte(offset, value);
-    this.post({ type: 'dirty', dirty: true });
+    if (this.setPendingByte(offset, value)) this.post({ type: 'dirty', dirty: true });
   }
 
   // ---- binary clipboard (T5b) ----
 
+  /** True when the current selection exceeds the copy/cut byte cap. */
+  private selectionTooLarge(): boolean {
+    const sel = this.hexSelection;
+    if (!sel || this.reader.size === 0) return false;
+    const lo = Math.max(0, Math.min(sel.anchor, sel.focus));
+    const hi = Math.min(this.reader.size - 1, Math.max(sel.anchor, sel.focus));
+    return hi >= lo && hi - lo + 1 > SELECTION_MAX_BYTES;
+  }
+
   /** Copy the selection as hex ("DE AD") or decoded text; empty → noSelection. */
   private async copySelection(format: 'hex' | 'text'): Promise<string> {
+    if (this.selectionTooLarge()) {
+      this.post({ type: 'toast', text: this.S.selectionTooLargeFmt(SELECTION_MAX_BYTES), kind: 'warn' });
+      return '';
+    }
     const text = await this.selectionText(format);
     if (text.length > 0) {
       await vscode.env.clipboard.writeText(text);
@@ -1377,13 +1471,16 @@ export class BigFileViewerPanel {
     return text;
   }
 
-  /** Selection bytes with pending edits overlaid; undefined when empty. */
+  /** Selection bytes with pending edits overlaid; undefined when empty or
+   * above SELECTION_MAX_BYTES (callers toast — this stays silent so the cap
+   * holds no matter who calls). */
   private async selectionBuffer(): Promise<Buffer | undefined> {
     const sel = this.hexSelection;
     if (!sel || this.reader.size === 0) return undefined;
     const lo = Math.max(0, Math.min(sel.anchor, sel.focus));
     const hi = Math.min(this.reader.size - 1, Math.max(sel.anchor, sel.focus));
     if (hi < lo) return undefined;
+    if (hi - lo + 1 > SELECTION_MAX_BYTES) return undefined;
     const disk = await this.reader.read(lo, hi - lo + 1);
     const out = Buffer.alloc(disk.length);
     for (let i = 0; i < disk.length; i++) out[i] = this.hexEdits.getByte(lo + i, disk[i]);
@@ -1414,6 +1511,10 @@ export class BigFileViewerPanel {
     }
     const lo = Math.max(0, Math.min(sel.anchor, sel.focus));
     const hi = Math.min(this.reader.size - 1, Math.max(sel.anchor, sel.focus));
+    if (hi - lo + 1 > SELECTION_MAX_BYTES) {
+      this.post({ type: 'toast', text: this.S.selectionTooLargeFmt(SELECTION_MAX_BYTES), kind: 'warn' });
+      return false;
+    }
     const buf = await this.selectionBuffer();
     if (buf === undefined || buf.length === 0) {
       this.post({ type: 'toast', text: this.S.noSelection, kind: 'warn' });

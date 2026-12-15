@@ -13,7 +13,7 @@
  * original-coordinate patch (patchesForHits), and saving a file whose backup
  * setting demands one copies it to backupTargetPath() first.
  */
-import { promises as fsp } from 'fs';
+import { constants, existsSync, promises as fsp } from 'fs';
 import * as path from 'path';
 
 export interface BytePatch {
@@ -181,4 +181,28 @@ export function backupTargetPath(filePath: string, backupExists: boolean, now: D
     `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}` +
     `-${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}`;
   return `${base}-${stamp}`;
+}
+
+/**
+ * Backup copy with the TOCTOU-safe final check: the timestamped target is
+ * derived as before, but the actual copy uses COPYFILE_EXCL — between the
+ * existsSync probe and the copy another save (same second, or a racing panel)
+ * may have claimed the name, and copyFile would overwrite that backup. When
+ * even the millisecond-precision name is taken, -1/-2 sequence suffixes are
+ * tried; non-EEXIST errors rethrow to the caller's backup gate.
+ */
+export async function copyBackupFile(filePath: string, now: Date): Promise<void> {
+  const base = backupTargetPath(filePath, existsSync(`${filePath}.bak`), now);
+  const ms = `${base}-${String(now.getMilliseconds()).padStart(3, '0')}`;
+  const candidates = [base, ms];
+  for (let i = 1; i <= 9; i++) candidates.push(`${ms}-${i}`);
+  for (const target of candidates) {
+    try {
+      await fsp.copyFile(filePath, target, constants.COPYFILE_EXCL);
+      return;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+  }
+  throw new Error(`no free backup target for ${filePath}`);
 }

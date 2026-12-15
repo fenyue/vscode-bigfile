@@ -7,6 +7,7 @@ import {
   EditSession,
   applyPatchesInPlace,
   applyPatchesRewrite,
+  copyBackupFile,
   fileUnchanged,
   patchesForHits,
   backupTargetPath,
@@ -193,4 +194,48 @@ test('backupTargetPath: plain .bak first, zero-padded local-time stamp when take
     backupTargetPath(f, true, new Date(2026, 0, 2, 3, 4, 5)),
     path.join('dir', 'log.txt.bak-20260102-030405'),
   );
+});
+
+test('copyBackupFile: plain .bak when free, timestamped once it exists', async () => {
+  const f = tmpFile('v1\n');
+  try {
+    await copyBackupFile(f, new Date(2026, 0, 2, 3, 4, 5));
+    assert.equal(fs.readFileSync(`${f}.bak`, 'utf8'), 'v1\n', 'plain .bak is the first target');
+    // Second save (later second): the taken .bak must not be overwritten.
+    fs.writeFileSync(f, 'v2\n');
+    await copyBackupFile(f, new Date(2026, 0, 2, 3, 4, 6));
+    assert.equal(fs.readFileSync(`${f}.bak`, 'utf8'), 'v1\n', 'plain .bak must never be overwritten');
+    assert.ok(fs.existsSync(`${f}.bak-20260102-030406`), 'timestamped sibling holds the second copy');
+  } finally {
+    cleanup(f);
+  }
+});
+
+test('copyBackupFile: same-second saves never overwrite each other (COPYFILE_EXCL + ms suffix)', async () => {
+  const f = tmpFile('v1\n');
+  const same = new Date(2026, 0, 2, 3, 4, 5, 123);
+  try {
+    await copyBackupFile(f, same); // .bak
+    const first = fs.readFileSync(`${f}.bak`, 'utf8');
+    fs.writeFileSync(f, 'v2\n');
+    // Same second, same process race: existsSync→copyFile without EXCL would
+    // silently overwrite .bak; the EXCL retry must land on a fresh name.
+    await copyBackupFile(f, new Date(2026, 0, 2, 3, 4, 5, 123));
+    assert.equal(fs.readFileSync(`${f}.bak`, 'utf8'), first, 'first backup content untouched');
+    const siblings = fs.readdirSync(path.dirname(f)).filter((n) => n.startsWith('data.txt.bak'));
+    assert.ok(siblings.length >= 2, `a second backup file must exist (got ${siblings.join(', ')})`);
+    const second = siblings.find((n) => n !== 'data.txt.bak');
+    assert.ok(second !== undefined);
+    assert.equal(fs.readFileSync(path.join(path.dirname(f), second), 'utf8'), 'v2\n', 'second copy holds v2');
+    // Even the ms name taken → sequence suffix; exhausts instead of reusing.
+    const stamp = `${f}.bak-20260102-030405-123`;
+    fs.writeFileSync(`${stamp}-1`, 'x');
+    fs.writeFileSync(stamp, 'x');
+    for (let i = 2; i <= 9; i++) fs.writeFileSync(`${stamp}-${i}`, 'x');
+    fs.writeFileSync(f, 'v3\n');
+    await assert.rejects(copyBackupFile(f, new Date(2026, 0, 2, 3, 4, 5, 123)), /no free backup target/);
+    assert.equal(fs.readFileSync(`${stamp}-1`, 'utf8'), 'x', 'exhaustion never overwrites an existing backup');
+  } finally {
+    cleanup(f);
+  }
 });

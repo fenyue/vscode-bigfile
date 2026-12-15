@@ -109,7 +109,8 @@ silently copying a partial selection.
   `1`–`100` = fixed cap. Files up to 10,000 lines use natural heights and
   ignore this setting.
 - `viewbigfile.binary.bytesPerRow` (default `16`) — bytes per row in the
-  binary (hex) view: `8`, `16` or `32`. Applies to newly opened binary views.
+  binary (hex) view: `8`, `16` or `32`. Changes apply immediately to open
+  binary views (the viewport re-anchors on the same byte).
 - `viewbigfile.saveBackup` (default `ask`) — back the original file up before
   a save: `ask` (three-way dialog), `always` (`<file>.bak`, timestamped when
   one exists) or `never`. A declined or failed backup cancels the save.

@@ -71,6 +71,10 @@ export interface RowsMsg {
   rows: readonly BinaryRowJson[];
   totalRows: number;
   size: number;
+  /** Grid the batch was served on: the webview drops a batch whose bpr no
+   * longer matches its own (hot config change mid-flight) instead of keying
+   * stale offsets into the new grid and never refetching. */
+  bytesPerRow: number;
 }
 export interface SelectionSetMsg {
   type: 'selectionSet';
@@ -101,6 +105,17 @@ export function totalRowsFor(size: number, bytesPerRow: number): number {
 export function rowOfByte(offset: number, bytesPerRow: number): number {
   if (!Number.isFinite(offset) || offset < 0 || !(bytesPerRow > 0)) return 0;
   return Math.floor(offset / bytesPerRow);
+}
+
+/** Viewport re-anchor across a bytesPerRow hot-switch (config event): the
+ * top row index only marks the same spot on the new grid if converted through
+ * its byte offset first (row × old bpr → rowOfByte ÷ new bpr) — 16→32 halves
+ * the index, 32→16 doubles it. Clamped to the file's row range; degenerate
+ * grids fall back to row 0. */
+export function reanchorRow(oldRow: number, oldBpr: number, newBpr: number, totalRows: number): number {
+  if (!(oldBpr > 0) || !(newBpr > 0) || !(totalRows > 0)) return 0;
+  const byteOffset = Math.max(0, Math.floor(oldRow)) * oldBpr;
+  return Math.min(rowOfByte(byteOffset, newBpr), totalRows - 1);
 }
 
 /** Offset column width in hex digits: the file size's hex length, at least 8. */

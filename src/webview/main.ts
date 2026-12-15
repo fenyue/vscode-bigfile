@@ -16,6 +16,7 @@
 import {
   lineToScroll,
   scrollToLine,
+  seedWrapTops,
   spacerHeight,
   topOfLine,
   visLinesOf,
@@ -38,6 +39,7 @@ import type { Token } from './highlight.js';
 import { highlightLine } from './highlight.js';
 import {
   offsetWidthFor,
+  reanchorRow,
   rowOfByte,
   totalRowsFor,
 } from '../binaryProtocol.js';
@@ -763,8 +765,10 @@ function ingestWrapOffsets(firstLine: number, offsets: number[]): void {
       else if (b0 >= 0 && b1 < 0) visCount--;
     }
   }
-  // Rewrite the shifted prefix tops; unknown lines use the fresh average.
-  let acc = from > 0 ? rowTops[from - 1] : 0;
+  // Rewrite the shifted prefix tops; unknown lines use the fresh average. A
+  // batch past the table (goto/search far ahead) seeds from the estimate
+  // segment — seedWrapTops backfills [len, from) so no NaN/undefined hole.
+  let acc = seedWrapTops(rowTops, from, estRowH());
   for (let i = from; i < lineOffsets.length; i++) {
     rowTops[i] = acc;
     const b = lineBytesAt(i);
@@ -1847,7 +1851,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     case 'config': {
       const ex = m as HostToWebviewMsg & { bytesPerRow?: number };
-      const top = firstVisible(); // old rowH/spacerH — the line the user is looking at
+      let top = firstVisible(); // old rowH/spacerH — the line the user is looking at
+      const oldBytesPerRow = bytesPerRow;
       const prevRowH = rowH;
       maxChars = m.maxLineDisplayChars;
       applyTabSize(m.tabSize);
@@ -1857,11 +1862,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
       wrapLines = binaryMode ? 0 : (m.wrapLines ?? 0);
       if (binaryMode && ex.bytesPerRow && ex.bytesPerRow > 0 && ex.bytesPerRow !== bytesPerRow) {
         // Re-grid every row: totalRows moves, so the row cache and the scroll
-        // mapping both rebuild and the viewport re-anchors on the top row.
+        // mapping both rebuild. Re-anchor on the same BYTE offset — the old
+        // grid's row number means different bytes on the new grid (16→32
+        // halves it), scrolling to the old index would jump ±2× a viewport.
         bytesPerRow = ex.bytesPerRow;
         totalRows = totalRowsFor(size, bytesPerRow);
         totalLines = totalRows;
         offsetWidth = offsetWidthFor(size);
+        top = reanchorRow(top, oldBytesPerRow, bytesPerRow, totalRows);
       }
       applyRowMetrics();
       resetCache();
@@ -1956,6 +1964,13 @@ window.addEventListener('message', (ev: MessageEvent) => {
     }
     case 'rows': {
       binaryInflightKey = '';
+      if (m.bytesPerRow !== bytesPerRow) {
+        // Stale batch: the grid changed while this read was in flight — its
+        // offsets would key wrong rows under the new bpr and `has()` would
+        // hide the gap forever. Drop it; render() re-requests on the new grid.
+        render();
+        break;
+      }
       totalRows = m.totalRows;
       totalLines = totalRows;
       size = m.size;
@@ -2040,10 +2055,29 @@ window.addEventListener('message', (ev: MessageEvent) => {
       const prev = lineCache.get(m.line);
       lineCache.set(m.line, { text: m.text, total: m.total, offset: prev?.offset ?? 0 });
       tokenCache.delete(m.line);
+      // Variable-length host edit (replace / line edit): every later byte
+      // offset moved by byteDelta. Shift the wrap table so spans (and row
+      // heights) stay true, then recompute the shifted prefix from the edited
+      // line down — the line's own start offset is unchanged by definition.
+      let relaidOut = false;
+      const ex = m as typeof m & { byteDelta?: number };
+      if (wrapPerLine() && typeof ex.byteDelta === 'number' && ex.byteDelta !== 0 && lineOffsets[m.line] >= 0) {
+        for (let i = m.line + 1; i < lineOffsets.length; i++) {
+          if (lineOffsets[i] >= 0) lineOffsets[i] += ex.byteDelta;
+        }
+        let acc = m.line > 0 ? rowTops[m.line - 1] : 0;
+        for (let i = m.line; i < rowTops.length; i++) {
+          rowTops[i] = acc;
+          const b = lineBytesAt(i);
+          acc += unitRowH * (b >= 0 ? visLinesOf(b, effectiveChars) : estVisLines());
+        }
+        relayout(); // spacer + render ride the corrected heights
+        relaidOut = true;
+      }
       if (fullWrap) {
         const r = rowEls.get(m.line);
         if (r) fillRow(m.line, r, lineCache.get(m.line));
-      } else {
+      } else if (!relaidOut) {
         render();
       }
       break;
