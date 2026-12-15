@@ -8,6 +8,19 @@ and data dumps.
 
 - **Instant open** — the viewer reads only the bytes it renders; nothing is
   loaded wholesale.
+- **Binary (hex) view** — open any file as fixed-size hex rows (offset column,
+  hex bytes, ASCII column) via "Open as Binary (Hex)" in the explorer/editor
+  context menu, the editor title bar or the command palette. Columns per row
+  follow `viewbigfile.binary.bytesPerRow` (8/16/32, default 16). Search accepts
+  hex byte strings (`DE AD`, `0xdead`) or plain text; hits highlight per byte.
+  In edit mode, typing hex nibbles (hex zone) or printable characters (ASCII
+  zone) overwrites bytes; `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy the byte string or
+  the decoded content, cut (overwrite `0x00`, length never changes) and paste
+  at the selection. Saving patches the bytes in place and goes through the
+  same backup prompt as the text view.
+- **Search & replace (text view)** — whole-file streaming search with
+  progress, plus single/all replace from the Find dialog; replace-all re-scans
+  in rounds and never touches lines you edited by hand.
 - **Virtualized scrolling** — 40-million-line files scroll smoothly. Row
   positions map onto a capped spacer height, so the Chromium scroll clamp
   (~33.5M px) is never a limit.
@@ -18,7 +31,8 @@ and data dumps.
   toggle, next/previous hit navigation (F3 / Shift+F3) and jump-to-hit.
   UTF-8 files support case-insensitive search; UTF-16 files are searched in
   the byte-exact domain (case-sensitive only).
-- **Go to line (Ctrl+G)** — 1-based line jump.
+- **Go to line (Ctrl+G)** — 1-based line jump; the binary view jumps to a byte
+  offset instead (decimal, `0x` hex, `K`/`M`/`G` suffixes).
 - **Encoding support** — auto-detect (BOM + 64 KB sample) or choose UTF-8,
   UTF-16LE/BE, GBK, GB18030, Big5, Shift-JIS, EUC-KR, Windows-1252,
   ISO-8859-1 or ASCII from the toolbar. ASCII-compatible encodings keep the
@@ -48,7 +62,8 @@ and data dumps.
   enable editing (with a confirmation). Editing replaces whole lines; Save
   (Ctrl+S) patches same-length lines in place and rewrites the file when any
   line changed length. If the file changed on disk since it was opened, the
-  save is refused.
+  save is refused. On save, the viewer can back the original file up first
+  (`viewbigfile.saveBackup`: ask on every save / always / never).
 - **Big-file prompt** — opening a text file larger than
   `viewbigfile.autoOpenThresholdMB` in the built-in editor offers to reopen it
   here instead.
@@ -93,6 +108,11 @@ silently copying a partial selection.
   files above 10,000 lines: `0` = derive from the longest line in the file,
   `1`–`100` = fixed cap. Files up to 10,000 lines use natural heights and
   ignore this setting.
+- `viewbigfile.binary.bytesPerRow` (default `16`) — bytes per row in the
+  binary (hex) view: `8`, `16` or `32`. Applies to newly opened binary views.
+- `viewbigfile.saveBackup` (default `ask`) — back the original file up before
+  a save: `ask` (three-way dialog), `always` (`<file>.bak`, timestamped when
+  one exists) or `never`. A declined or failed backup cancels the save.
 
 ## Performance (measured)
 

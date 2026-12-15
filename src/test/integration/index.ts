@@ -34,6 +34,19 @@ interface PanelBridge {
   getTabSize(): number;
   /** Persisted zoom: 0 = follow the theme editor font size. */
   getFontSizeForTest(): number;
+  // binary (hex) mode surface (T5b)
+  isBinaryMode(): boolean;
+  bytesPerRowForTest(): number;
+  getRowsForTest(firstRow: number, count: number): Promise<{
+    firstRow: number;
+    rows: { offset: number; bytes: number[]; edited: number[]; text: string[] }[];
+    totalRows: number;
+    size: number;
+  }>;
+  setSelectionForTest(anchor: number, focus: number): void;
+  copyHexForTest(): Promise<string>;
+  copyTextForTest(): Promise<string>;
+  editByteForTest(offset: number, value: number): void;
   reveal(): void;
   dispose(): void;
 }
@@ -211,6 +224,82 @@ export async function run(): Promise<void> {
     panel2.dispose();
   } finally {
     rm(f1);
+  }
+
+  // 9. binary (hex) mode (T5b): openAsBinary → rows → copyHex/copyText →
+  //    bytesPerRow config → hex search → byte edit → in-place save
+  const binBytes = Buffer.concat([
+    Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+    Buffer.from('hello binary world\n', 'latin1'),
+    Buffer.alloc(64, 0x00),
+  ]);
+  const fBin = makeFile('bin-fix.dat', binBytes);
+  try {
+    // one command, then bridge calls (no command loop — reveal not needed: the
+    // bridge acts on the returned instance, not on the active panel)
+    const bp = (await vscode.commands.executeCommand(
+      'viewbigfile.openAsBinary',
+      vscode.Uri.file(fBin),
+    )) as PanelBridge | undefined;
+    assert.ok(bp, 'openAsBinary must return the panel instance (test bridge)');
+    await bp.getReady();
+    assert.equal(bp.isBinaryMode(), true, 'openAsBinary panel must be in binary mode');
+    assert.equal(bp.bytesPerRowForTest(), 16, 'default bytesPerRow is 16');
+    const st9 = bp.getState();
+    assert.equal(st9.size, binBytes.length);
+    assert.equal(st9.totalLines, Math.ceil(binBytes.length / 16), 'binary totalLines = hex row count');
+    assert.equal(st9.scanDone, true, 'binary mode has no line scan to wait for');
+
+    const rows = await bp.getRowsForTest(0, 2);
+    assert.equal(rows.rows.length, 2, 'two rows served');
+    assert.equal(rows.rows[0].offset, 0);
+    assert.deepEqual(rows.rows[0].bytes.slice(0, 4), [0xde, 0xad, 0xbe, 0xef], 'row bytes read from disk');
+    assert.equal(rows.rows[0].text.length, 16, 'exactly one text cell per byte');
+    assert.equal(rows.totalRows, Math.ceil(binBytes.length / 16));
+
+    // copy the first 4 bytes as the "DE AD BE EF" byte string
+    bp.setSelectionForTest(0, 3);
+    const hex = await bp.copyHexForTest();
+    assert.equal(hex, 'DE AD BE EF', `copyHex must round-trip the bytes (got ${hex})`);
+    // copy the ascii run as decoded text
+    bp.setSelectionForTest(4, 21);
+    const txt = await bp.copyTextForTest();
+    assert.equal(txt, 'hello binary world', `copyText must decode the selection (got ${JSON.stringify(txt)})`);
+
+    // bytesPerRow setting reaches the open panel (config event → updateConfig)
+    await vscode.workspace
+      .getConfiguration('viewbigfile')
+      .update('binary.bytesPerRow', 32, vscode.ConfigurationTarget.Global);
+    const bprDeadline = Date.now() + 2000;
+    while (Date.now() < bprDeadline && bp.bytesPerRowForTest() !== 32) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(bp.bytesPerRowForTest(), 32, 'binary.bytesPerRow hot-config must reach the panel');
+    await vscode.workspace
+      .getConfiguration('viewbigfile')
+      .update('binary.bytesPerRow', 16, vscode.ConfigurationTarget.Global);
+
+    // hex-string search over readDirect
+    bp.setSelectionForTest(0, 0);
+    const bhits = await bp.searchForTest('BE EF', true);
+    assert.equal(bhits.length, 1, 'hex needle search must find exactly one hit');
+    assert.equal(bhits[0].offset, 2, 'hit offset must be the exact byte position');
+
+    // byte edit → dirty → in-place save → disk patched, neighbours untouched
+    bp.enableEditForTest();
+    assert.equal(bp.getState().editEnabled, true);
+    bp.editByteForTest(0, 0xaa);
+    assert.equal(bp.getState().dirty, true, 'a binary byte edit must mark the session dirty');
+    const r9 = await bp.saveForTest();
+    assert.equal(r9.ok, true, `binary save failed: ${JSON.stringify(r9)}`);
+    const after9 = fs.readFileSync(fBin);
+    assert.equal(after9[0], 0xaa, 'binary save must patch the byte in place');
+    assert.equal(after9[1], 0xad, 'neighbouring byte 1 must stay untouched');
+    assert.equal(after9[2], 0xbe, 'neighbouring byte 2 must stay untouched');
+    assert.equal(after9[3], 0xef, 'neighbouring byte 3 must stay untouched');
+    bp.dispose();
+  } finally {
+    rm(fBin);
   }
 
   console.log(`INTEGRATION PASS: viewbigfile @${vscode.env.language}`);

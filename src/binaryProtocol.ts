@@ -1,0 +1,110 @@
+/**
+ * Binary (hex) mode message types + tiny row math, shared by the extension
+ * host (viewerPanel.ts) and the webview (webview/main.ts).
+ *
+ * Pure types and functions only — no imports — so both bundles can reference
+ * it without pulling dependencies, exactly like protocol.ts. protocol.ts
+ * itself stays frozen for the text-mode wire vocabulary (encoding ids); the
+ * binary mode adds its own message set here, and the text messages (`init`,
+ * `reload`, `config`) carry `mode`/`bytesPerRow` as extra properties.
+ */
+
+/** One rendered hex row: bytesPerRow slots, the last row may be short.
+ * Arrays are mutable webview-side: the optimistic edit path writes the typed
+ * byte straight into the cached row (hexfile convention). */
+export interface BinaryRowJson {
+  /** Absolute byte offset of the row start (row index × bytesPerRow). */
+  readonly offset: number;
+  /** Effective byte values (pending edits win over disk), one per real byte. */
+  bytes: number[];
+  /** Column indices whose byte carries a pending edit. */
+  edited: number[];
+  /** One display cell per byte: the decoded character sits on the byte that
+   * completes it; continuation bytes are ''. */
+  text: string[];
+}
+
+// ---- webview → host (binary mode) ----
+
+export interface ReqRowsMsg {
+  type: 'reqRows';
+  firstRow: number;
+  count: number;
+}
+export interface SelectionChangedMsg {
+  type: 'selectionChanged';
+  /** Absolute byte offsets; the host keeps the selection in session memory. */
+  anchor: number;
+  focus: number;
+}
+export interface CopyRequestMsg {
+  type: 'copyRequest';
+  /** hex = "DE AD" byte string; text = decoded content. */
+  format: 'hex' | 'text';
+}
+export interface EditByteMsg {
+  type: 'editByte';
+  /** Absolute byte offset (overwrite semantics; length never changes). */
+  offset: number;
+  value: number;
+}
+export interface GotoOffsetRequestMsg {
+  type: 'gotoOffsetRequest';
+  /** Absolute byte offset parsed webview-side (decimal / 0x hex / K M G). */
+  offset: number;
+}
+
+export type BinaryWebviewToHostMsg =
+  | ReqRowsMsg
+  | SelectionChangedMsg
+  | CopyRequestMsg
+  | { type: 'cutRequest' }
+  | { type: 'pasteRequest' }
+  | EditByteMsg
+  | GotoOffsetRequestMsg;
+
+// ---- host → webview (binary mode) ----
+
+export interface RowsMsg {
+  type: 'rows';
+  firstRow: number;
+  rows: readonly BinaryRowJson[];
+  totalRows: number;
+  size: number;
+}
+export interface SelectionSetMsg {
+  type: 'selectionSet';
+  /** Host-initiated selection change (paste) — the webview mirrors it. */
+  anchor: number;
+  focus: number;
+}
+/** Bytes [from, to] changed host-side (cut/paste): drop cached rows covering
+ * them; the render loop re-requests them with the edits applied. */
+export interface BytesEditedMsg {
+  type: 'bytesEdited';
+  from: number;
+  to: number;
+}
+
+export type BinaryHostToWebviewMsg = RowsMsg | SelectionSetMsg | BytesEditedMsg;
+
+// ---- row math (pure; unit-tested) ----
+
+/** Total hex rows for a file of `size` bytes at `bytesPerRow`; degenerate
+ * inputs (no bytes, no columns) fail closed to 0 rows. */
+export function totalRowsFor(size: number, bytesPerRow: number): number {
+  if (!(size > 0) || !(bytesPerRow > 0)) return 0;
+  return Math.ceil(size / bytesPerRow);
+}
+
+/** Absolute byte offset → row index; degenerate inputs clamp to row 0. */
+export function rowOfByte(offset: number, bytesPerRow: number): number {
+  if (!Number.isFinite(offset) || offset < 0 || !(bytesPerRow > 0)) return 0;
+  return Math.floor(offset / bytesPerRow);
+}
+
+/** Offset column width in hex digits: the file size's hex length, at least 8. */
+export function offsetWidthFor(size: number): number {
+  const hex = size > 0 ? Math.ceil(size).toString(16).length : 1;
+  return Math.max(8, hex);
+}

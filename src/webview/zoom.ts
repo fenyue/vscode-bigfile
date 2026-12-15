@@ -22,6 +22,11 @@ const BASELINE_ROW_H = 18;
 /** Never collapse the row grid, even at the smallest legal font. */
 const MIN_UNIT_ROW_H = 10;
 
+// Binary (hex) mode uses its OWN grid constants (plan fatal-item #6): mixing
+// the text 18/10 baseline into the hex layout misaligns every row.
+export const HEX_BASELINE_ROW_H = 20;
+export const HEX_MIN_UNIT_ROW_H = 12;
+
 /** `px` must be a positive number; invalid input falls back to the default. */
 export function clampFontPx(px: number): number {
   if (!Number.isFinite(px) || px <= 0) return DEFAULT_FONT_PX;
@@ -41,6 +46,16 @@ export function nextFontPx(cur: number, dir: 1 | -1): number {
 export function unitRowHeight(fontPx: number): number {
   const px = clampFontPx(fontPx);
   return Math.max(MIN_UNIT_ROW_H, Math.round((px * BASELINE_ROW_H) / DEFAULT_FONT_PX));
+}
+
+/**
+ * Row height of ONE hex row (binary mode): 20 px at the 13 px baseline,
+ * clamped at 12 px. Deliberately NOT unitRowHeight — the hex grid is a
+ * separate 20/12 system so a shared zoom value never couples the two layouts.
+ */
+export function hexUnitRowHeight(fontPx: number): number {
+  const px = clampFontPx(fontPx);
+  return Math.max(HEX_MIN_UNIT_ROW_H, Math.round((px * HEX_BASELINE_ROW_H) / DEFAULT_FONT_PX));
 }
 
 /**

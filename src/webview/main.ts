@@ -24,16 +24,27 @@ import {
   wrapSpacerHeight,
 } from './scrollMath.js';
 import { formatFileSize } from './sizeFormat.js';
+import { formatOffset, parseOffsetInput } from '../hexFormat.js';
 import {
   DEFAULT_FONT_PX,
   accumulateWheel,
   clampFontPx,
+  hexUnitRowHeight,
   nextFontPx,
   normalizeWheelDelta,
   unitRowHeight,
 } from './zoom.js';
 import type { Token } from './highlight.js';
 import { highlightLine } from './highlight.js';
+import {
+  offsetWidthFor,
+  rowOfByte,
+  totalRowsFor,
+} from '../binaryProtocol.js';
+import type {
+  BinaryRowJson,
+  BinaryHostToWebviewMsg,
+} from '../binaryProtocol.js';
 import type {
   WebviewStrings,
   HostToWebviewMsg,
@@ -47,14 +58,23 @@ declare function acquireVsCodeApi(): { postMessage(msg: unknown): void };
 const vscode = acquireVsCodeApi();
 
 /**
- * Strings + the replace-dialog labels (T2). protocol.ts is frozen, so the
- * host ships those three as extra properties on the init strings object and
- * the webview reads them through this local intersection type.
+ * Strings + the replace-dialog labels (T2) + the binary-mode labels (T5b).
+ * protocol.ts is frozen, so the host ships those as extra properties on the
+ * init strings object and the webview reads them through this local
+ * intersection type.
  */
 type WebviewStringsEx = WebviewStrings & {
   replace: string;
   replaceAll: string;
   replacePlaceholder: string;
+  binaryLabel: string;
+  hexSearchPlaceholder: string;
+  gotoOffsetTitle: string;
+  editHintBinary: string;
+  noSelection: string;
+  pasteEmpty: string;
+  selectAllWarnBinary: string;
+  rowsFmt: string;
 };
 
 const ROW_H = 18;
@@ -121,6 +141,14 @@ let STR: WebviewStringsEx = {
   auto: 'Auto',
   wrap: 'Wrap',
   selectAllWarn: 'Virtualized view: Ctrl+A selects rendered lines only',
+  binaryLabel: 'HEX',
+  hexSearchPlaceholder: 'Hex bytes (e.g. DE AD) or text…',
+  gotoOffsetTitle: 'Go to offset',
+  editHintBinary: 'Type hex digits (hex zone) or printable characters (ASCII zone) to overwrite bytes.',
+  noSelection: 'No bytes selected',
+  pasteEmpty: 'Clipboard is empty',
+  selectAllWarnBinary: 'Virtualized view: Ctrl+A selects rendered bytes only',
+  rowsFmt: '{n} rows',
 };
 
 let totalLines = 0;
@@ -175,9 +203,30 @@ let inflightKey = '';
 let searchNeedle = '';
 let searchFinished = false;
 
+// ---- binary (hex) mode state (T5b) ----
+/** True when this panel renders fixed bytesPerRow hex rows instead of lines. */
+let binaryMode = false;
+let bytesPerRow = 16;
+/** Total hex rows (= totalLines in binary mode; the uniform grid drives both). */
+let totalRows = 0;
+/** Offset column width in hex digits (≥ 8). */
+let offsetWidth = 8;
+/** Selection model (hexfile convention): session-local anchor/focus bytes. */
+let anchorByte = -1;
+let focusByte = -1;
+let dragging = false;
+let cursor = { byte: 0, nibble: 0 };
+/** Zone of the last pointer/keyboard focus — decides the Ctrl+C copy format. */
+let lastZone: 'hex' | 'ascii' = 'hex';
+/** Byte offsets covered by search hits (per-byte highlight). */
+const hitSet = new Set<number>();
+let binaryInflightKey = '';
+
 const lineCache = new Map<number, LineEntry>();
 const tokenCache = new Map<number, { text: string; tokens: Token[] }>();
 const rowEls = new Map<number, { root: HTMLElement; ln: HTMLElement; ct: HTMLElement }>();
+/** Binary row data: fetched slices with pending edits already applied. */
+const rowCache = new Map<number, BinaryRowJson>();
 
 // ---- DOM skeleton (host HTML provides the placeholder divs) ----
 const toolbar = document.getElementById('toolbar') as HTMLElement;
@@ -246,8 +295,16 @@ let dialogMode: 'find' | 'goto' = 'find';
 function openDialog(mode: 'find' | 'goto'): void {
   dialogMode = mode;
   const isFind = mode === 'find';
-  dlgTitle.textContent = isFind ? STR.search : STR.gotoTitle;
-  for (const el of [searchInput, caseBtn, prevBtn, nextBtn, countLabel, replaceRow]) el.style.display = isFind ? '' : 'none';
+  dlgTitle.textContent = isFind ? STR.search : binaryMode ? STR.gotoOffsetTitle : STR.gotoTitle;
+  // Binary find has no case toggle (bytes compare exactly) and no replace row.
+  const findVisible: HTMLElement[] = isFind
+    ? binaryMode
+      ? [searchInput, prevBtn, nextBtn, countLabel]
+      : [searchInput, caseBtn, prevBtn, nextBtn, countLabel, replaceRow]
+    : [];
+  for (const el of [searchInput, caseBtn, prevBtn, nextBtn, countLabel, replaceRow]) {
+    el.style.display = findVisible.includes(el) ? '' : 'none';
+  }
   gotoInput.style.display = isFind ? 'none' : '';
   goBtn.style.display = isFind ? 'none' : '';
   centerDialog();
@@ -312,7 +369,7 @@ function showToast(text: string, kind: 'info' | 'warn' | 'error' = 'info'): void
 }
 
 function applyStrings(): void {
-  searchInput.placeholder = STR.searchPlaceholder;
+  searchInput.placeholder = binaryMode ? STR.hexSearchPlaceholder : STR.searchPlaceholder;
   replaceInput.placeholder = STR.replacePlaceholder;
   replaceBtn.textContent = STR.replace;
   replaceAllBtn.textContent = STR.replaceAll;
@@ -324,11 +381,14 @@ function applyStrings(): void {
   editBtn.textContent = STR.edit;
   saveBtn.textContent = STR.save;
   wrapBtn.textContent = STR.wrap;
+  wrapBtn.style.display = binaryMode ? 'none' : ''; // hex rows never wrap
   goBtn.textContent = STR.go;
-  gotoInput.placeholder = STR.gotoTitle;
-  hintEl.textContent = STR.editHint;
+  gotoInput.placeholder = binaryMode ? STR.gotoOffsetTitle : STR.gotoTitle;
+  hintEl.textContent = binaryMode ? STR.editHintBinary : STR.editHint;
   renderEncoding();
-  if (dialogLayer.classList.contains('open')) dlgTitle.textContent = dialogMode === 'find' ? STR.search : STR.gotoTitle;
+  if (dialogLayer.classList.contains('open')) {
+    dlgTitle.textContent = dialogMode === 'find' ? STR.search : binaryMode ? STR.gotoOffsetTitle : STR.gotoTitle;
+  }
   updateToolbar();
 }
 
@@ -418,6 +478,21 @@ goBtn.addEventListener('click', () => submitGoto());
 
 function submitGoto(): void {
   const raw = gotoInput.value.trim();
+  if (binaryMode) {
+    // Binary mode jumps by byte offset: decimal, 0x-prefixed hex, K/M/G suffix.
+    const off = parseOffsetInput(raw);
+    if (off === null || off >= size) {
+      showToast(`${STR.gotoOffsetTitle}: ${raw}`, 'warn');
+      return;
+    }
+    anchorByte = off;
+    focusByte = off;
+    if (editMode) cursor = { byte: off, nibble: 0 };
+    vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
+    vscode.postMessage({ type: 'gotoOffsetRequest', offset: off });
+    closeDialog();
+    return;
+  }
   if (!/^\d+$/.test(raw)) {
     showToast(`${STR.gotoTitle}: ${raw}`, 'warn');
     return;
@@ -443,9 +518,103 @@ document.addEventListener('keydown', (e) => {
     const t = e.target as HTMLElement | null;
     // a text field (search / go-to) owns Ctrl+A; its selection is complete
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
-    showToast(STR.selectAllWarn, 'warn');
+    showToast(binaryMode ? STR.selectAllWarnBinary : STR.selectAllWarn, 'warn');
+    return;
   }
+  if (binaryMode) handleBinaryKeydown(e);
 });
+
+// ---- binary keyboard (T5b) ----
+
+/**
+ * Binary clipboard + editing keys. Ctrl+C always routes through the host
+ * clipboard honoring the last-focused zone (hex → "DE AD", ascii → decoded
+ * text); cut/paste are hard-gated on edit mode. Typing overwrites bytes in
+ * edit mode (hex nibbles / printable ascii); arrows move the byte cursor.
+ * Inputs, the dropdown and open dialogs own their keys first.
+ */
+function handleBinaryKeydown(e: KeyboardEvent): void {
+  const t = e.target as HTMLElement | null;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+  if (dialogLayer.classList.contains('open')) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+    e.preventDefault();
+    vscode.postMessage({ type: 'copyRequest', format: lastZone === 'ascii' ? 'text' : 'hex' });
+    return;
+  }
+  if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'x') {
+    if (editMode) {
+      e.preventDefault();
+      vscode.postMessage({ type: 'cutRequest' });
+    }
+    return;
+  }
+  if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+    if (editMode) {
+      e.preventDefault();
+      vscode.postMessage({ type: 'pasteRequest' });
+    }
+    return;
+  }
+  if (mod || e.altKey || size <= 0) return;
+  const maxByte = size - 1;
+  if (editMode && lastZone === 'hex' && /^[0-9a-fA-F]$/.test(e.key)) {
+    e.preventDefault();
+    const cur = binaryCachedByte(cursor.byte);
+    if (cur === undefined) return; // row not fetched yet; the request is in flight — retype
+    const d = parseInt(e.key, 16);
+    const nv = cursor.nibble === 0 ? (cur & 0x0f) | (d << 4) : (cur & 0xf0) | d;
+    vscode.postMessage({ type: 'editByte', offset: cursor.byte, value: nv });
+    applyLocalBinaryEdit(cursor.byte, nv);
+    if (cursor.nibble === 0) cursor = { byte: cursor.byte, nibble: 1 };
+    else if (cursor.byte < maxByte) cursor = { byte: cursor.byte + 1, nibble: 0 };
+    render();
+    return;
+  }
+  if (
+    editMode &&
+    lastZone === 'ascii' &&
+    e.key.length === 1 &&
+    e.key.charCodeAt(0) >= 0x20 &&
+    e.key.charCodeAt(0) <= 0x7e
+  ) {
+    e.preventDefault();
+    const v = e.key.charCodeAt(0);
+    vscode.postMessage({ type: 'editByte', offset: cursor.byte, value: v });
+    applyLocalBinaryEdit(cursor.byte, v);
+    if (cursor.byte < maxByte) cursor = { byte: cursor.byte + 1, nibble: 0 };
+    render();
+    return;
+  }
+  if (editMode) {
+    let handled = true;
+    switch (e.key) {
+      case 'ArrowLeft':
+        cursor = { byte: Math.max(0, cursor.byte - 1), nibble: 0 };
+        break;
+      case 'ArrowRight':
+        cursor = { byte: Math.min(maxByte, cursor.byte + 1), nibble: 0 };
+        break;
+      case 'ArrowUp':
+        cursor = { byte: Math.max(0, cursor.byte - bytesPerRow), nibble: 0 };
+        break;
+      case 'ArrowDown':
+        cursor = { byte: Math.min(maxByte, cursor.byte + bytesPerRow), nibble: 0 };
+        break;
+      default:
+        handled = false;
+    }
+    if (handled) {
+      e.preventDefault(); // the byte cursor owns the arrows while editing
+      anchorByte = cursor.byte;
+      focusByte = cursor.byte;
+      lastZone = 'hex';
+      ensureBinaryRowVisible(rowOfByte(cursor.byte, bytesPerRow));
+      render();
+    }
+  }
+}
 
 // ---- encoding dropdown ----
 function labelOf(id: EncodingSetting): string {
@@ -624,7 +793,9 @@ function applyRowMetrics(): void {
   const prevUnit = unitRowH;
   const prevEff = effectiveChars;
   const wasPerLine = wrapPerLine();
-  unitRowH = unitRowHeight(currentFontPx());
+  // Binary rows live on their own 20/12 grid (fatal-item #6): the text 18/10
+  // baseline never mixes into the hex layout.
+  unitRowH = binaryMode ? hexUnitRowHeight(currentFontPx()) : unitRowHeight(currentFontPx());
   if (wrapPerLine()) {
     rebuildWrapLayout();
     // Flag re-anchoring only when a row's real height actually moved (zoom,
@@ -979,6 +1150,7 @@ function visibleRange(): { lo: number; hi: number } {
 }
 
 function topOffset(): number {
+  if (binaryMode) return rowCache.get(firstVisible())?.offset ?? 0;
   return lineCache.get(firstVisible())?.offset ?? 0;
 }
 
@@ -996,6 +1168,10 @@ function render(): void {
   }
   if (fullWrap) {
     if (!fullLinesReady) loadAllLines();
+    return;
+  }
+  if (binaryMode) {
+    renderBinary();
     return;
   }
   const first = firstVisible();
@@ -1054,6 +1230,219 @@ function render(): void {
     }
   }
 }
+
+// ---- binary (hex) mode rendering (T5b) ----
+
+/**
+ * Binary render: the uniform grid path with hex rows. Every row is exactly
+ * bytesPerRow bytes at a constant hex row height, so firstVisible /
+ * visibleRange / scrollToY stay on the uniform scroll mapping (no wrap prefix
+ * sums here — text mode's wrap paths are untouched). Rows reuse the .row/.ln/
+ * .ct skeleton: the sticky gutter shows the offset, .ct hosts the hex + ascii
+ * cells; cell content is rebuilt per visible row (hexfile convention).
+ */
+function renderBinary(): void {
+  const first = firstVisible();
+  const { lo, hi } = visibleRange();
+  for (const [line, r] of rowEls) {
+    if (line < lo || line >= hi) {
+      r.root.remove();
+      rowEls.delete(line);
+    }
+  }
+  // Same source as the scroll mapping (uniform grid keeps the ratio form).
+  rowsEl.style.transform = `translateY(${(first / totalLines) * spacerH}px)`;
+  let missing = false;
+  for (let i = lo; i < hi; i++) {
+    if (!rowCache.has(i)) missing = true;
+    let r = rowEls.get(i);
+    if (!r) {
+      const root = document.createElement('div');
+      root.className = 'row';
+      const ln = document.createElement('span');
+      ln.className = 'ln';
+      const ct = document.createElement('span');
+      ct.className = 'ct';
+      root.append(ln, ct);
+      rowsEl.appendChild(root);
+      r = { root, ln, ct };
+      rowEls.set(i, r);
+    }
+    r.root.style.height = ''; // never inherit a stale per-line wrap height
+    r.root.style.top = `${(i - first) * rowH}px`;
+    fillBinaryRow(i, r);
+  }
+  applyContentWidth();
+  if (missing) {
+    const key = `${lo}:${hi}`;
+    if (binaryInflightKey !== key) {
+      binaryInflightKey = key;
+      vscode.postMessage({ type: 'reqRows', firstRow: lo, count: hi - lo });
+    }
+  }
+}
+
+function hex2(b: number): string {
+  return b.toString(16).toUpperCase().padStart(2, '0');
+}
+
+function inBinarySelection(absByte: number): boolean {
+  if (anchorByte < 0 || focusByte < 0) return false;
+  return absByte >= Math.min(anchorByte, focusByte) && absByte <= Math.max(anchorByte, focusByte);
+}
+
+function binaryCellClass(absByte: number, isMod: boolean, zone: 'hex' | 'ascii'): string {
+  let cls = zone === 'hex' ? 'cell' : 'acell';
+  if (absByte >= 0) {
+    if (inBinarySelection(absByte)) cls += ' sel';
+    if (hitSet.has(absByte)) cls += ' hit';
+  }
+  if (isMod) cls += ' mod';
+  if (editMode && absByte >= 0 && cursor.byte === absByte) cls += ' cur';
+  return cls;
+}
+
+/**
+ * One hex row: sticky gutter = hex offset, hex cells (2ch per byte, wide gap
+ * every 8 bytes), ascii cells (1ch per byte, one decoded character per byte —
+ * continuation bytes stay blank). Placeholder columns past a short tail row —
+ * and rows not fetched yet — pad with dimmed empties so both columns stay
+ * aligned (hexfile rule). createElement/textContent only.
+ */
+function fillBinaryRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLElement }): void {
+  const row = rowCache.get(i);
+  const offset = i * bytesPerRow;
+  r.ln.textContent = formatOffset(row ? row.offset : offset, offsetWidth);
+  r.ct.textContent = '';
+  if (!row) return;
+  const hex = document.createElement('span');
+  hex.className = 'hex';
+  const ascii = document.createElement('span');
+  ascii.className = 'ascii';
+  for (let c = 0; c < bytesPerRow; c++) {
+    const filled = c < row.bytes.length;
+    const byteVal = filled ? row.bytes[c] : -1;
+    const absByte = filled ? row.offset + c : -1;
+    const isMod = filled && row.edited.includes(c);
+
+    const cell = document.createElement('span');
+    cell.className = filled ? binaryCellClass(absByte, isMod, 'hex') : 'cell empty';
+    cell.textContent = filled ? hex2(byteVal) : '  ';
+    if (filled) {
+      cell.dataset.byte = String(absByte);
+      cell.dataset.zone = 'hex';
+    }
+    if (c % 8 === 7 && c < bytesPerRow - 1) cell.classList.add('gap');
+    hex.appendChild(cell);
+
+    const acell = document.createElement('span');
+    acell.className = filled ? binaryCellClass(absByte, isMod, 'ascii') : 'acell empty';
+    acell.textContent = filled ? row.text[c] : ' ';
+    if (filled) {
+      acell.dataset.byte = String(absByte);
+      acell.dataset.zone = 'ascii';
+    }
+    ascii.appendChild(acell);
+  }
+  r.ct.append(hex, ascii);
+}
+
+/** Effective byte from the row cache (optimistic edits included); a missing
+ * row triggers one fetch and returns undefined — the caller retries on the
+ * re-render the rows reply triggers. */
+function binaryCachedByte(absByte: number): number | undefined {
+  const row = rowCache.get(rowOfByte(absByte, bytesPerRow));
+  if (!row) {
+    if (binaryInflightKey === '') {
+      const r = rowOfByte(absByte, bytesPerRow);
+      binaryInflightKey = `${r}:${r + 1}`;
+      vscode.postMessage({ type: 'reqRows', firstRow: r, count: 1 });
+    }
+    return undefined;
+  }
+  return row.bytes[absByte - row.offset];
+}
+
+/** Optimistic rowCache update: fast typing must not read the stale disk byte
+ * before the host round-trip lands (hexfile convention). */
+function applyLocalBinaryEdit(offset: number, value: number): void {
+  const row = rowCache.get(rowOfByte(offset, bytesPerRow));
+  if (!row) return;
+  const c = offset - row.offset;
+  if (c < 0 || c >= row.bytes.length) return;
+  row.bytes[c] = value;
+  if (!row.edited.includes(c)) row.edited.push(c);
+  if (!dirtyFlag) {
+    dirtyFlag = true;
+    updateToolbar();
+  }
+}
+
+/** Scroll a binary row into the viewport (cursor/keyboard navigation). */
+function ensureBinaryRowVisible(r: number): void {
+  const top = lineAtY(scroller.scrollTop);
+  const visible = Math.max(1, Math.floor((scroller.clientHeight || 400) / rowH));
+  if (r < top) scroller.scrollTop = scrollToY(r);
+  else if (r >= top + visible) scroller.scrollTop = scrollToY(Math.max(0, r - visible + 1));
+}
+
+/** Drop cached binary rows overlapping [from, to]; render re-requests them. */
+function invalidateBinaryRows(from: number, to: number): void {
+  const lo = rowOfByte(from, bytesPerRow);
+  const hi = rowOfByte(to, bytesPerRow);
+  for (let r = lo; r <= hi; r++) rowCache.delete(r);
+}
+
+/** Size management for the binary row cache (same window rule as evictCache). */
+function evictBinaryCache(): void {
+  if (rowCache.size <= CACHE_EVICT_HI) return;
+  const { lo, hi } = visibleRange();
+  for (const key of rowCache.keys()) {
+    if (rowCache.size <= CACHE_EVICT_LO) break;
+    if (key >= lo && key < hi) continue;
+    rowCache.delete(key);
+  }
+}
+
+// ---- binary selection (T5b): pointer drag sets anchor·focus in byte space ----
+
+function binaryByteFromEvent(e: Event): { byte: number; zone: 'hex' | 'ascii' } | undefined {
+  const el = (e.target as HTMLElement).closest('[data-byte]') as HTMLElement | null;
+  if (!el) return undefined;
+  const byte = Number(el.dataset.byte);
+  if (!Number.isInteger(byte) || byte < 0) return undefined;
+  return { byte, zone: el.dataset.zone === 'ascii' ? 'ascii' : 'hex' };
+}
+
+rowsEl.addEventListener('pointerdown', (e: PointerEvent) => {
+  if (!binaryMode || e.button !== 0) return; // right/middle never moves the selection
+  const hit = binaryByteFromEvent(e);
+  if (!hit) return;
+  // No preventDefault: it would suppress the compatibility mousedown that
+  // focuses the scroller (keyboard scrolling); text selection is already
+  // suppressed via `user-select: none` on binary rows.
+  lastZone = hit.zone;
+  if (editMode) cursor = { byte: hit.byte, nibble: 0 };
+  if (!e.shiftKey || anchorByte < 0) anchorByte = hit.byte;
+  focusByte = hit.byte;
+  dragging = true;
+  vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
+  render();
+});
+
+window.addEventListener('pointermove', (e: PointerEvent) => {
+  if (!binaryMode || !dragging) return;
+  const hit = binaryByteFromEvent(e);
+  if (!hit || hit.byte === focusByte) return;
+  focusByte = hit.byte;
+  lastZone = hit.zone;
+  vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
+  render();
+});
+
+window.addEventListener('pointerup', () => {
+  dragging = false;
+});
 
 // ---- syntax tokens ----
 function tokensFor(line: number, text: string): Token[] | null {
@@ -1328,9 +1717,16 @@ function updateCount(): void {
 function updateToolbar(): void {
   saveBtn.classList.toggle('dirty', dirtyFlag);
   editBtn.classList.toggle('on', editMode);
-  wrapBtn.classList.toggle('on', wordWrap);
-  const parts: string[] = [formatFileSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), labelOf(encoding as EncodingSetting)];
-  if (!scanDone) parts.push(STR.indexingFmt.replace('{p}', String(indexPct)));
+  if (!binaryMode) wrapBtn.classList.toggle('on', wordWrap);
+  const parts: string[] = binaryMode
+    ? [
+        STR.binaryLabel,
+        formatFileSize(size),
+        STR.rowsFmt.replace('{n}', fmtInt(totalRows)),
+        labelOf(encoding as EncodingSetting),
+      ]
+    : [formatFileSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), labelOf(encoding as EncodingSetting)];
+  if (!binaryMode && !scanDone) parts.push(STR.indexingFmt.replace('{p}', String(indexPct)));
   if (searchPct >= 0) parts.push(STR.searchingFmt.replace('{p}', String(searchPct)));
   if (editMode) {
     parts.push(STR.editing);
@@ -1349,6 +1745,7 @@ function resetCache(): void {
   if (fullWrap && fullPendingTop === null) fullPendingTop = firstVisible();
   lineCache.clear();
   tokenCache.clear();
+  rowCache.clear(); // binary rows re-fetch with pending edits overlaid
   for (const [, r] of rowEls) r.root.remove();
   rowEls.clear();
   editingLine = -1;
@@ -1359,6 +1756,7 @@ function resetCache(): void {
   // resetting it render() would think a request is still in flight and never
   // refetch the visible rows.
   inflightKey = '';
+  binaryInflightKey = '';
 }
 
 /**
@@ -1390,10 +1788,13 @@ function applyTabSize(n: number): void {
 
 // ---- host messages ----
 window.addEventListener('message', (ev: MessageEvent) => {
-  const m = ev.data as HostToWebviewMsg;
+  const m = ev.data as HostToWebviewMsg | BinaryHostToWebviewMsg;
   switch (m.type) {
-    case 'init':
+    case 'init': {
+      const ex = m as HostToWebviewMsg & { mode?: 'text' | 'binary'; bytesPerRow?: number };
       STR = m.strings as WebviewStringsEx;
+      binaryMode = ex.mode === 'binary';
+      bytesPerRow = ex.bytesPerRow && ex.bytesPerRow > 0 ? ex.bytesPerRow : 16;
       size = m.size;
       encoding = m.encoding;
       encodingSetting = m.encodingSetting;
@@ -1401,22 +1802,38 @@ window.addEventListener('message', (ev: MessageEvent) => {
       applyTabSize(m.tabSize);
       syntaxHighlight = m.syntaxHighlight;
       language = m.language;
-      wordWrap = m.wordWrap === true;
-      wrapLines = m.wrapLines ?? 0;
+      wordWrap = binaryMode ? false : m.wordWrap === true;
+      wrapLines = binaryMode ? 0 : (m.wrapLines ?? 0);
       totalLines = m.totalLines;
       scanDone = m.scanDone;
       maxChars = m.maxLineDisplayChars;
       editMode = m.editMode;
       dirtyFlag = m.dirty;
       searchPct = -1;
+      if (binaryMode) {
+        totalRows = totalRowsFor(size, bytesPerRow);
+        totalLines = totalRows; // hex rows drive the uniform scroll grid
+        offsetWidth = offsetWidthFor(size);
+        anchorByte = -1;
+        focusByte = -1;
+        cursor = { byte: 0, nibble: 0 };
+        lastZone = 'hex';
+        rowCache.clear();
+        hitSet.clear();
+        hits = [];
+        hitsTruncated = false;
+        searchFinished = false;
+        fullWrap = false;
+      }
       resetTokenCache();
       applyStrings();
       applyRowMetrics();
       resetContentWidth();
-      updateFullWrapMode();
-      if (!fullWrap) relayout();
+      if (!binaryMode) updateFullWrapMode();
+      relayout();
       applyFontSize(m.fontSize); // persisted zoom lands before the first paint
       break;
+    }
     case 'fontSize':
       // Host-driven (keyboard zoom or another panel): authoritative, so drop a
       // pending wheel debounce instead of writing a stale size back.
@@ -1429,17 +1846,32 @@ window.addEventListener('message', (ev: MessageEvent) => {
       persistFontNow();
       break;
     case 'config': {
+      const ex = m as HostToWebviewMsg & { bytesPerRow?: number };
       const top = firstVisible(); // old rowH/spacerH — the line the user is looking at
       const prevRowH = rowH;
       maxChars = m.maxLineDisplayChars;
       applyTabSize(m.tabSize);
       syntaxHighlight = m.syntaxHighlight;
       language = m.language;
-      wordWrap = m.wordWrap === true;
-      wrapLines = m.wrapLines ?? 0;
+      wordWrap = binaryMode ? false : m.wordWrap === true;
+      wrapLines = binaryMode ? 0 : (m.wrapLines ?? 0);
+      if (binaryMode && ex.bytesPerRow && ex.bytesPerRow > 0 && ex.bytesPerRow !== bytesPerRow) {
+        // Re-grid every row: totalRows moves, so the row cache and the scroll
+        // mapping both rebuild and the viewport re-anchors on the top row.
+        bytesPerRow = ex.bytesPerRow;
+        totalRows = totalRowsFor(size, bytesPerRow);
+        totalLines = totalRows;
+        offsetWidth = offsetWidthFor(size);
+      }
       applyRowMetrics();
       resetCache();
       applyStrings();
+      if (binaryMode) {
+        relayout();
+        scroller.scrollTop = scrollToY(top);
+        render();
+        break;
+      }
       updateFullWrapMode();
       if (fullWrap) break;
       if (wrapLayoutChanged || rowH !== prevRowH) {
@@ -1453,6 +1885,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     }
     case 'lines': {
+      if (binaryMode) break; // binary mode talks in `rows` batches only
       inflightKey = '';
       totalLines = m.totalLines;
       scanDone = m.scanDone;
@@ -1496,18 +1929,66 @@ window.addEventListener('message', (ev: MessageEvent) => {
       searchPct = m.totalBytes > 0 ? Math.floor((m.bytesDone / m.totalBytes) * 100) : 0;
       updateToolbar();
       break;
-    case 'searchDone':
+    case 'searchDone': {
       hits = m.hits;
       hitsTruncated = m.truncated;
       curHit = -1;
       searchPct = -1;
       searchFinished = true;
+      if (binaryMode) {
+        // Byte-domain highlight: every byte of every hit lights up. An
+        // in-place save keeps file length — hit offsets stay valid across
+        // reloads, so the set is only rebuilt here.
+        hitSet.clear();
+        for (const h of hits) {
+          const end = Math.min(h.offset + h.length, size);
+          for (let b = h.offset; b < end; b++) hitSet.add(b);
+        }
+        updateToolbar();
+        render();
+        break;
+      }
       pendingMark = null;
       updateToolbar();
       if (fullWrap) refreshFullWrapRows();
       else render();
       break;
+    }
+    case 'rows': {
+      binaryInflightKey = '';
+      totalRows = m.totalRows;
+      totalLines = totalRows;
+      size = m.size;
+      offsetWidth = offsetWidthFor(size);
+      scanDone = true;
+      for (const row of m.rows) rowCache.set(rowOfByte(row.offset, bytesPerRow), row);
+      evictBinaryCache();
+      render();
+      updateToolbar();
+      break;
+    }
+    case 'selectionSet':
+      // Host-initiated selection (paste): mirror it, cursor rides along.
+      anchorByte = m.anchor;
+      focusByte = m.focus;
+      if (editMode) cursor = { byte: m.anchor, nibble: 0 };
+      render();
+      break;
+    case 'bytesEdited':
+      // Host-side bulk edit (cut/paste): drop the covered rows; render
+      // re-requests them with the edits already overlaid.
+      invalidateBinaryRows(m.from, m.to);
+      render();
+      break;
     case 'gotoOffset': {
+      if (binaryMode) {
+        curHit = m.index;
+        pendingMark = null; // no decoded text marks in byte space
+        scroller.scrollTop = scrollToY(m.line); // m.line is the hex row
+        render();
+        updateToolbar();
+        break;
+      }
       const oldLine = pendingMark?.line;
       curHit = m.index;
       pendingMark = { line: m.line, start: m.charStart, end: m.charEnd };
@@ -1577,7 +2058,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       }
       updateToolbar();
       break;
-    case 'reload':
+    case 'reload': {
+      const ex = m as HostToWebviewMsg & { bytesPerRow?: number };
       size = m.size;
       encoding = m.encoding;
       encodingSetting = m.encodingSetting;
@@ -1585,15 +2067,24 @@ window.addEventListener('message', (ev: MessageEvent) => {
       applyTabSize(m.tabSize);
       syntaxHighlight = m.syntaxHighlight;
       language = m.language;
-      wordWrap = m.wordWrap === true;
-      wrapLines = m.wrapLines ?? 0;
-      totalLines = m.totalLines;
+      wordWrap = binaryMode ? false : m.wordWrap === true;
+      wrapLines = binaryMode ? 0 : (m.wrapLines ?? 0);
       scanDone = m.scanDone;
-      pendingMark = null;
-      curHit = -1;
-      hits = [];
-      hitsTruncated = false;
-      searchFinished = false;
+      if (binaryMode) {
+        // Overwrite-only save keeps the file length, so row count, offsets and
+        // the search hits all stay valid — only the bytes under them changed.
+        if (ex.bytesPerRow && ex.bytesPerRow > 0) bytesPerRow = ex.bytesPerRow;
+        totalRows = totalRowsFor(size, bytesPerRow);
+        totalLines = totalRows;
+        offsetWidth = offsetWidthFor(size);
+      } else {
+        totalLines = m.totalLines;
+        pendingMark = null;
+        curHit = -1;
+        hits = [];
+        hitsTruncated = false;
+        searchFinished = false;
+      }
       const top = firstVisible();
       // The file changed on disk: the per-line wrap layout goes with the cache.
       lineOffsets = [];
@@ -1604,6 +2095,10 @@ window.addEventListener('message', (ev: MessageEvent) => {
       resetContentWidth();
       resetCache();
       applyStrings();
+      if (binaryMode) {
+        relayout();
+        break;
+      }
       updateFullWrapMode();
       if (fullWrap) {
         fullPendingTop = top;
@@ -1612,6 +2107,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
         relayout();
       }
       break;
+    }
     case 'toast':
       showToast(m.text, m.kind);
       break;

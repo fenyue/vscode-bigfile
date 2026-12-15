@@ -2,7 +2,7 @@
   "name": "viewbigfile",
   "displayName": "Big File Viewer",
   "description": "Open huge text/log files (4 GB+) instantly: chunked reads, virtualized scrolling, background line index, streaming search and safe line editing.",
-  "version": "0.2.6",
+  "version": "0.3.0",
   "publisher": "fenyue",
   "repository": {
     "type": "git",
@@ -34,6 +34,10 @@
       {
         "command": "viewbigfile.openFile",
         "title": "%viewbigfile.command.openFile.title%"
+      },
+      {
+        "command": "viewbigfile.openAsBinary",
+        "title": "%viewbigfile.command.openAsBinary.title%"
       },
       {
         "command": "viewbigfile.toggleEdit",
@@ -130,6 +134,11 @@
           "command": "viewbigfile.openFile",
           "when": "!explorerResourceIsFolder",
           "group": "navigation"
+        },
+        {
+          "command": "viewbigfile.openAsBinary",
+          "when": "!explorerResourceIsFolder",
+          "group": "navigation@5"
         }
       ],
       "editor/title": [
@@ -137,6 +146,11 @@
           "command": "viewbigfile.openFile",
           "when": "resourceScheme == file",
           "group": "navigation"
+        },
+        {
+          "command": "viewbigfile.openAsBinary",
+          "when": "resourceScheme == file",
+          "group": "navigation@5"
         }
       ]
     },
@@ -198,6 +212,16 @@
           ],
           "default": "ask",
           "description": "%viewbigfile.saveBackup.description%"
+        },
+        "viewbigfile.binary.bytesPerRow": {
+          "type": "number",
+          "enum": [
+            8,
+            16,
+            32
+          ],
+          "default": 16,
+          "description": "%viewbigfile.binary.bytesPerRow.description%"
         }
       }
     }

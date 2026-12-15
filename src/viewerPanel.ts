@@ -28,6 +28,8 @@ import { loadStrings, webviewStrings, BigFileStrings } from './i18n.js';
 import {
   EncodingSetting,
   decodeTextRaw,
+  decodeTextDisplay,
+  decodeToByteCells,
   encodeText,
   encodingOptions,
   isUtf16,
@@ -35,6 +37,15 @@ import {
   resolveAutoEncoding,
   scanCompatible,
 } from './encoding.js';
+import { HexEditorState } from './hexEditor.js';
+import { searchBytes } from './searcherBytes.js';
+import { bytesToHex, parseHexInput } from './hexFormat.js';
+import { rowOfByte, totalRowsFor } from './binaryProtocol.js';
+import type {
+  BinaryRowJson,
+  BinaryWebviewToHostMsg,
+  RowsMsg,
+} from './binaryProtocol.js';
 import { detectLanguage } from './webview/highlight.js';
 import { MAX_FONT_PX, MIN_FONT_PX } from './webview/zoom.js';
 import type {
@@ -57,6 +68,8 @@ export interface ViewerConfig {
   wrapLines: number;
   /** Save-time backup of the original file: ask / always / never. */
   saveBackup: 'ask' | 'always' | 'never';
+  /** Binary (hex) view columns per row (viewbigfile.binary.bytesPerRow). */
+  binaryBytesPerRow: number;
 }
 
 export type SaveResult = { ok: true } | { ok: false; error: string };
@@ -108,15 +121,29 @@ export function forEachPanel(fn: (p: BigFileViewerPanel) => void): void {
   for (const p of panels.values()) fn(p);
 }
 
-/** One panel per file uri; re-opens (reveals) an existing one. */
-export function createOrShow(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig): BigFileViewerPanel {
+/**
+ * One panel per file uri; re-opens (reveals) an existing one. `binary` picks
+ * the rendering mode (T5b): a same-mode request reveals, a mode switch
+ * replaces the panel — text and binary views of one file never share a
+ * session, because edits and offsets mean different things in each.
+ */
+export function createOrShow(
+  uri: vscode.Uri,
+  context: vscode.ExtensionContext,
+  config: ViewerConfig,
+  binary = false,
+): BigFileViewerPanel {
   const key = uri.toString();
   const existing = panels.get(key);
-  if (existing) {
+  if (existing && existing.isBinaryMode() === binary) {
     existing.reveal();
     return existing;
   }
-  const panel = new BigFileViewerPanel(uri, context, config);
+  if (existing) {
+    existing.dispose();
+    panels.delete(key); // disposeInternal may land on a later tick
+  }
+  const panel = new BigFileViewerPanel(uri, context, config, binary);
   if (!panel.disposed) panels.set(key, panel); // ctor disposes itself on open failure
   return panel;
 }
@@ -175,6 +202,20 @@ body.fullwrap #spacer { height: 0 !important; }
 body.fullwrap .row { position: relative; left: auto; right: auto; top: auto !important;
   height: auto; min-height: var(--unit-row-h, 18px); }
 body.fullwrap .row .ct { height: auto; }
+/* Binary (hex) mode (T5b): one row = one bytesPerRow slice. The sticky gutter
+   (.ln) shows the hex offset; .ct hosts the hex cells + ascii cells. */
+body.binary .row .ct { display: flex; align-items: center; white-space: pre; }
+body.binary #rows { user-select: none; }
+.row .hex { flex: none; white-space: pre; }
+.row .ascii { flex: none; margin-left: 2ch; white-space: pre; }
+.cell { display: inline-block; width: 2ch; text-align: center; margin-right: 1ch; }
+.cell.gap { margin-right: 2ch; } /* wide separator every 8 bytes */
+.acell { display: inline-block; width: 1ch; text-align: center; }
+.cell.empty, .acell.empty { opacity: 0.3; }
+.cell.sel, .acell.sel { background: var(--vscode-editor-selectionBackground, rgba(51,153,255,.35)); }
+.cell.mod, .acell.mod { color: var(--vscode-editorWarning-foreground, #f66); font-weight: 600; }
+.cell.hit, .acell.hit { background: rgba(245,166,35,.45); color: inherit; }
+.cell.cur, .acell.cur { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
 /* Hit-row tint: neutral faint grey on purpose — the user asked for a light
    grey row, and the amber theme tints (alpha >= .27) read as a dark slab
    behind a whole virtualized row. The word-level <mark> keeps its stronger
@@ -284,6 +325,16 @@ export class BigFileViewerPanel {
   private readonly linePatchOffset = new Map<number, number[]>();
   private editEnabled = false;
 
+  // ---- binary (hex) mode (T5b) ----
+  /** True when this panel renders fixed bytesPerRow hex rows instead of lines. */
+  private readonly binaryMode: boolean;
+  /** Hex columns per row (viewbigfile.binary.bytesPerRow: 8|16|32). */
+  private bytesPerRow: number;
+  /** Pending byte overwrites (hexfile's HexEditorState; save patches in place). */
+  private readonly hexEdits = new HexEditorState();
+  /** Session-memory selection [anchor, focus] in absolute byte offsets. */
+  private hexSelection: { anchor: number; focus: number } | undefined;
+
   private searchGen = 0;
   private hits: SearchHit[] = [];
   /** Mirrors the webview's "truncated" flag for the last completed search. */
@@ -304,12 +355,17 @@ export class BigFileViewerPanel {
   private readonly readyPromise: Promise<void>;
   private resolveReady!: () => void;
 
-  constructor(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig) {
+  constructor(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig, binary = false) {
     this.uri = uri;
     this.context = context;
     this.config = config;
+    this.binaryMode = binary;
+    this.bytesPerRow = config.binaryBytesPerRow;
     this.syntaxHighlight = config.syntaxHighlight !== false;
     this.wordWrap = config.wordWrap === true;
+    // Binary rows are fixed hex slices: wrap/horizontal-text concepts do not
+    // apply, and the webview keys its whole layout off wordWrap being false.
+    if (binary) this.wordWrap = false;
     this.wrapLines = Math.max(0, Math.min(100, Math.floor(config.wrapLines || 0)));
     this.configWordWrap = this.wordWrap;
     this.configWrapLines = this.wrapLines;
@@ -363,7 +419,9 @@ export class BigFileViewerPanel {
     if (this.disposed) return;
     this.disposed = true;
     this.searchGen++; // stop any in-flight search callbacks
-    panels.delete(this.uri.toString());
+    // A mode-switch replacement may already have registered a fresh panel for
+    // this uri — only remove ourselves (dispose can land after the swap).
+    if (panels.get(this.uri.toString()) === this) panels.delete(this.uri.toString());
     if (activePanel === this) {
       activePanel = undefined;
       void vscode.commands.executeCommand('setContext', 'viewbigfileViewerFocused', false);
@@ -400,6 +458,11 @@ export class BigFileViewerPanel {
       this.encoding = this.encodingSetting === 'auto'
         ? resolveAutoEncoding(this.headSample)
         : this.encodingSetting;
+      if (this.binaryMode) {
+        // Binary rows are byte-addressed (row = offset / bytesPerRow) — no
+        // line index, no scan; rows are served directly from the reader.
+        return true;
+      }
       this.indexer = new LineIndexer(this.reader, this.encoding, {
         bomLength: bomLengthFor(this.headSample, this.encoding),
       });
@@ -476,7 +539,7 @@ export class BigFileViewerPanel {
 
   private onMessage(e: unknown): void {
     if (this.disposed) return;
-    const m = e as WebviewToHostMsg | ReplaceOneMsg | ReplaceAllMsg;
+    const m = e as WebviewToHostMsg | ReplaceOneMsg | ReplaceAllMsg | BinaryWebviewToHostMsg;
     switch (m.type) {
       case 'ready':
         this.webviewReady = true;
@@ -491,6 +554,42 @@ export class BigFileViewerPanel {
             this.checkReady();
           })
           .catch(() => undefined); // reader swapped mid-save — next request refetches
+        break;
+      case 'reqRows':
+        void this.serveRows(m.firstRow, m.count)
+          .then((msg) => {
+            this.post(msg);
+            this.firstDataSent = true;
+            this.checkReady();
+          })
+          .catch(() => undefined);
+        break;
+      case 'selectionChanged':
+        // Session-memory selection (hexfile convention): pointer/keyboard
+        // state stays in the webview; the host only needs the range.
+        if (
+          Number.isFinite(m.anchor) && Number.isFinite(m.focus) &&
+          m.anchor >= 0 && m.focus >= 0 && m.anchor < 2 ** 53 && m.focus < 2 ** 53
+        ) {
+          this.hexSelection = { anchor: Math.floor(m.anchor), focus: Math.floor(m.focus) };
+        } else {
+          this.hexSelection = undefined;
+        }
+        break;
+      case 'copyRequest':
+        void this.copySelection(m.format === 'text' ? 'text' : 'hex');
+        break;
+      case 'cutRequest':
+        void this.cutSelection();
+        break;
+      case 'pasteRequest':
+        void this.pasteClipboard();
+        break;
+      case 'editByte':
+        this.handleEditByte(m.offset, m.value);
+        break;
+      case 'gotoOffsetRequest':
+        this.gotoBinaryOffset(m.offset);
         break;
       case 'reqLinesAtOffset':
         void this.serveLinesAtOffset(m.offset, m.count)
@@ -572,6 +671,16 @@ export class BigFileViewerPanel {
     }
   }
 
+  /** Binary-mode extras riding on the frozen init/reload/config messages. */
+  private binaryExtras(): { mode: 'text' | 'binary'; bytesPerRow: number } {
+    return { mode: this.binaryMode ? 'binary' : 'text', bytesPerRow: this.bytesPerRow };
+  }
+
+  /** Total hex rows for the current file size (binary mode's virtual "lines"). */
+  private totalBinaryRows(): number {
+    return totalRowsFor(this.reader?.size ?? 0, this.bytesPerRow);
+  }
+
   private initMsg(): InitMsg {
     return {
       type: 'init',
@@ -579,10 +688,10 @@ export class BigFileViewerPanel {
       encoding: this.encoding,
       encodingSetting: this.encodingSetting,
       encodingOptions: encodingOptions(this.S.auto),
-      totalLines: this.indexer.totalLines,
-      scanDone: this.indexer.scanDone,
+      totalLines: this.binaryMode ? this.totalBinaryRows() : this.indexer.totalLines,
+      scanDone: this.binaryMode ? true : this.indexer.scanDone,
       maxLineDisplayChars: Math.floor(this.config.maxLineDisplayChars),
-      maxLineBytes: this.indexer.maxLineBytes,
+      maxLineBytes: this.indexer?.maxLineBytes ?? 0,
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
@@ -592,7 +701,8 @@ export class BigFileViewerPanel {
       dirty: this.session.dirty,
       fontSize: this.userFontPx,
       strings: webviewStrings(this.S),
-    };
+      ...this.binaryExtras(),
+    } as InitMsg;
   }
 
   private reloadMsg(): ReloadMsg {
@@ -602,15 +712,16 @@ export class BigFileViewerPanel {
       encoding: this.encoding,
       encodingSetting: this.encodingSetting,
       encodingOptions: encodingOptions(this.S.auto),
-      totalLines: this.indexer.totalLines,
-      scanDone: this.indexer.scanDone,
-      maxLineBytes: this.indexer.maxLineBytes,
+      totalLines: this.binaryMode ? this.totalBinaryRows() : this.indexer.totalLines,
+      scanDone: this.binaryMode ? true : this.indexer.scanDone,
+      maxLineBytes: this.indexer?.maxLineBytes ?? 0,
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
       wordWrap: this.wordWrap,
       wrapLines: this.wrapLines,
-    };
+      ...this.binaryExtras(),
+    } as ReloadMsg;
   }
 
   private checkReady(): void {
@@ -661,6 +772,7 @@ export class BigFileViewerPanel {
 
   private async runSearch(needle: string, caseSensitive: boolean): Promise<void> {
     if (this.replaceBusy) return; // hit offsets are mutating — search after the replace settles
+    if (this.binaryMode) return this.runBinarySearch(needle); // byte-domain needle (T5b)
     this.lastSearch = { needle, caseSensitive };
     const hits = await this.searchCore(needle, caseSensitive, true);
     if (hits !== undefined) {
@@ -723,6 +835,22 @@ export class BigFileViewerPanel {
       if (idx < 0) idx = arr.length - 1; // wrap around
     }
     const h = arr[idx];
+    if (this.binaryMode) {
+      // Binary hits jump by row: no line index, no decoded mark — the byte
+      // offset itself drives both the scroll target and the hit highlight.
+      const msg: GotoOffsetMsg = {
+        type: 'gotoOffset',
+        offset: h.offset,
+        length: h.length,
+        index: idx,
+        total: arr.length,
+        line: rowOfByte(h.offset, this.bytesPerRow),
+        charStart: 0,
+        charEnd: 0,
+      };
+      this.post(msg);
+      return;
+    }
     let loc = { line: 0, charStart: 0, charEnd: 0 };
     try {
       loc = await this.locateHit(h);
@@ -1021,6 +1149,7 @@ export class BigFileViewerPanel {
 
   async handleSave(): Promise<SaveResult> {
     if (this.disposed) return { ok: false, error: 'panel disposed' };
+    if (this.binaryMode) return this.handleBinarySave();
     if (!this.editEnabled) {
       const r: SaveResult = { ok: false, error: this.S.editDisabled };
       this.post({ type: 'saveDone', ok: false, error: r.error });
@@ -1042,34 +1171,11 @@ export class BigFileViewerPanel {
       this.post({ type: 'saveDone', ok: false, error: r.error });
       return r;
     }
-    // Backup gate (T2): per setting, before any byte is written. A failed or
-    // declined backup aborts the save — the file stays exactly as it was.
-    if (this.config.saveBackup !== 'never') {
-      let doBackup = this.config.saveBackup === 'always';
-      if (this.config.saveBackup === 'ask') {
-        const pick = await vscode.window.showWarningMessage(
-          this.S.backupAskTitle,
-          this.S.backupAndSave,
-          this.S.saveWithoutBackup,
-          this.S.cancel,
-        );
-        if (pick === this.S.backupAndSave) doBackup = true;
-        else if (pick !== this.S.saveWithoutBackup) {
-          const r: SaveResult = { ok: false, error: this.S.cancel };
-          this.post({ type: 'saveDone', ok: false, error: r.error });
-          return r;
-        }
-      }
-      if (doBackup) {
-        try {
-          const target = backupTargetPath(this.uri.fsPath, fs.existsSync(`${this.uri.fsPath}.bak`), new Date());
-          await fs.promises.copyFile(this.uri.fsPath, target);
-        } catch (e) {
-          const r: SaveResult = { ok: false, error: this.S.backupFailed(String(e)) };
-          this.post({ type: 'saveDone', ok: false, error: r.error });
-          return r;
-        }
-      }
+    // Backup gate (T2): per setting, before any byte is written.
+    const gate = await this.runBackupGate();
+    if (gate) {
+      this.post({ type: 'saveDone', ok: false, error: gate.error });
+      return gate;
     }
     const patches = [...this.session.patches];
     const sameLength = patches.every((p) => p.deleteLength === p.insert.length);
@@ -1099,6 +1205,310 @@ export class BigFileViewerPanel {
     this.replaceLineDelta.clear();
     this.searchGen++; // in-flight search reads a stale fd — cancel it
     this.openFile(); // reopen: fresh size/mtime, fresh reader + index scan
+    if (this.disposed) return { ok: true };
+    this.post({ type: 'saveDone', ok: true });
+    this.post({ type: 'dirty', dirty: false });
+    this.post(this.reloadMsg());
+    return { ok: true };
+  }
+
+  /**
+   * Backup gate shared by the text and binary save paths (T2): per setting,
+   * before any byte is written. A failed or declined backup aborts the save —
+   * the file stays exactly as it was. Returns null to proceed, else the
+   * refusing result (the caller reports it to the webview).
+   */
+  private async runBackupGate(): Promise<{ ok: false; error: string } | null> {
+    if (this.config.saveBackup === 'never') return null;
+    let doBackup = this.config.saveBackup === 'always';
+    if (this.config.saveBackup === 'ask') {
+      const pick = await vscode.window.showWarningMessage(
+        this.S.backupAskTitle,
+        this.S.backupAndSave,
+        this.S.saveWithoutBackup,
+        this.S.cancel,
+      );
+      if (pick === this.S.backupAndSave) doBackup = true;
+      else if (pick !== this.S.saveWithoutBackup) return { ok: false, error: this.S.cancel };
+    }
+    if (!doBackup) return null;
+    try {
+      const target = backupTargetPath(this.uri.fsPath, fs.existsSync(`${this.uri.fsPath}.bak`), new Date());
+      await fs.promises.copyFile(this.uri.fsPath, target);
+    } catch (e) {
+      return { ok: false, error: this.S.backupFailed(String(e)) };
+    }
+    return null;
+  }
+
+  // ---- binary (hex) mode (T5b) ----
+
+  private binaryDirty(): boolean {
+    return this.hexEdits.editCount > 0;
+  }
+
+  /**
+   * Binary rows (port of the hex viewer's buildRows): ONE contiguous read of
+   * [start-8, end+8) — a multi-byte character straddling a row boundary must
+   * decode with its neighbouring bytes, or it degrades to U+FFFD; the context
+   * is decoded but clipped away so every row keeps exactly bytesPerRow slots.
+   * Pending overwrite edits win over the on-disk bytes, context included.
+   */
+  private async serveRows(firstRow: number, count: number): Promise<RowsMsg> {
+    const bpr = this.bytesPerRow;
+    const totalRows = this.totalBinaryRows();
+    const size = this.reader.size;
+    if (totalRows <= 0 || !Number.isFinite(firstRow)) {
+      return { type: 'rows', firstRow: 0, rows: [], totalRows, size };
+    }
+    const first = Math.max(0, Math.min(Math.floor(firstRow), totalRows - 1));
+    const n = Math.max(0, Math.min(Math.floor(count), totalRows - first));
+    if (n <= 0) {
+      return { type: 'rows', firstRow: first, rows: [], totalRows, size };
+    }
+    const start = first * bpr;
+    const end = Math.min(size, (first + n) * bpr);
+    const ctx = 8; // >= the longest encoded character (4 bytes) + slack
+    const readStart = Math.max(0, start - ctx);
+    const readEnd = Math.min(size, end + ctx);
+    const disk = await this.reader.read(readStart, readEnd - readStart);
+    const effective = Buffer.alloc(disk.length);
+    for (let i = 0; i < disk.length; i++) {
+      effective[i] = this.hexEdits.getByte(readStart + i, disk[i]);
+    }
+    const cells = decodeToByteCells(effective, this.encoding);
+    const rows: BinaryRowJson[] = [];
+    for (let r = first; r < first + n; r++) {
+      const offset = r * bpr;
+      const len = Math.min(bpr, size - offset);
+      const from = offset - readStart;
+      const bytes: number[] = new Array<number>(len);
+      const edited: number[] = [];
+      for (let i = 0; i < len; i++) {
+        bytes[i] = effective[from + i];
+        if (this.hexEdits.isModified(offset + i)) edited.push(i);
+      }
+      rows.push({ offset, bytes, edited, text: cells.slice(from, from + len) });
+    }
+    return { type: 'rows', firstRow: first, rows, totalRows, size };
+  }
+
+  /**
+   * Binary search: the input is tried as a hex byte string first ("DE AD",
+   * "0xdead…"), else encoded with the panel encoding; a needle the encoding
+   * cannot represent refuses with a toast. The Buffer needle drives
+   * searcherBytes over readDirect (a scan never pollutes the viewport LRU).
+   */
+  private async runBinarySearch(input: string): Promise<void> {
+    if (this.disposed || this.replaceBusy) return;
+    const needle = this.binaryNeedleOf(input);
+    if (needle === undefined) {
+      this.post({ type: 'toast', text: this.S.binarySearchUnsupported(this.encoding), kind: 'warn' });
+      this.post({ type: 'searchDone', hits: [], truncated: false });
+      return;
+    }
+    if (needle.length === 0) {
+      this.post({ type: 'searchDone', hits: [], truncated: false });
+      return;
+    }
+    const gen = ++this.searchGen;
+    const hits: SearchHit[] = [];
+    try {
+      await searchBytes(this.reader, needle, {
+        onHit: (offset, length) => hits.push({ offset, length }),
+        shouldStop: () => this.disposed || gen !== this.searchGen || hits.length >= MAX_HITS,
+        onProgress: (bytesDone, totalBytes) => {
+          if (gen === this.searchGen) this.post({ type: 'searchProgress', bytesDone, totalBytes });
+        },
+      });
+    } catch (e) {
+      if (gen === this.searchGen && !this.disposed) {
+        void vscode.window.showErrorMessage(this.S.searchFailed(String(e)));
+      }
+      return;
+    }
+    if (gen !== this.searchGen) return; // superseded by a newer search/save
+    this.hitsTruncated = hits.length >= MAX_HITS;
+    this.hits = hits;
+    this.post({ type: 'searchDone', hits, truncated: this.hitsTruncated });
+  }
+
+  /** Hex string first ("de ad" → bytes), else the panel encoding; undefined
+   * when neither representation exists (empty text → empty buffer). */
+  private binaryNeedleOf(text: string): Buffer | undefined {
+    const hex = parseHexInput(text);
+    if (hex !== null) return hex;
+    const encoded = encodeText(text, this.encoding);
+    return encoded.lossy ? undefined : encoded.buf;
+  }
+
+  /** 0-based goto (binary Ctrl+G): byte offset → hex row scroll target. */
+  private gotoBinaryOffset(offset: number): void {
+    if (this.disposed || !Number.isFinite(offset) || offset < 0) return;
+    const totalRows = Math.max(1, this.totalBinaryRows());
+    const row = Math.min(rowOfByte(Math.floor(offset), this.bytesPerRow), totalRows - 1);
+    this.post({ type: 'gotoLine', line: row });
+  }
+
+  private setPendingByte(offset: number, value: number): void {
+    if (!Number.isInteger(offset) || offset < 0 || offset >= this.reader.size) return;
+    if (!Number.isInteger(value) || value < 0 || value > 0xff) return;
+    this.hexEdits.setByte(offset, value);
+  }
+
+  /** Webview keystroke (hex nibble / ascii char): store + report dirty. The
+   * webview already applied the byte optimistically — no repaint needed. */
+  private handleEditByte(offset: number, value: number): void {
+    if (this.disposed || !this.editEnabled) return;
+    this.setPendingByte(offset, value);
+    this.post({ type: 'dirty', dirty: true });
+  }
+
+  // ---- binary clipboard (T5b) ----
+
+  /** Copy the selection as hex ("DE AD") or decoded text; empty → noSelection. */
+  private async copySelection(format: 'hex' | 'text'): Promise<string> {
+    const text = await this.selectionText(format);
+    if (text.length > 0) {
+      await vscode.env.clipboard.writeText(text);
+    } else {
+      this.post({ type: 'toast', text: this.S.noSelection, kind: 'warn' });
+    }
+    return text;
+  }
+
+  /** Selection bytes with pending edits overlaid; undefined when empty. */
+  private async selectionBuffer(): Promise<Buffer | undefined> {
+    const sel = this.hexSelection;
+    if (!sel || this.reader.size === 0) return undefined;
+    const lo = Math.max(0, Math.min(sel.anchor, sel.focus));
+    const hi = Math.min(this.reader.size - 1, Math.max(sel.anchor, sel.focus));
+    if (hi < lo) return undefined;
+    const disk = await this.reader.read(lo, hi - lo + 1);
+    const out = Buffer.alloc(disk.length);
+    for (let i = 0; i < disk.length; i++) out[i] = this.hexEdits.getByte(lo + i, disk[i]);
+    return out;
+  }
+
+  private async selectionText(format: 'hex' | 'text'): Promise<string> {
+    const buf = await this.selectionBuffer();
+    if (buf === undefined || buf.length === 0) return '';
+    return format === 'hex' ? bytesToHex(buf, ' ') : decodeTextDisplay(buf, this.encoding);
+  }
+
+  /**
+   * Cut = copy the selection as hex, then overwrite the selected bytes with
+   * 0x00 (overwrite-only semantics: never changes the file length). Hard-
+   * gated on edit mode; the selection is kept so the user can see the result.
+   */
+  private async cutSelection(): Promise<boolean> {
+    if (this.disposed) return false;
+    if (!this.editEnabled) {
+      this.post({ type: 'toast', text: this.S.editDisabled, kind: 'warn' });
+      return false;
+    }
+    const sel = this.hexSelection;
+    if (sel === undefined || this.reader.size === 0) {
+      this.post({ type: 'toast', text: this.S.noSelection, kind: 'warn' });
+      return false;
+    }
+    const lo = Math.max(0, Math.min(sel.anchor, sel.focus));
+    const hi = Math.min(this.reader.size - 1, Math.max(sel.anchor, sel.focus));
+    const buf = await this.selectionBuffer();
+    if (buf === undefined || buf.length === 0) {
+      this.post({ type: 'toast', text: this.S.noSelection, kind: 'warn' });
+      return false;
+    }
+    await vscode.env.clipboard.writeText(bytesToHex(buf, ' '));
+    for (let offset = lo; offset <= hi; offset++) this.setPendingByte(offset, 0x00);
+    this.post({ type: 'dirty', dirty: true });
+    this.post({ type: 'bytesEdited', from: lo, to: hi });
+    this.post({ type: 'toast', text: this.S.cutDoneFmt(hi - lo + 1), kind: 'info' });
+    return true;
+  }
+
+  /**
+   * Paste at the selection start (no selection → offset 0). The clipboard is
+   * tried as a strict hex byte string first, otherwise it is encoded with the
+   * panel encoding; a payload that would cross EOF is refused.
+   */
+  private async pasteClipboard(clipboardText?: string): Promise<boolean> {
+    if (this.disposed) return false;
+    if (!this.editEnabled) {
+      this.post({ type: 'toast', text: this.S.editDisabled, kind: 'warn' });
+      return false;
+    }
+    const raw = clipboardText ?? (await vscode.env.clipboard.readText());
+    if (raw.length === 0) {
+      this.post({ type: 'toast', text: this.S.pasteEmpty, kind: 'warn' });
+      return false;
+    }
+    const payload = this.binaryNeedleOf(raw);
+    if (payload === undefined || payload.length === 0) {
+      this.post({
+        type: 'toast',
+        text: payload === undefined ? this.S.pasteUnsupportedFmt(this.encoding) : this.S.pasteEmpty,
+        kind: payload === undefined ? 'error' : 'warn',
+      });
+      return false;
+    }
+    const sel = this.hexSelection;
+    const target = sel === undefined ? 0 : Math.max(0, Math.min(sel.anchor, sel.focus));
+    if (target + payload.length > this.reader.size) {
+      this.post({
+        type: 'toast',
+        text: this.S.pasteTooLong(payload.length, this.reader.size - target),
+        kind: 'error',
+      });
+      return false;
+    }
+    for (let i = 0; i < payload.length; i++) this.setPendingByte(target + i, payload[i]);
+    this.hexSelection = { anchor: target, focus: target + payload.length - 1 };
+    this.post({ type: 'selectionSet', anchor: target, focus: target + payload.length - 1 });
+    this.post({ type: 'bytesEdited', from: target, to: target + payload.length - 1 });
+    this.post({ type: 'dirty', dirty: true });
+    this.post({ type: 'toast', text: this.S.pasteDoneFmt(payload.length), kind: 'info' });
+    return true;
+  }
+
+  /**
+   * Binary save: HexEditorState patches are always same-length overwrites, so
+   * only the in-place writer applies. Same guards as the text path: edit
+   * mode, the on-disk guard, the T2 backup gate. openFile() rebuilds the
+   * reader (dropping its possibly stale LRU) and the size/mtime baseline.
+   */
+  private async handleBinarySave(): Promise<SaveResult> {
+    if (!this.editEnabled) {
+      const r: SaveResult = { ok: false, error: this.S.editDisabled };
+      this.post({ type: 'saveDone', ok: false, error: r.error });
+      return r;
+    }
+    if (this.hexEdits.editCount === 0) {
+      this.post({ type: 'saveDone', ok: true });
+      return { ok: true };
+    }
+    // red line #4: refuse to write when the file changed on disk since open
+    if (!(await fileUnchanged(this.uri.fsPath, this.openedSize, this.openedMtimeMs))) {
+      const r: SaveResult = { ok: false, error: this.S.fileChangedOnDisk };
+      this.post({ type: 'saveDone', ok: false, error: r.error });
+      return r;
+    }
+    const gate = await this.runBackupGate();
+    if (gate) {
+      this.post({ type: 'saveDone', ok: false, error: gate.error });
+      return gate;
+    }
+    try {
+      await applyPatchesInPlace(this.uri.fsPath, this.hexEdits.toPatches());
+    } catch (e) {
+      this.openFile();
+      const r: SaveResult = { ok: false, error: String(e) };
+      this.post({ type: 'saveDone', ok: false, error: r.error });
+      return r;
+    }
+    this.hexEdits.clear();
+    this.searchGen++; // in-flight binary searches read a stale fd — cancel
+    this.openFile(); // fresh reader + fresh size/mtime
     if (this.disposed) return { ok: true };
     this.post({ type: 'saveDone', ok: true });
     this.post({ type: 'dirty', dirty: false });
@@ -1168,12 +1578,15 @@ export class BigFileViewerPanel {
     const nextWrapLines = Math.max(0, Math.min(100, Math.floor(cfg.wrapLines || 0)));
     if (nextWrap !== this.configWordWrap) {
       this.configWordWrap = nextWrap;
-      this.wordWrap = nextWrap;
+      if (!this.binaryMode) this.wordWrap = nextWrap; // binary rows never wrap
     }
     if (nextWrapLines !== this.configWrapLines) {
       this.configWrapLines = nextWrapLines;
       this.wrapLines = nextWrapLines;
     }
+    // Binary column count (8|16|32): changing it re-grids every row, so it
+    // rides the config message and the webview resets its row cache.
+    this.bytesPerRow = cfg.binaryBytesPerRow;
     // A settings-level encoding change is an explicit user action: apply it to
     // open panels (no startup snapshots). A dropdown choice is left alone when
     // only unrelated settings change because configEncoding is unchanged.
@@ -1190,6 +1603,7 @@ export class BigFileViewerPanel {
       language: this.language,
       wordWrap: this.wordWrap,
       wrapLines: this.wrapLines,
+      ...this.binaryExtras(),
     });
   }
 
@@ -1206,11 +1620,13 @@ export class BigFileViewerPanel {
       language: this.language,
       wordWrap: this.wordWrap,
       wrapLines: this.wrapLines,
+      ...this.binaryExtras(),
     });
   }
 
   /** Toolbar word-wrap toggle (session-only; the setting seeds new panels). */
   setWordWrap(enabled: boolean): void {
+    if (this.binaryMode) return; // binary rows never wrap (button is hidden)
     this.wordWrap = enabled;
     this.post({
       type: 'config',
@@ -1220,6 +1636,7 @@ export class BigFileViewerPanel {
       language: this.language,
       wordWrap: this.wordWrap,
       wrapLines: this.wrapLines,
+      ...this.binaryExtras(),
     });
   }
 
@@ -1233,6 +1650,17 @@ export class BigFileViewerPanel {
     if (this.disposed) return;
     const next = parseEncodingSetting(setting);
     if (next === this.encodingSetting) return;
+    if (this.binaryMode) {
+      // Binary edits are raw byte overwrites — an encoding switch only changes
+      // the ascii column / text-copy decoding, never patch offsets. No line
+      // index exists, so there is nothing to rebuild; the webview reload
+      // drops its row cache and re-fetches with the new decoder.
+      this.encodingSetting = next;
+      this.encoding = next === 'auto' ? resolveAutoEncoding(this.headSample) : next;
+      this.searchGen++;
+      this.post(this.reloadMsg());
+      return;
+    }
     if (this.session.dirty) {
       void vscode.window.showWarningMessage(this.S.encodingSwitchDirty);
       this.post({ type: 'toast', text: this.S.encodingSwitchDirty, kind: 'warn' });
@@ -1278,9 +1706,9 @@ export class BigFileViewerPanel {
     return {
       size: this.reader?.size ?? 0,
       encoding: this.encoding,
-      totalLines: this.indexer?.totalLines ?? 0,
-      scanDone: this.indexer?.scanDone ?? false,
-      dirty: this.session.dirty,
+      totalLines: this.binaryMode ? this.totalBinaryRows() : (this.indexer?.totalLines ?? 0),
+      scanDone: this.binaryMode ? true : (this.indexer?.scanDone ?? false),
+      dirty: this.binaryMode ? this.binaryDirty() : this.session.dirty,
       editEnabled: this.editEnabled,
       hits: this.hits.length,
     };
@@ -1291,6 +1719,10 @@ export class BigFileViewerPanel {
   }
 
   async searchForTest(needle: string, caseSensitive: boolean): Promise<SearchHit[]> {
+    if (this.binaryMode) {
+      await this.runBinarySearch(needle); // hex-string / encoded-text needle
+      return this.hits;
+    }
     const hits = await this.searchCore(needle, caseSensitive, false);
     return hits ?? [];
   }
@@ -1332,6 +1764,38 @@ export class BigFileViewerPanel {
 
   getFontSizeForTest(): number {
     return this.userFontPx;
+  }
+
+  // ---- binary (hex) mode test surface (T5b) ----
+
+  isBinaryMode(): boolean {
+    return this.binaryMode;
+  }
+
+  bytesPerRowForTest(): number {
+    return this.bytesPerRow;
+  }
+
+  getRowsForTest(firstRow: number, count: number): Promise<RowsMsg> {
+    return this.serveRows(firstRow, count);
+  }
+
+  setSelectionForTest(anchor: number, focus: number): void {
+    this.hexSelection = { anchor, focus };
+  }
+
+  /** Selection as "DE AD BE EF" (uppercase, space-separated) — no clipboard. */
+  copyHexForTest(): Promise<string> {
+    return this.selectionText('hex');
+  }
+
+  /** Selection decoded with the panel encoding — no clipboard. */
+  copyTextForTest(): Promise<string> {
+    return this.selectionText('text');
+  }
+
+  editByteForTest(offset: number, value: number): void {
+    this.setPendingByte(offset, value);
   }
 }
 

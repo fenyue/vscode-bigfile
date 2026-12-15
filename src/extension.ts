@@ -13,6 +13,11 @@ function parseSaveBackup(v: unknown): 'ask' | 'always' | 'never' {
   return v === 'always' || v === 'never' ? v : 'ask';
 }
 
+/** Fail-closed binary.bytesPerRow parsing: only 8/16/32 are legal, else 16. */
+function parseBytesPerRow(v: unknown): number {
+  return v === 8 || v === 16 || v === 32 ? v : 16;
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const S = loadStrings(vscode.env.language);
 
@@ -26,18 +31,19 @@ export function activate(context: vscode.ExtensionContext): void {
       wordWrap: cfg.get<boolean>('wordWrap', true) !== false,
       wrapLines: Math.max(0, Math.min(100, Math.floor(Number(cfg.get('wrapLines', 0)) || 0))),
       saveBackup: parseSaveBackup(cfg.get('saveBackup', 'ask')),
+      binaryBytesPerRow: parseBytesPerRow(cfg.get('binary.bytesPerRow', 16)),
     };
   };
   let config = readConfig();
 
-  const openFromUri = (uri: vscode.Uri | undefined): unknown => {
+  const openFromUri = (uri: vscode.Uri | undefined, binary = false): unknown => {
     const target = uri && uri.scheme === 'file' ? uri : vscode.window.activeTextEditor?.document.uri;
     if (!target || target.scheme !== 'file') {
       void vscode.window.showErrorMessage(S.noFile);
       return undefined;
     }
     try {
-      return createOrShow(target, context, config);
+      return createOrShow(target, context, config, binary);
     } catch (e) {
       void vscode.window.showErrorMessage(S.openFailed(String(e)));
       return undefined;
@@ -46,6 +52,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('viewbigfile.openFile', (uri?: vscode.Uri) => openFromUri(uri)),
+    vscode.commands.registerCommand('viewbigfile.openAsBinary', (uri?: vscode.Uri) => openFromUri(uri, true)),
     vscode.commands.registerCommand('viewbigfile.toggleEdit', () => {
       void activeViewerPanel()?.toggleEdit();
     }),

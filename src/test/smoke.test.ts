@@ -139,6 +139,7 @@ const ext = require('../extension.js') as {
 
 const COMMAND_IDS = [
   'viewbigfile.openFile',
+  'viewbigfile.openAsBinary',
   'viewbigfile.toggleEdit',
   'viewbigfile.save',
   'viewbigfile.search',
@@ -163,7 +164,7 @@ const mkCtx = (): {
   },
 });
 
-test('activate registers all 10 viewbigfile commands and subscribes to document opens', () => {
+test('activate registers all 11 viewbigfile commands and subscribes to document opens', () => {
   ext.activate(mkCtx());
   const calls = stub.__calls as { commands: string[]; docOpenHandler?: (doc: { uri: { scheme: string; fsPath: string } }) => void };
   const unique = [...new Set(calls.commands)];

@@ -2,11 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_FONT_PX,
+  HEX_MIN_UNIT_ROW_H,
   MAX_FONT_PX,
   MIN_FONT_PX,
   WHEEL_THRESHOLD,
   accumulateWheel,
   clampFontPx,
+  hexUnitRowHeight,
   nextFontPx,
   normalizeWheelDelta,
   unitRowHeight,
@@ -85,4 +87,14 @@ test('accumulateWheel: wheel-down (positive deltaY) steps -1, custom threshold h
   const r3 = accumulateWheel(r2.accum, 10, 20);
   assert.equal(r3.step, -1);
   assert.equal(accumulateWheel(Number.NaN, Number.NaN).step, 0);
+});
+
+test('hexUnitRowHeight: 20/12 grid independent of the text 18/10 grid', () => {
+  assert.equal(hexUnitRowHeight(DEFAULT_FONT_PX), 20, '20 px at the 13 px baseline');
+  assert.equal(hexUnitRowHeight(8), HEX_MIN_UNIT_ROW_H, 'smallest legal font clamps at 12 px');
+  assert.equal(hexUnitRowHeight(26), 40, 'scales linearly with the font');
+  // same font size must never produce the text row height — the two layouts
+  // must stay decoupled (binary/text zoom constants are separate systems)
+  assert.notEqual(hexUnitRowHeight(13), unitRowHeight(13));
+  assert.equal(hexUnitRowHeight(Number.NaN), 20, 'invalid input falls back to the baseline');
 });

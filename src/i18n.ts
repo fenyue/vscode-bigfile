@@ -42,6 +42,28 @@ export interface BigFileStrings extends WebviewStrings {
   readonly replace: string;
   readonly replaceAll: string;
   readonly replacePlaceholder: string;
+  // binary (hex) mode (T5b)
+  /** Status-bar mode badge for binary views. */
+  readonly binaryLabel: string;
+  /** Find dialog placeholder: hex byte string or plain text. */
+  readonly hexSearchPlaceholder: string;
+  /** Go-to dialog title/placeholder in binary mode (offset, not line). */
+  readonly gotoOffsetTitle: string;
+  /** Binary edit hint (nibble / ascii overwrite + clipboard keys). */
+  readonly editHintBinary: string;
+  readonly noSelection: string;
+  readonly pasteEmpty: string;
+  readonly selectAllWarnBinary: string;
+  /** Status bar row count: "{n} rows". */
+  readonly rowsFmt: string;
+  cutDoneFmt(n: number): string;
+  pasteDoneFmt(n: number): string;
+  /** Refused paste: `need` bytes wanted, `avail` left until EOF at the target. */
+  pasteTooLong(need: number, avail: number): string;
+  /** Search needle can be neither parsed as hex nor encoded with the panel encoding. */
+  binarySearchUnsupported(enc: string): string;
+  /** Clipboard content cannot be encoded with the panel encoding (paste). */
+  pasteUnsupportedFmt(enc: string): string;
 }
 
 const en: BigFileStrings = {
@@ -106,6 +128,21 @@ const en: BigFileStrings = {
   auto: 'Auto',
   wrap: 'Wrap',
   selectAllWarn: 'Virtualized view: Ctrl+A selects rendered lines only',
+  // binary (hex) mode
+  binaryLabel: 'HEX',
+  hexSearchPlaceholder: 'Hex bytes (e.g. DE AD) or text…',
+  gotoOffsetTitle: 'Go to offset',
+  editHintBinary:
+    'Click a byte, then type hex digits (hex zone) or printable characters (ASCII zone) to overwrite bytes. Ctrl+C/X/V act on the selection.',
+  noSelection: 'No bytes selected',
+  pasteEmpty: 'Clipboard is empty',
+  selectAllWarnBinary: 'Virtualized view: Ctrl+A selects rendered bytes only',
+  rowsFmt: '{n} rows',
+  cutDoneFmt: (n) => `Cut ${n} byte(s) (overwritten with 0x00)`,
+  pasteDoneFmt: (n) => `Pasted ${n} byte(s)`,
+  pasteTooLong: (need, avail) => `Paste of ${need} byte(s) crosses EOF (${avail} available at the target)`,
+  binarySearchUnsupported: (enc) => `This needle cannot be encoded as ${enc}`,
+  pasteUnsupportedFmt: (enc) => `The clipboard content cannot be encoded as ${enc}`,
 };
 
 const zh: BigFileStrings = {
@@ -170,6 +207,21 @@ const zh: BigFileStrings = {
   auto: '自动',
   wrap: '自动换行',
   selectAllWarn: '大文件模式：Ctrl+A 只能选中已渲染的可见行',
+  // 十六进制模式
+  binaryLabel: 'HEX',
+  hexSearchPlaceholder: '十六进制字节串（如 DE AD）或文本…',
+  gotoOffsetTitle: '跳转到偏移',
+  editHintBinary:
+    '点击字节后，在十六进制区输入 hex 位（0-9a-f）或在 ASCII 区输入可见字符即可覆写字节；Ctrl+C/X/V 作用于选区。',
+  noSelection: '未选中任何字节',
+  pasteEmpty: '剪贴板为空',
+  selectAllWarnBinary: '大文件模式：Ctrl+A 只能选中已渲染的可见字节',
+  rowsFmt: '{n} 行',
+  cutDoneFmt: (n) => `已剪切 ${n} 字节（覆写为 0x00）`,
+  pasteDoneFmt: (n) => `已粘贴 ${n} 字节`,
+  pasteTooLong: (need, avail) => `粘贴 ${need} 字节超出文件尾（目标处仅剩 ${avail} 字节）`,
+  binarySearchUnsupported: (enc) => `当前编码（${enc}）无法表示该搜索内容`,
+  pasteUnsupportedFmt: (enc) => `剪贴板内容无法以当前编码（${enc}）编码`,
 };
 
 export function loadStrings(language: string): BigFileStrings {
@@ -178,12 +230,25 @@ export function loadStrings(language: string): BigFileStrings {
 
 /**
  * The plain-string subset safe to send through postMessage. The replace-dialog
- * labels (T2) ride along as extra properties: protocol.ts is frozen, so the
- * webview reads them through a local intersection type instead.
+ * labels (T2) and the binary-mode labels (T5b) ride along as extra properties:
+ * protocol.ts is frozen, so the webview reads them through a local
+ * intersection type instead.
  */
 export function webviewStrings(
   s: BigFileStrings,
-): WebviewStrings & { readonly replace: string; readonly replaceAll: string; readonly replacePlaceholder: string } {
+): WebviewStrings & {
+  readonly replace: string;
+  readonly replaceAll: string;
+  readonly replacePlaceholder: string;
+  readonly binaryLabel: string;
+  readonly hexSearchPlaceholder: string;
+  readonly gotoOffsetTitle: string;
+  readonly editHintBinary: string;
+  readonly noSelection: string;
+  readonly pasteEmpty: string;
+  readonly selectAllWarnBinary: string;
+  readonly rowsFmt: string;
+} {
   return {
     search: s.search,
     replace: s.replace,
@@ -216,5 +281,13 @@ export function webviewStrings(
     auto: s.auto,
     wrap: s.wrap,
     selectAllWarn: s.selectAllWarn,
+    binaryLabel: s.binaryLabel,
+    hexSearchPlaceholder: s.hexSearchPlaceholder,
+    gotoOffsetTitle: s.gotoOffsetTitle,
+    editHintBinary: s.editHintBinary,
+    noSelection: s.noSelection,
+    pasteEmpty: s.pasteEmpty,
+    selectAllWarnBinary: s.selectAllWarnBinary,
+    rowsFmt: s.rowsFmt,
   };
 }
