@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  decodeTextDisplay,
   decodeTextRaw,
+  decodeToByteCells,
   encodeText,
   encodingOptions,
   isUtf16,
@@ -127,4 +129,72 @@ test('encodingOptions: every id present, auto first, labels usable', () => {
   assert.equal(new Set(opts.map((o) => o.id)).size, opts.length, 'ids are unique');
   for (const o of opts) assert.ok(o.label.length > 0, `label for ${o.id}`);
   JSON.stringify(opts); // must be postMessage-serializable
+});
+
+// ---- hex binary-mode byte cells (decodeToByteCells / decodeTextDisplay) ----
+
+test('decodeToByteCells: GBK puts each character on its first byte cell', () => {
+  assert.deepEqual(decodeToByteCells(GBK_ZHONGWEN, 'gbk'), ['中', '', '文', '']);
+});
+
+test('decodeToByteCells: utf8 multi-byte straddling a row boundary stays intact', () => {
+  const buf = Buffer.alloc(32, 0x41); // 'A' run
+  Buffer.from('你', 'utf8').copy(buf, 15); // occupies 15,16,17
+  const cells = decodeToByteCells(buf, 'utf8');
+  assert.equal(cells[14], 'A');
+  assert.equal(cells[15], '你', 'character sits on its first byte');
+  assert.equal(cells[16], '');
+  assert.equal(cells[17], '');
+  assert.equal(cells.slice(0, 16).filter((c) => c !== '').length, 16, 'row 0 is fully populated');
+});
+
+test('decodeToByteCells: utf8 BOM bytes yield empty cells, content unshifted', () => {
+  const buf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('A')]);
+  assert.deepEqual(decodeToByteCells(buf, 'utf8'), ['', '', '', 'A']);
+});
+
+test('decodeToByteCells: utf16le BOM, ASCII and a surrogate pair land on first byte cells', () => {
+  const ascii = Buffer.from('\ufeffHi', 'utf16le'); // BOM + "Hi"
+  const cells = decodeToByteCells(ascii, 'utf16le');
+  assert.equal(cells[0], '');
+  assert.equal(cells[1], '');
+  assert.equal(cells[2], 'H');
+  assert.equal(cells[3], '');
+  assert.equal(cells[4], 'i');
+
+  const emoji = Buffer.from('\ufeff\u{1F600}', 'utf16le'); // BOM + 😀
+  const ecells = decodeToByteCells(emoji, 'utf16le');
+  assert.equal(ecells[2], '\u{1F600}', 'whole surrogate pair in one cell');
+  assert.equal(ecells[2].length, 2, 'kept as two code units');
+  for (const i of [3, 4, 5]) assert.equal(ecells[i], '', `byte ${i} is a continuation`);
+});
+
+test('decodeToByteCells: ASCII high bytes dot out, Latin-1 stays byte-true', () => {
+  assert.deepEqual(decodeToByteCells(Buffer.from([0x41, 0x80, 0xe9]), 'ascii'), ['A', '.', '.']);
+  // 0x80 is U+0080 (C1 → dot) in Latin-1 but € in windows-1252 — proves the split
+  assert.deepEqual(decodeToByteCells(Buffer.from([0x41, 0x80, 0xe9]), 'iso-8859-1'), ['A', '.', 'é']);
+  assert.deepEqual(decodeToByteCells(Buffer.from([0x80]), 'windows-1252'), ['€']);
+});
+
+test('decodeToByteCells: auto resolves control-heavy bytes through windows-1252', () => {
+  const buf = Buffer.from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+  assert.deepEqual(decodeToByteCells(buf, 'auto'), new Array<string>(8).fill('.'));
+});
+
+test('decodeToByteCells: utf8 text keeps printable bytes, a tab cell renders as a dot', () => {
+  assert.deepEqual(decodeToByteCells(Buffer.from('a\tb', 'utf8'), 'utf8'), ['a', '.', 'b']);
+});
+
+test('decodeTextDisplay: control characters become dots, printables stay', () => {
+  assert.equal(
+    decodeTextDisplay(Buffer.from([0x00, 0x1f, 0x20, 0x7e, 0x7f]), 'windows-1252'),
+    '.. ~.',
+  );
+  assert.equal(decodeTextDisplay(Buffer.from('中文', 'utf8'), 'utf8'), '中文');
+});
+
+test('decodeTextDisplay: ASCII high bytes dot out; utf16le BOM is stripped', () => {
+  assert.equal(decodeTextDisplay(Buffer.from([0x41, 0x80]), 'ascii'), 'A.');
+  assert.equal(decodeTextDisplay(Buffer.from([0x41, 0x80]), 'iso-8859-1'), 'A.', 'U+0080 is a C1 control → dot');
+  assert.equal(decodeTextDisplay(Buffer.from('\ufeffHi', 'utf16le'), 'utf16le'), 'Hi');
 });

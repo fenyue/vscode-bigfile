@@ -283,3 +283,126 @@ export function encodeText(text: string, id: TextEncoding): EncodeResult {
       return encodeSingleByte(text, (cp) => (cp < 0x80 ? cp : undefined));
   }
 }
+
+// ---- hex binary-mode byte cells (ported from the hex viewer) ----
+//
+// One display cell per FILE BYTE for the binary view's text column. The
+// per-byte display semantics intentionally follow the hex viewer, NOT the
+// text path above: ASCII high bytes become '.', Latin-1 is an identity byte
+// mapping, control code points collapse to '.'.
+
+/** C1 controls are as unprintable as C0 controls for display purposes. */
+function isUnprintable(cp: number): boolean {
+  return cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f) || cp === 0xfffd;
+}
+
+function renderCell(chunk: string): string {
+  // A streaming decoder emits one completed CHARACTER per step, which is two
+  // code units for a surrogate pair (emoji in UTF-16 / 4-byte utf8). Never
+  // rebuild it from a single code point — that would split the pair.
+  for (const ch of chunk) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (isUnprintable(cp)) return '.';
+  }
+  return chunk;
+}
+
+/**
+ * Length of a byte-order mark that belongs to `id` (0 when absent). TextDecoder
+ * consumes a leading BOM silently, so the cell loop must start counting AFTER
+ * it — otherwise every cell of a BOM-prefixed file shifts by the BOM length.
+ */
+function bomLength(buf: Buffer, id: TextEncoding): number {
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return id === 'utf8' ? 3 : 0;
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return id === 'utf16le' ? 2 : 0;
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return id === 'utf16be' ? 2 : 0;
+  return 0;
+}
+
+/**
+ * One display cell per byte: the character sits on the byte that COMPLETES it
+ * (its first byte for well-formed input) and the remaining bytes of that
+ * character get ''. Delegates all stateful work to a streaming TextDecoder,
+ * so multi-byte characters that straddle a row boundary stay intact as long
+ * as the caller decodes a contiguous span (the panel adds 8 bytes of context).
+ */
+export function decodeToByteCells(buf: Buffer, id: EncodingSetting): string[] {
+  const cells: string[] = new Array<string>(buf.length).fill('');
+  if (buf.length === 0) return cells;
+  const resolved = id === 'auto' ? resolveAutoEncoding(buf) : id;
+
+  if (resolved === 'ascii' || resolved === 'iso-8859-1') {
+    for (let i = 0; i < buf.length; i++) {
+      const ch = resolved === 'ascii'
+        ? (buf[i] < 0x80 ? String.fromCharCode(buf[i]) : '')
+        : String.fromCharCode(buf[i]);
+      cells[i] = ch === '' ? '.' : renderCell(ch);
+    }
+    return cells;
+  }
+
+  // Fresh decoder per call: the streaming state must start at byte 0.
+  const decoder = new TextDecoder(textDecoderLabel(resolved), { fatal: false });
+  let runStart = bomLength(buf, resolved);
+  for (let i = 0; i < buf.length; i++) {
+    const out = decoder.decode(buf.subarray(i, i + 1), { stream: true });
+    if (out.length > 0) {
+      cells[runStart] = renderCell(out);
+      runStart = i + 1;
+    }
+  }
+  const tail = decoder.decode();
+  if (tail.length > 0) cells[runStart] = renderCell(tail);
+  return cells;
+}
+
+/**
+ * Raw decode with the hex viewer's byte-level semantics for the binary view's
+ * content copy. ASCII maps high bytes to '.' (they are not text in an ASCII
+ * file) and Latin-1 is a straight byte → U+00xx mapping (WHATWG TextDecoder
+ * would silently apply windows-1252 instead — 0x80..0x9F differ). Every other
+ * id decodes through TextDecoder exactly like the hex viewer (BOM stripped,
+ * invalid sequences → U+FFFD) — deliberately NOT via decodeTextRaw, whose
+ * ASCII mapping keeps high bytes visible for the text viewer.
+ */
+const hexDecoders = new Map<string, TextDecoder>();
+
+function hexDecoder(id: TextEncoding): TextDecoder {
+  const label = textDecoderLabel(id);
+  let d = hexDecoders.get(label);
+  if (d === undefined) {
+    d = new TextDecoder(label, { fatal: false });
+    hexDecoders.set(label, d);
+  }
+  return d;
+}
+
+function decodeRawForHex(buf: Buffer, id: EncodingSetting): string {
+  const resolved = id === 'auto' ? resolveAutoEncoding(buf) : id;
+  if (resolved === 'ascii') {
+    let out = '';
+    for (let i = 0; i < buf.length; i++) {
+      out += buf[i] < 0x80 ? String.fromCharCode(buf[i]) : '.';
+    }
+    return out;
+  }
+  if (resolved === 'iso-8859-1') {
+    let out = '';
+    for (let i = 0; i < buf.length; i++) out += String.fromCharCode(buf[i]);
+    return out;
+  }
+  return hexDecoder(resolved).decode(buf);
+}
+
+/** Decode for clipboard/display: unprintable code points become '.' (HxD). */
+export function decodeTextDisplay(buf: Buffer, id: EncodingSetting): string {
+  const raw = decodeRawForHex(buf, id);
+  let out = '';
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0) ?? 0;
+    out += isUnprintable(cp) ? '.' : ch;
+  }
+  return out;
+}
