@@ -49,9 +49,14 @@ type WebviewStringsEx = WebviewStrings & {
 };
 
 const ROW_H = 18;
-const OVERSCAN = 10;
+/** Overscan margin in pixels — converted to rows against the current row
+ * height, so wrap mode's tall rows shrink the margin instead of overshooting. */
+const OVERSCAN_PX = 300;
 const SPACER_MAX = 1 << 20;
 const CACHE_LIMIT = 8000;
+/** Progressive-eviction hysteresis: evict above 3/4 of CACHE_LIMIT, stop at 1/2. */
+const CACHE_EVICT_HI = Math.floor((CACHE_LIMIT * 3) / 4);
+const CACHE_EVICT_LO = Math.floor(CACHE_LIMIT / 2);
 /** Wrap mode renders every line with natural heights up to this line count. */
 const WRAP_FULL_LIMIT = 10000;
 const TOKEN_CACHE_LIMIT = 4000;
@@ -645,7 +650,7 @@ function renderFullWrap(): void {
     root.append(ln, ct);
     const r = { root, ln, ct };
     fillRow(i, r, entry);
-    if (editMode) wireRowEdit(i, r);
+    wireRowEdit(i, r);
     rowEls.set(i, r);
     frag.appendChild(root);
   }
@@ -661,6 +666,20 @@ function renderFullWrap(): void {
     scroller.scrollTop = savedScrollTop;
   }
   updateToolbar();
+}
+
+/**
+ * searchDone / editMode toggle: refresh already-rendered rows in place (hit
+ * highlight, editor wiring) instead of rebuilding the whole natural flow —
+ * the incremental counterpart of the gotoOffset branch below. Only a mode
+ * switch (virtual↔fullWrap) or a reload earns a full renderFullWrap() rebuild.
+ */
+function refreshFullWrapRows(): void {
+  if (!fullWrap || !fullLinesReady) return;
+  for (const [line, r] of rowEls) {
+    wireRowEdit(line, r);
+    fillRow(line, r, lineCache.get(line));
+  }
 }
 
 function firstVisibleFull(): number {
@@ -771,6 +790,11 @@ function topOffset(): number {
   return lineCache.get(firstVisible())?.offset ?? 0;
 }
 
+/** Overscan margin in rows at the current visual row height (never below 1). */
+function overscanRows(): number {
+  return Math.max(1, Math.ceil(OVERSCAN_PX / rowH));
+}
+
 function render(): void {
   if (totalLines <= 0) {
     for (const [, r] of rowEls) r.root.remove();
@@ -784,8 +808,8 @@ function render(): void {
   }
   const first = firstVisible();
   const visible = Math.ceil((scroller.clientHeight || 400) / rowH) + 1;
-  const lo = Math.max(0, first - OVERSCAN);
-  const hi = Math.min(totalLines, first + visible + OVERSCAN);
+  const lo = Math.max(0, first - overscanRows());
+  const hi = Math.min(totalLines, first + visible + overscanRows());
 
   for (const [line, r] of rowEls) {
     if (line < lo || line >= hi) {
@@ -815,7 +839,7 @@ function render(): void {
       rowsEl.appendChild(root);
       r = { root, ln, ct };
       rowEls.set(i, r);
-      if (editMode) wireRowEdit(i, r);
+      wireRowEdit(i, r);
     }
     r.root.style.top = `${(i - first) * rowH}px`;
     fillRow(i, r, entry);
@@ -992,7 +1016,13 @@ function lineHasHit(i: number, entry: LineEntry): boolean {
 }
 
 // ---- line editing (edit mode only) ----
+// Rows are wired once per element (WeakSet guard): every creation/refresh path
+// calls this unconditionally and re-runs stay free of stacked click listeners.
+const editWired = new WeakSet<HTMLElement>();
+
 function wireRowEdit(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLElement }): void {
+  if (editWired.has(r.ct)) return;
+  editWired.add(r.ct);
   r.ct.addEventListener('click', () => {
     if (!editMode || editingLine === i) return;
     beginEdit(i, r.ct);
@@ -1130,6 +1160,30 @@ function resetCache(): void {
   inflightKey = '';
 }
 
+/**
+ * Size management for the line cache, run when a batch lands — never a whole
+ * reset. resetCache() stays reserved for real teardowns (config/reload/mode
+ * switch) that invalidate the data itself; this only trims size while keeping
+ * the viewport ± overscan window, so a full cache can no longer blank the
+ * rows on screen. Evicted lines are re-requested when scrolled back into view;
+ * DOM row containers keep following the window via render() as before.
+ */
+function evictCache(): void {
+  if (lineCache.size <= CACHE_EVICT_HI) return;
+  const first = firstVisible();
+  const visible = Math.ceil((scroller.clientHeight || 400) / rowH) + 1;
+  const lo = Math.max(0, first - overscanRows());
+  const hi = Math.min(totalLines, first + visible + overscanRows());
+  // Map iteration is insertion-ordered (≈ line order), so the oldest entries
+  // leave first; entries inside the window are never touched.
+  for (const key of lineCache.keys()) {
+    if (lineCache.size <= CACHE_EVICT_LO) break;
+    if (key >= lo && key < hi) continue;
+    lineCache.delete(key);
+    tokenCache.delete(key);
+  }
+}
+
 function applyTabSize(n: number): void {
   const v = Number.isFinite(n) && n > 0 ? Math.floor(n) : 4;
   tabSize = v;
@@ -1220,7 +1274,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
         updateToolbar();
         break;
       }
-      if (lineCache.size > CACHE_LIMIT) resetCache();
+      if (lineCache.size > CACHE_EVICT_HI) evictCache();
       updateFullWrapMode();
       if (!fullWrap) {
         render();
@@ -1264,7 +1318,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       searchFinished = true;
       pendingMark = null;
       updateToolbar();
-      if (fullWrap) renderFullWrap();
+      if (fullWrap) refreshFullWrapRows();
       else render();
       break;
     case 'gotoOffset': {
@@ -1308,7 +1362,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
         commitEdit();
       }
       updateToolbar();
-      if (fullWrap) renderFullWrap();
+      if (fullWrap) refreshFullWrapRows();
       else render();
       break;
     case 'dirty':
