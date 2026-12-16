@@ -63,7 +63,6 @@ import type {
   WebviewProbeMsg,
 } from '../binaryProtocol.js';
 import { formatBinaryStatusSegments } from './statusText.js';
-import type { BinaryStatusSegment } from './statusText.js';
 import type {
   WebviewStrings,
   HostToWebviewMsg,
@@ -282,8 +281,11 @@ let binaryRowCacheBpr = 16;
 /** Recompute the binary grid's horizontal width once after a layout change
  * (font/zoom/resize/bytesPerRow/bytesPerGroup) — never per scroll frame. */
 let binaryWidthDirty = true;
-/** Last string written to the bottom status bar; unchanged renders skip DOM. */
+/** Last formatted status key written to the bottom status bar; unchanged
+ * renders skip rebuilding segments/spans entirely. */
 let lastStatusText = '';
+/** Count of handled reload messages (test probe synchronization only). */
+let reloadCount = 0;
 
 const lineCache = new Map<number, LineEntry>();
 const tokenCache = new Map<number, { text: string; tokens: Token[] }>();
@@ -1105,13 +1107,20 @@ function applyContentWidth(): void {
     return;
   }
   let measured = 0;
-  for (const [, r] of rowEls) {
+  let measuredRows = 0;
+  for (const [line, r] of rowEls) {
+    // reload clears the line cache before the first frame: placeholder rows
+    // carry no text yet, so measuring them would look like a 0-width layout
+    // and consume pendingScrollLeft too early.
+    if (!lineCache.has(line)) continue;
+    measuredRows++;
     // scrollWidth == clientWidth means the current width already fits; only an
     // actual overflow earns the trailing padding (otherwise every render would
     // add 12px and the scrollbar would creep wider forever).
     const pad = r.ct.scrollWidth > r.ct.clientWidth ? 12 : 0;
     measured = Math.max(measured, r.ln.offsetWidth + r.ct.scrollWidth + pad);
   }
+  if (measuredRows === 0) return; // keep pendingScrollLeft until content lands
   const target = Math.max(scroller.clientWidth, measured);
   if (target > contentWidth) contentWidth = target;
   if (contentWidth > 0 && contentWidthApplied !== contentWidth) {
@@ -1359,6 +1368,10 @@ window.addEventListener('resize', () => {
     scroller.scrollTop = scrollToY(top);
     render();
   }
+  // fullWrap's relayout/render return before applyContentWidth, so the
+  // pendingScrollLeft parked by resetContentWidth must be consumed here (else
+  // it leaks into a later wrap-off restore).
+  if (fullWrap) restoreContentLeft();
   wrapLayoutChanged = false;
 });
 
@@ -2081,6 +2094,13 @@ function setSegmentText(el: HTMLElement, segments: readonly SpanSegment[]): void
   }
 }
 
+const STATUS_CLASS: Record<'label' | 'value' | 'offset' | 'selection', 'k' | 'v' | 'off' | 'sel'> = {
+  label: 'k',
+  value: 'v',
+  offset: 'off',
+  selection: 'sel',
+};
+
 function updateStatus(): void {
   if (!binaryMode) {
     if (lastStatusText !== '') {
@@ -2095,6 +2115,27 @@ function updateStatus(): void {
     totalRows > 0 && size > 0
       ? Math.min(totalRows, Math.floor(Math.min(Math.max(0, curByte), size - 1) / bytesPerRow) + 1)
       : 0;
+  // Hot path (renderBinary runs every scroll frame): compare the raw inputs
+  // first so unchanged frames skip segment/string allocation and span rebuild.
+  const key = [
+    size,
+    encoding,
+    encodingSetting,
+    encOption ? encOption.label : '',
+    anchorByte,
+    focusByte,
+    cursor.byte,
+    totalRows,
+    row,
+    STR.size,
+    STR.encoding,
+    STR.offset,
+    STR.selection,
+    STR.bytes,
+    STR.row,
+  ].join('\u0000');
+  if (key === lastStatusText) return;
+  lastStatusText = key;
   const statusSegments = formatBinaryStatusSegments(
     {
       size,
@@ -2116,22 +2157,9 @@ function updateStatus(): void {
       row: STR.row,
     },
   );
-  // Hot path (renderBinary runs every scroll frame): skip the DOM write when
-  // the formatted text is unchanged; row/offset/selection changes still flow.
-  const next = statusSegments
-    .map((s) => s.text)
-    .join('');
-  if (next === lastStatusText) return;
-  lastStatusText = next;
-  const statusClass: Record<'label' | 'value' | 'offset' | 'selection', 'k' | 'v' | 'off' | 'sel'> = {
-    label: 'k',
-    value: 'v',
-    offset: 'off',
-    selection: 'sel',
-  };
   setSegmentText(
     statusBar,
-    statusSegments.map((s) => (s.kind === 'plain' ? { text: s.text } : { text: s.text, cls: statusClass[s.kind] })),
+    statusSegments.map((s) => (s.kind === 'plain' ? { text: s.text } : { text: s.text, cls: STATUS_CLASS[s.kind] })),
   );
 }
 
@@ -2329,7 +2357,10 @@ window.addEventListener('message', (ev: MessageEvent) => {
       const wrapChanged = wrapStateChanged(prevWrapState, wrapStateOf(wordWrap, wrapLines, fullWrap));
       if (wrapChanged) resetContentWidth();
       if (fullWrap) {
-        fullPendingTop = top; // natural flow re-anchors on the pre-toggle top line
+        // Natural flow re-anchors on the pre-toggle top line — but only while
+        // rows exist or no anchor is already pending: an empty loading DOM
+        // makes firstVisibleFull() return 0 and would clobber a queued anchor.
+        if (rowsEl.children.length > 0 || fullPendingTop === null) fullPendingTop = top;
         restoreContentLeft();
         wrapLayoutChanged = false;
         break;
@@ -2547,6 +2578,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     case 'reload': {
       const ex = m as HostToWebviewMsg & { bytesPerRow?: number; bytesPerGroup?: number };
+      reloadCount++;
       document.body.classList.toggle('binary', binaryMode);
       const prevWrapState = wrapStateOf(wordWrap, wrapLines, fullWrap);
       const top = firstVisible();
@@ -2582,6 +2614,9 @@ window.addEventListener('message', (ev: MessageEvent) => {
       visSum = 0;
       visCount = 0;
       applyRowMetrics();
+      // A reload re-measures the current file: drop the historical maximum
+      // width so a file truncated on disk cannot keep its old blank tail.
+      contentWidth = 0;
       resetContentWidth();
       resetCache();
       applyStrings();
@@ -2592,7 +2627,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       updateFullWrapMode();
       const wrapChanged = wrapStateChanged(prevWrapState, wrapStateOf(wordWrap, wrapLines, fullWrap));
       if (fullWrap) {
-        fullPendingTop = top;
+        if (rowsEl.children.length > 0 || fullPendingTop === null) fullPendingTop = top;
         restoreContentLeft();
         loadAllLines();
       } else {
@@ -2635,6 +2670,13 @@ window.addEventListener('message', (ev: MessageEvent) => {
           rowContentWidth = topRow.ln.offsetWidth + hex.offsetWidth + asciiMargin + ascii.offsetWidth;
         }
       }
+      const visible = binaryMode ? visibleRange() : { lo: 0, hi: 0 };
+      let visibleMissingRows = 0;
+      if (binaryMode) {
+        for (let row = visible.lo; row < visible.hi && row < totalLines; row++) {
+          if (!hasBinaryRow(row)) visibleMissingRows++;
+        }
+      }
       const probe: WebviewProbeMsg = {
         type: 'webviewProbe',
         bodyClass: document.body.className,
@@ -2653,6 +2695,10 @@ window.addEventListener('message', (ev: MessageEvent) => {
         scrollerTop: scroller.getBoundingClientRect().top,
         rowHeight: topRow ? topRow.root.getBoundingClientRect().height : 0,
         toolbarText: toolbar.textContent ?? '',
+        visibleLo: visible.lo,
+        visibleHi: visible.hi,
+        visibleMissingRows,
+        reloadCount,
         lastReqRowsFirstRow: lastBinaryReqRows ? lastBinaryReqRows.firstRow : -1,
         lastReqRowsCount: lastBinaryReqRows ? lastBinaryReqRows.count : 0,
         reqRowsSent: binaryReqRowsSent,

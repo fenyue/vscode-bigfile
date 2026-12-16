@@ -48,6 +48,8 @@ interface PanelBridge {
   gotoLine(line: number): void;
   /** Zoom surface: 1 = in, -1 = out, 0 = reset to the theme baseline. */
   zoomBy(dir: 1 | -1 | 0): void;
+  /** Re-post the reload message (reload-path probe). */
+  reloadForTest(): void;
   probeWebviewForTest(timeoutMs?: number, setScrollLeft?: number): Promise<{
     bodyClass: string;
     statusText: string;
@@ -65,6 +67,10 @@ interface PanelBridge {
     scrollerTop: number;
     rowHeight: number;
     toolbarText: string;
+    visibleLo: number;
+    visibleHi: number;
+    visibleMissingRows: number;
+    reloadCount: number;
     lastReqRowsFirstRow: number;
     lastReqRowsCount: number;
     reqRowsSent: number;
@@ -126,7 +132,8 @@ async function waitProbe(
     ok(p),
     `${what} — probe bodyClass="${p.bodyClass}" scrollTop=${p.scrollTop} scrollLeft=${p.scrollLeft} ` +
       `firstLine=${p.firstLine} firstRowTop=${p.firstRowTop} scrollerTop=${p.scrollerTop} ` +
-      `rowHeight=${p.rowHeight} scrollWidth=${p.scrollWidth} clientWidth=${p.clientWidth} toolbar="${p.toolbarText}"`,
+      `rowHeight=${p.rowHeight} scrollWidth=${p.scrollWidth} clientWidth=${p.clientWidth} ` +
+      `reloadCount=${p.reloadCount} toolbar="${p.toolbarText}"`,
   );
   return p;
 }
@@ -334,10 +341,10 @@ export async function run(): Promise<void> {
     await waitProbe(
       p,
       (q) => q.bodyClass.split(/\s+/).includes('fullwrap') && q.rowHeight > 0,
-      'nowrap-large: small file enters fullwrap',
+      'nowrap-small: small file enters fullwrap',
     );
     p.gotoLine(300);
-    await waitProbe(p, (q) => Math.abs(q.firstLine - 300) <= 1, 'nowrap-large: gotoLine(300) under wrap');
+    await waitProbe(p, (q) => Math.abs(q.firstLine - 300) <= 1, 'nowrap-small: gotoLine(300) under wrap');
     p.setWordWrap(false);
     await waitProbe(
       p,
@@ -345,24 +352,24 @@ export async function run(): Promise<void> {
         !q.bodyClass.split(/\s+/).includes('fullwrap') &&
         !q.bodyClass.split(/\s+/).includes('wrap') &&
         q.rowHeight > 0,
-      'nowrap-large: unchecking wrap leaves fullwrap',
+      'nowrap-small: unchecking wrap leaves fullwrap',
     );
     p.gotoLine(200);
     const hit = await waitProbe(
       p,
       (q) => Math.abs(q.firstLine - 200) <= 1 && q.scrollTop > 100 * q.rowHeight,
-      'nowrap-large: gotoLine(200) reachable after wrap=false',
+      'nowrap-small: gotoLine(200) reachable after wrap=false',
     );
     const topGap = Math.abs(hit.firstRowTop - hit.scrollerTop);
     assert.ok(
       topGap <= hit.rowHeight + 1,
-      `nowrap-large: first visible row must sit at the viewport top (gap=${topGap}, rowH=${hit.rowHeight})`,
+      `nowrap-small: first visible row must sit at the viewport top (gap=${topGap}, rowH=${hit.rowHeight})`,
     );
     assert.ok(
       hit.scrollTop >= 150 * hit.rowHeight,
-      `nowrap-large: gotoLine(200) must scroll past one screen (scrollTop=${hit.scrollTop}, rowH=${hit.rowHeight})`,
+      `nowrap-small: gotoLine(200) must scroll past one screen (scrollTop=${hit.scrollTop}, rowH=${hit.rowHeight})`,
     );
-    assert.doesNotMatch(hit.toolbarText, /Read-only|只读/, 'nowrap-large: non-edit toolbar must not show Read-only');
+    assert.doesNotMatch(hit.toolbarText, /Read-only|只读/, 'nowrap-small: non-edit toolbar must not show Read-only');
     p.dispose();
     await sleep(200);
   } finally {
@@ -385,7 +392,11 @@ export async function run(): Promise<void> {
     );
     for (const target of [50000, 90000, 99999]) {
       p.gotoLine(target);
-      const q = await waitProbe(p, (r) => Math.abs(r.firstLine - target) <= 1, `nowrap-large: gotoLine(${target})`);
+      const q = await waitProbe(
+        p,
+        (r) => r.firstLine === target || r.firstLine === target - 1,
+        `nowrap-large: gotoLine(${target})`,
+      );
       const gap = Math.abs(q.firstRowTop - q.scrollerTop);
       assert.ok(
         gap <= q.rowHeight + 1,
@@ -416,46 +427,107 @@ export async function run(): Promise<void> {
         !q.bodyClass.split(/\s+/).includes('wrap') &&
         !q.bodyClass.split(/\s+/).includes('fullwrap') &&
         q.scrollWidth > q.clientWidth + 100,
-      'nowrap-large: long-line file nowrap overflows horizontally',
+      'nowrap-hscroll: long-line file nowrap overflows horizontally',
     );
     p.gotoLine(120);
-    await waitProbe(p, (q) => Math.abs(q.firstLine - 120) <= 1, 'nowrap-large: gotoLine(120) on long-line file');
+    await waitProbe(p, (q) => Math.abs(q.firstLine - 120) <= 1, 'nowrap-hscroll: gotoLine(120) on long-line file');
     const beforeZoom = await p.probeWebviewForTest(3000, 300);
     assert.ok(
       beforeZoom.scrollLeft >= 290 && beforeZoom.scrollLeft <= 301,
-      `nowrap-large: probe must set scrollLeft≈300 (got ${beforeZoom.scrollLeft})`,
+      `nowrap-hscroll: probe must set scrollLeft≈300 (got ${beforeZoom.scrollLeft})`,
     );
     p.zoomBy(1);
     const afterZoom = await waitProbe(
       p,
       (q) => q.rowHeight > beforeZoom.rowHeight,
-      'nowrap-large: zoomIn applies a larger row height',
+      `nowrap-hscroll: zoomIn applies a larger row height (before=${beforeZoom.rowHeight})`,
     );
     const newMaxLeft = Math.max(0, afterZoom.scrollWidth - afterZoom.clientWidth);
-    assert.ok(afterZoom.scrollLeft > 0, `nowrap-large: scrollLeft must survive zoomIn (got ${afterZoom.scrollLeft})`);
+    const expectedLeft = Math.min(300, newMaxLeft);
     assert.ok(
-      afterZoom.scrollLeft <= newMaxLeft,
-      `nowrap-large: scrollLeft must stay within the range (left=${afterZoom.scrollLeft}, max=${newMaxLeft})`,
+      afterZoom.scrollLeft >= expectedLeft - 1,
+      `nowrap-hscroll: zoomIn must preserve scrollLeft (want >=${expectedLeft - 1}, got=${afterZoom.scrollLeft}, max=${newMaxLeft})`,
+    );
+    assert.ok(
+      afterZoom.scrollLeft <= expectedLeft + 1,
+      `nowrap-hscroll: zoomIn must not overshoot saved scrollLeft (want <=${expectedLeft + 1}, got=${afterZoom.scrollLeft})`,
     );
     assert.ok(
       afterZoom.scrollWidth > afterZoom.clientWidth + 100,
-      `nowrap-large: content width must not collapse on zoom (scroll=${afterZoom.scrollWidth}, client=${afterZoom.clientWidth})`,
+      `nowrap-hscroll: content width must not collapse on zoom (scroll=${afterZoom.scrollWidth}, client=${afterZoom.clientWidth})`,
     );
     // Wait for the webview's persisted size round trip before resetting so the
     // zoomIn message cannot land after zoomReset and re-apply a stale size.
     const fontDeadline = Date.now() + 2000;
     while (Date.now() < fontDeadline && p.getFontSizeForTest() === 0) await sleep(50);
-    assert.ok(p.getFontSizeForTest() > 0, 'nowrap-large: zoomIn must persist the host font size');
+    assert.ok(p.getFontSizeForTest() > 0, 'nowrap-hscroll: zoomIn must persist the host font size');
     p.zoomBy(0);
     await waitProbe(
       p,
       (q) => Math.abs(q.rowHeight - beforeZoom.rowHeight) <= 1,
-      'nowrap-large: zoomReset restores the row height',
+      `nowrap-hscroll: zoomReset restores the row height (before=${beforeZoom.rowHeight})`,
     );
     p.dispose();
     await sleep(200);
   } finally {
     rm(fLongNowrap);
+  }
+
+  // (d) reload path: cleared historical width (truncated file) + preserved
+  // horizontal position while the first reload frame has empty rows.
+  const reloadLines =
+    ['A'.repeat(1600), 'b-short-1', 'b-short-2', 'b-short-3', 'b-short-4'].join('\n') + '\n';
+  const fReload = makeFile('nowrap-reload.log', reloadLines);
+  try {
+    const p = await openPanel(fReload);
+    await waitScanDone(p, 5);
+    p.setWordWrap(false);
+    await waitProbe(
+      p,
+      (q) => q.scrollWidth > q.clientWidth + 500 && q.rowHeight > 0,
+      'nowrap-reload: wide line overflows horizontally',
+    );
+    p.gotoLine(0);
+    const beforeReload = await p.probeWebviewForTest(3000, 300);
+    assert.ok(
+      beforeReload.scrollLeft >= 290 && beforeReload.scrollLeft <= 301,
+      `nowrap-reload: probe must set scrollLeft≈300 (got ${beforeReload.scrollLeft})`,
+    );
+    p.reloadForTest();
+    const afterReload = await waitProbe(
+      p,
+      (q) =>
+        q.reloadCount > beforeReload.reloadCount &&
+        q.scrollLeft >= 290 &&
+        q.scrollLeft <= 301 &&
+        q.scrollWidth > q.clientWidth + 500,
+      'nowrap-reload: reload remeasures width and restores scrollLeft (not consumed by empty frame)',
+    );
+    assert.ok(afterReload.reloadCount > beforeReload.reloadCount, 'nowrap-reload: reload message handled');
+    // Truncate the long line through a real rewrite save -> reload: the old
+    // historical max width must be dropped so no blank tail remains.
+    p.enableEditForTest();
+    await p.editLineForTest(0, 'A');
+    const reloadSave = await p.saveForTest();
+    assert.equal(reloadSave.ok, true, `nowrap-reload: rewrite save failed: ${JSON.stringify(reloadSave)}`);
+    await waitScanDone(p, 5);
+    const afterTruncate = await waitProbe(
+      p,
+      (q) =>
+        q.reloadCount > afterReload.reloadCount &&
+        q.scrollWidth <= q.clientWidth + 1 &&
+        q.scrollLeft === 0,
+      'nowrap-reload: truncated reload clears old width and clamps scrollLeft',
+    );
+    assert.ok(
+      afterTruncate.scrollWidth <= afterTruncate.clientWidth + 1,
+      `nowrap-reload: old max width must be cleared (scroll=${afterTruncate.scrollWidth}, client=${afterTruncate.clientWidth})`,
+    );
+    assert.equal(afterTruncate.scrollLeft, 0, 'nowrap-reload: scrollLeft clamps to 0 after truncation');
+    p.dispose();
+    await sleep(200);
+  } finally {
+    rm(fReload);
   }
 
   // 9. binary (hex) mode (T5b): openAsBinary → rows → copyHex/copyText →
@@ -516,7 +588,8 @@ export async function run(): Promise<void> {
 
     // T9c: reqRows is a missing-run request, not a whole-window refetch. The
     // initial fill covers the visible window; scrolling one row then requests
-    // only the one newly exposed row.
+    // at most the one newly exposed row (or none when the row height/width
+    // layout makes the shifted window fit inside the already-cached range).
     assert.ok(initialProbe.reqRowsSent >= 1, 'initial binary render must emit a reqRows');
     assert.equal(initialProbe.lastReqRowsFirstRow, 0, 'initial fill starts at row 0');
     assert.ok(
@@ -528,23 +601,33 @@ export async function run(): Promise<void> {
     const initSent = initialProbe.reqRowsSent;
     bp.gotoOffsetForTest(16); // row 1 at bytesPerRow 16
     let stepProbe = await bp.probeWebviewForTest();
-    const stepDeadline = Date.now() + 2000;
-    while (
-      Date.now() < stepDeadline &&
-      (stepProbe.topByte !== 16 || stepProbe.reqRowsSent <= initSent)
-    ) {
-      await new Promise((r) => setTimeout(r, 50));
+    const stepDeadline = Date.now() + 4000;
+    while (Date.now() < stepDeadline && (stepProbe.topByte !== 16 || stepProbe.visibleMissingRows > 0)) {
+      await sleep(50);
       stepProbe = await bp.probeWebviewForTest();
     }
-    assert.equal(stepProbe.topByte, 16, 'one-row scroll lands on row 1');
-    assert.equal(stepProbe.reqRowsSent, initSent + 1, 'one-row scroll emits exactly one new reqRows');
-    assert.equal(stepProbe.lastReqRowsCount, 1, 'one-row scroll requests only the newly exposed row');
-    assert.equal(
-      stepProbe.lastReqRowsFirstRow,
-      initReqFirst + initReqCount,
-      'reqRows starts at the first missing row of the shifted window',
+    const stepDiag =
+      `initSent=${initSent}, initFirst=${initReqFirst}, initCount=${initReqCount}, initReqEnd=${initReqFirst + initReqCount}, ` +
+      `got=${stepProbe.reqRowsSent}, topByte=${stepProbe.topByte}, lastFirst=${stepProbe.lastReqRowsFirstRow}, ` +
+      `lastCount=${stepProbe.lastReqRowsCount}, clientHeight=${stepProbe.clientHeight}, scrollWidth=${stepProbe.scrollWidth}, ` +
+      `clientWidth=${stepProbe.clientWidth}, scrollTop=${stepProbe.scrollTop}, rowContentWidth=${stepProbe.rowContentWidth}, ` +
+      `firstLine=${stepProbe.firstLine}, rowHeight=${stepProbe.rowHeight}, visibleLo=${stepProbe.visibleLo}, ` +
+      `visibleHi=${stepProbe.visibleHi}, visibleMissingRows=${stepProbe.visibleMissingRows}`;
+    assert.equal(stepProbe.topByte, 16, `one-row scroll lands on row 1 (${stepDiag})`);
+    assert.equal(stepProbe.visibleMissingRows, 0, `one-row scroll leaves every visible row cached (${stepDiag})`);
+    assert.ok(
+      stepProbe.reqRowsSent === initSent || stepProbe.reqRowsSent === initSent + 1,
+      `one-row scroll emits 0 or 1 new reqRows (${stepDiag})`,
     );
-    assert.ok(stepProbe.lastReqRowsCount < initReqCount, 'request is a missing run, not the whole window');
+    if (stepProbe.reqRowsSent === initSent + 1) {
+      assert.equal(stepProbe.lastReqRowsCount, 1, `one-row scroll requests only the newly exposed row (${stepDiag})`);
+      assert.equal(
+        stepProbe.lastReqRowsFirstRow,
+        initReqFirst + initReqCount,
+        `reqRows starts at the first missing row of the shifted window (${stepDiag})`,
+      );
+      assert.ok(stepProbe.lastReqRowsCount < initReqCount, `request is a missing run, not the whole window (${stepDiag})`);
+    }
 
     const rows = await bp.getRowsForTest(0, 2);
     assert.equal(rows.rows.length, 2, 'two rows served');
@@ -867,6 +950,13 @@ export async function run(): Promise<void> {
     assert.equal(bp.getState().editEnabled, true);
     bp.editByteForTest(0, 0xaa);
     assert.equal(bp.getState().dirty, true, 'a binary byte edit must mark the session dirty');
+    const dirtyProbe = await waitProbe(
+      bp,
+      (q) => /Editing|编辑中/.test(q.toolbarText) && /Unsaved|未保存/.test(q.toolbarText),
+      'binary non-readonly toolbar still shows Editing + Unsaved while dirty',
+    );
+    assert.match(dirtyProbe.toolbarText, /Editing|编辑中/, 'edit mode keeps the Editing badge');
+    assert.match(dirtyProbe.toolbarText, /Unsaved|未保存/, 'dirty edit mode keeps the Unsaved badge');
 
     // Ctrl+Z undo chain (T8b): LIFO revert, dirty drops to false on the last
     // undo, empty stack is a silent no-op, rows refetch restores disk bytes.

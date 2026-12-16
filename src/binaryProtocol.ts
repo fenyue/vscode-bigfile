@@ -101,6 +101,12 @@ export interface WebviewProbeMsg {
   rowHeight: number;
   /** Toolbar textContent (read-only badge / segmented status probe). */
   toolbarText: string;
+  /** Binary visible window [visibleLo, visibleHi) and uncached row count. */
+  visibleLo: number;
+  visibleHi: number;
+  visibleMissingRows: number;
+  /** Count of reload messages handled (probe synchronization). */
+  reloadCount: number;
   /** Last binary reqRows range emitted, and total emitted count (T9c). */
   lastReqRowsFirstRow: number;
   lastReqRowsCount: number;

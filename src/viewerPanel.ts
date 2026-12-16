@@ -115,6 +115,19 @@ const MAX_HITS = 10000;
 const SELECTION_MAX_BYTES = 16 << 20;
 /** globalState key: persisted zoom (0 = follow the theme editor font size). */
 const FONT_SIZE_KEY = 'viewbigfile.fontSize';
+/** Live zoom for panels created in this session. Memento updates are async,
+ * so reading globalState alone can return a stale size right after a reset. */
+let sessionFontPx: number | undefined;
+/** Serialized globalState zoom writes: an earlier step must never land after
+ * a later reset and resurrect a stale persisted size. */
+let fontPersist: PromiseLike<unknown> = Promise.resolve();
+
+function persistFontPx(context: vscode.ExtensionContext, size: number): void {
+  fontPersist = fontPersist.then(
+    () => context.globalState.update(FONT_SIZE_KEY, size),
+    () => context.globalState.update(FONT_SIZE_KEY, size),
+  );
+}
 
 /** Strict persisted-zoom validation: only 0 (auto) or an integer 8..40. */
 function isValidFontPx(v: unknown): v is number {
@@ -451,7 +464,7 @@ export class BigFileViewerPanel {
     this.language = detectLanguage(path.basename(uri.fsPath));
     this.tabSize = readEditorTabSize();
     this.S = loadStrings(vscode.env.language);
-    const savedFont = context.globalState.get<number>(FONT_SIZE_KEY, 0);
+    const savedFont = sessionFontPx !== undefined ? sessionFontPx : context.globalState.get<number>(FONT_SIZE_KEY, 0);
     this.userFontPx = isValidFontPx(savedFont) ? savedFont : 0;
     this.readyPromise = new Promise<void>((resolve) => {
       this.resolveReady = resolve;
@@ -760,7 +773,8 @@ export class BigFileViewerPanel {
         // fail-closed: a malformed size must never reach globalState
         if (!isValidFontPx(m.size)) break;
         this.userFontPx = m.size;
-        void this.context.globalState.update(FONT_SIZE_KEY, m.size);
+        sessionFontPx = m.size;
+        persistFontPx(this.context, m.size);
         // every open viewer shares the persisted zoom — keep them in sync
         forEachPanel((p) => {
           if (p === this) return;
@@ -1800,7 +1814,8 @@ export class BigFileViewerPanel {
       return;
     }
     this.userFontPx = 0;
-    void this.context.globalState.update(FONT_SIZE_KEY, 0);
+    sessionFontPx = 0;
+    persistFontPx(this.context, 0);
     this.post({ type: 'fontSize', size: 0 });
     forEachPanel((p) => {
       if (p === this) return;
@@ -2042,6 +2057,11 @@ export class BigFileViewerPanel {
     return this.panel.title;
   }
 
+  /** Re-post the reload message (test-only reload-path probe). */
+  reloadForTest(): void {
+    this.post(this.reloadMsg());
+  }
+
   /** Ask the live webview for its DOM state (T8a integration assertions). */
   probeWebviewForTest(timeoutMs = 3000, setScrollLeft?: number): Promise<WebviewProbeMsg> {
     return new Promise((resolve, reject) => {
@@ -2082,7 +2102,8 @@ export class BigFileViewerPanel {
   }
 
   editByteForTest(offset: number, value: number): void {
-    this.setPendingByte(offset, value);
+    // Mirror the live editByte path so the webview dirty badge updates too.
+    if (this.setPendingByte(offset, value)) this.post({ type: 'dirty', dirty: true });
   }
 
   undoForTest(): void {
