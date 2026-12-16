@@ -2159,6 +2159,10 @@ scroller.addEventListener('contextmenu', (e: MouseEvent) => {
     }
     vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
     render();
+  } else if (editMode) {
+    // Inside the selection only lastZone changes; move the single .cur frame to
+    // the newly active zone without collapsing the preserved selection.
+    syncBinaryCursorCell();
   }
   openContextMenu(e.clientX, e.clientY);
 });
@@ -2993,6 +2997,10 @@ window.addEventListener('message', (ev: MessageEvent) => {
       updateToolbar();
       break;
     case 'reload': {
+      // Reloads (save/encoding/disk change) replace the file under the gesture:
+      // end any drag, release capture and drop mappings tied to old bytes.
+      stopBinaryDrag();
+      binaryRowMap = undefined;
       const ex = m as HostToWebviewMsg & { bytesPerRow?: number; bytesPerGroup?: number };
       reloadCount++;
       document.body.classList.toggle('binary', binaryMode);
@@ -3016,6 +3024,11 @@ window.addEventListener('message', (ev: MessageEvent) => {
         totalRows = totalRowsFor(size, bytesPerRow);
         totalLines = totalRows;
         offsetWidth = offsetWidthFor(size);
+        binaryGridGeom = undefined;
+        binaryGridGeomDirty = true;
+        binaryInflight = [];
+        lastBinaryReqRows = null;
+        binaryReqRowsSent = 0;
       } else {
         totalLines = m.totalLines;
         pendingMark = null;
@@ -3180,6 +3193,17 @@ let binaryProbeFlushEvents: BinaryProbeFlushEvent[] = [];
 const BINARY_PROBE_ROW_OFFSET = 2;
 const BINARY_PROBE_ROW_FRACTION = 0.3;
 const BINARY_PROBE_OUTSIDE_OFFSET = 80;
+/** Visual x inset inside the sticky gutter for probe clicks (px). */
+const BINARY_PROBE_GUTTER_X = 8;
+/** Inset from the scroller right edge for blank-area probe clicks (px). */
+const BINARY_PROBE_BLANK_RIGHT_INSET = 8;
+/** Offset past a cell right edge to land inside its gap (px). */
+const BINARY_PROBE_CELL_GAP_OFFSET = 2;
+/** Offset left of the ascii span to land in its margin (px). */
+const BINARY_PROBE_ASCII_MARGIN_OFFSET = 6;
+/** Loading-row click placement margins inside the visible box (px). */
+const BINARY_PROBE_LOADING_RIGHT_INSET = 20;
+const BINARY_PROBE_LOADING_X = 260;
 
 function ensureBinaryProbeHooks(): void {
   if (binaryProbeHooksInstalled) return;
@@ -3356,6 +3380,8 @@ interface BinaryProbeTiming {
   combinedStats: Record<string, number>;
   flushStats: Record<string, number>;
   frameIntervalStats: Record<string, number>;
+  /** Flush events that ran outside any dispatch (rAF coalesced flushes). */
+  asyncFlushCount: number;
 }
 
 /** Per-step cost = dispatchEvent duration plus any rAF flush that ran after
@@ -3366,6 +3392,7 @@ function binaryProbeTimingSummary(
 ): BinaryProbeTiming {
   const combined = records.map((r) => r.dur);
   const frameTimes: number[] = [];
+  let asyncFlushCount = 0;
   for (const ev of events) {
     let sync = false;
     for (const r of records) {
@@ -3375,6 +3402,7 @@ function binaryProbeTimingSummary(
       }
     }
     if (sync) continue;
+    asyncFlushCount++;
     let owner = -1;
     for (let i = 0; i < records.length; i++) {
       if (records[i].end <= ev.time) owner = i;
@@ -3388,6 +3416,7 @@ function binaryProbeTimingSummary(
     combinedStats: binaryProbeStats(combined),
     flushStats: binaryProbeStats(events.map((e) => e.ms)),
     frameIntervalStats: binaryProbeStats(intervals),
+    asyncFlushCount,
   };
 }
 
@@ -3510,7 +3539,7 @@ async function binaryProbeClick(params: Record<string, unknown>): Promise<Record
     const el = binaryProbeCellForByte(byte, 'hex');
     if (!el) throw new Error(`binary probe: no hex cell for gap byte ${byte}`);
     const r = el.getBoundingClientRect();
-    x = r.right + 2;
+    x = r.right + BINARY_PROBE_CELL_GAP_OFFSET;
     y = r.top + r.height / 2;
   } else if (kind === 'asciiMargin' || kind === 'gutter') {
     const rowIndex = Math.max(0, Math.floor(binaryProbeParamNumber(params, 'rowIndex', 2)));
@@ -3519,11 +3548,11 @@ async function binaryProbeClick(params: Record<string, unknown>): Promise<Record
     if (!row) throw new Error('binary probe: no visible row for gap click');
     y = row.r.top + row.r.height / 2;
     if (kind === 'gutter') {
-      x = row.r.left + 8;
+      x = row.r.left + BINARY_PROBE_GUTTER_X;
     } else {
       const ascii = row.el.querySelector('.ascii') as HTMLElement | null;
       if (!ascii) throw new Error('binary probe: row has no ascii span');
-      x = ascii.getBoundingClientRect().left - 6;
+      x = ascii.getBoundingClientRect().left - BINARY_PROBE_ASCII_MARGIN_OFFSET;
     }
   } else {
     throw new Error(`binary probe: unknown click target ${kind}`);
@@ -3635,6 +3664,7 @@ async function binaryProbeDragLarge(params: Record<string, unknown>): Promise<Re
     combinedStats: timing.combinedStats,
     flushStats: timing.flushStats,
     frameIntervalStats: timing.frameIntervalStats,
+    asyncFlushCount: timing.asyncFlushCount,
     totalCounts: agg,
     perStepAvg: Object.fromEntries(
       (Object.keys(agg) as (keyof BinaryProbeCounts)[]).map((k) => [k, +(agg[k] / (totalSteps + 1)).toFixed(2)]),
@@ -3688,6 +3718,7 @@ async function binaryProbeDragBatch(params: Record<string, unknown>): Promise<Re
     combinedStats: timing.combinedStats,
     flushStats: timing.flushStats,
     frameIntervalStats: timing.frameIntervalStats,
+    asyncFlushCount: timing.asyncFlushCount,
     totalCounts: agg,
   };
 }
@@ -3698,7 +3729,7 @@ async function binaryProbeLoadingClick(params: Record<string, unknown>): Promise
   scroller.scrollTop = scrollToY(targetRow);
   render();
   const scRect = scroller.getBoundingClientRect();
-  const x = Math.round((scRect.left + Math.min(scRect.width - 20, 260)) * 10) / 10;
+  const x = Math.round((scRect.left + Math.min(scRect.width - BINARY_PROBE_LOADING_RIGHT_INSET, BINARY_PROBE_LOADING_X)) * 10) / 10;
   const y = Math.round((scRect.top + rowH * (BINARY_PROBE_ROW_OFFSET + BINARY_PROBE_ROW_FRACTION)) * 10) / 10;
   const target = binaryProbeTargetAt(x, y);
   const before = binaryProbeSnapshot();
@@ -3844,9 +3875,9 @@ async function binaryProbeContextmenu(params: Record<string, unknown>): Promise<
     if (!row) throw new Error('binary probe: no visible row for contextmenu');
     y = row.r.top + row.r.height / 2;
     if (kind === 'gutter') {
-      x = scR.left + 8;
+      x = scR.left + BINARY_PROBE_GUTTER_X;
     } else if (kind === 'rightBlank') {
-      x = scR.left + scroller.clientWidth - 8;
+      x = scR.left + scroller.clientWidth - BINARY_PROBE_BLANK_RIGHT_INSET;
     } else {
       const cell = binaryProbeFirstHexCell(row.el);
       if (!cell) throw new Error('binary probe: no hex cell for below-content contextmenu');
@@ -3937,7 +3968,7 @@ async function binaryProbeStickyGutter(params: Record<string, unknown>): Promise
   const firstCell = binaryProbeFirstHexCell(row.el);
   if (!firstCell) throw new Error('binary probe: no first hex cell for sticky gutter');
   const expectedByte = Number(firstCell.dataset.byte);
-  const x = Math.round((scR.left + 8) * 10) / 10;
+  const x = Math.round((scR.left + BINARY_PROBE_GUTTER_X) * 10) / 10;
   const y = Math.round((row.r.top + row.r.height / 2) * 10) / 10;
   const target = binaryProbeTargetAt(x, y);
   const down = binaryProbeDispatch('pointerdown', target, x, y, 1, 0, false);

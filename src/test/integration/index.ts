@@ -114,6 +114,13 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** T11c binary probe timing/poll constants (viewport-independent settle waits). */
+const BINARY_PROBE_SETTLE_MS = 120;
+const BINARY_PROBE_POLL_MS = 50;
+const BINARY_PROBE_POLL_ATTEMPTS = 40;
+const BINARY_PROBE_PANEL_SETTLE_MS = 200;
+const BINARY_PROBE_CLEANUP_MS = 150;
+
 /** Poll the live webview probe until `ok` holds (one command is issued by the
  * caller; this loop only re-queries the probe, never re-sends the action). */
 async function waitProbe(
@@ -1078,42 +1085,57 @@ export async function run(): Promise<void> {
       const bounds = await bprobe.send('boundsDrag', { targetRow: 10 });
       const selBeforeBatch = bprobe.selMessages;
       const batch = await bprobe.send('dragBatch', { steps: 120 });
-      await sleep(120);
+      await sleep(BINARY_PROBE_SETTLE_MS);
       const batchSelDelta = bprobe.selMessages - selBeforeBatch;
       const batchLastSel = bprobe.lastSelectionChanged ? { ...bprobe.lastSelectionChanged } : undefined;
       const selBeforeLarge = bprobe.selMessages;
       const large = await bprobe.send('dragLarge', { steps: 120, sweepSteps: 20, intervalMs: 8, rowsPerScroll: 1 });
-      await sleep(120);
+      await sleep(BINARY_PROBE_SETTLE_MS);
       const largeSelDelta = bprobe.selMessages - selBeforeLarge;
       const largeLastSel = bprobe.lastSelectionChanged ? { ...bprobe.lastSelectionChanged } : undefined;
 
       // edit-mode cursor frame + contextmenu cursor sync (single .cur on the clicked cell)
       bp.enableEditForTest();
       let editReady = false;
-      for (let attempt = 0; attempt < 40; attempt++) {
+      for (let attempt = 0; attempt < BINARY_PROBE_POLL_ATTEMPTS; attempt++) {
         const st = await bprobe.send('state');
         if (st.editMode === true) {
           editReady = true;
           break;
         }
-        await sleep(50);
+        await sleep(BINARY_PROBE_POLL_MS);
       }
       assert.ok(editReady, 'binary edit mode must be enabled before the cursor probe');
       await bprobe.send('reset');
       const editClick = await bprobe.send('click', { byte: 8, zone: 'hex' });
+      // Right-click on the same byte inside the selection: selection is kept
+      // but the active zone flips to ascii, so the single .cur frame must follow.
+      const cmInside = await bprobe.send('contextmenu', { target: 'byte', byte: 8, zone: 'ascii' });
       const cmCell = await bprobe.send('contextmenu', { target: 'byte', byte: 3, zone: 'hex' });
 
       // sticky gutter after horizontal scroll: click in the pinned gutter must
       // map to the row's first hex column, not to the occluded column beneath.
       await cfg.update('binary.bytesPerRow', 32, vscode.ConfigurationTarget.Global);
-      for (let attempt = 0; attempt < 40 && bp.bytesPerRowForTest() !== 32; attempt++) await sleep(50);
+      for (
+        let attempt = 0;
+        attempt < BINARY_PROBE_POLL_ATTEMPTS && bp.bytesPerRowForTest() !== 32;
+        attempt++
+      ) {
+        await sleep(BINARY_PROBE_POLL_MS);
+      }
       assert.equal(bp.bytesPerRowForTest(), 32, 'bytesPerRow config must hot-apply to 32 for sticky gutter probe');
-      await sleep(120);
+      await sleep(BINARY_PROBE_SETTLE_MS);
       const sticky = await bprobe.send('stickyGutter', { scrollLeft: 300 });
       await cfg.update('binary.bytesPerRow', 16, vscode.ConfigurationTarget.Global);
-      for (let attempt = 0; attempt < 40 && bp.bytesPerRowForTest() !== 16; attempt++) await sleep(50);
+      for (
+        let attempt = 0;
+        attempt < BINARY_PROBE_POLL_ATTEMPTS && bp.bytesPerRowForTest() !== 16;
+        attempt++
+      ) {
+        await sleep(BINARY_PROBE_POLL_MS);
+      }
       assert.equal(bp.bytesPerRowForTest(), 16, 'bytesPerRow config must hot-apply back to 16');
-      await sleep(120);
+      await sleep(BINARY_PROBE_SETTLE_MS);
 
       // small binary panel (64 bytes fits the viewport): blank-area contextmenu
       // / below-content blank clicks must not clamp into bytes or steal focus.
@@ -1128,7 +1150,7 @@ export async function run(): Promise<void> {
         )) as PanelBridge | undefined;
         assert.ok(smallPanel, 'openAsBinary must return the small fixture panel');
         await smallPanel.getReady();
-        await sleep(200);
+        await sleep(BINARY_PROBE_PANEL_SETTLE_MS);
         bprobeSmall = attachBinaryProbe(smallPanel);
         await bprobeSmall.send('reset');
         const cmGutterEmpty = await bprobeSmall.send('contextmenu', { target: 'gutter' });
@@ -1146,7 +1168,7 @@ export async function run(): Promise<void> {
       } finally {
         bprobeSmall?.dispose();
         smallPanel?.dispose();
-        await sleep(150);
+        await sleep(BINARY_PROBE_CLEANUP_MS);
         try {
           fs.rmSync(path.dirname(fSmall), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
         } catch (e) {
@@ -1221,6 +1243,7 @@ export async function run(): Promise<void> {
           combinedStats: batch.combinedStats,
           flushStats: batch.flushStats,
           frameIntervalStats: batch.frameIntervalStats,
+          asyncFlushCount: batch.asyncFlushCount,
           selBytes: batch.selBytes,
           selMessages: batchSelDelta,
           lastSelectionChanged: batchLastSel,
@@ -1239,6 +1262,7 @@ export async function run(): Promise<void> {
           combinedStats: large.combinedStats,
           flushStats: large.flushStats,
           frameIntervalStats: large.frameIntervalStats,
+          asyncFlushCount: large.asyncFlushCount,
           selBytes: large.selBytes,
           selMessages: largeSelDelta,
           rowsScrolled: large.rowsScrolled,
@@ -1267,6 +1291,17 @@ export async function run(): Promise<void> {
             curZones: editClick.afterDown.curZones,
             curUpCount: editClick.afterUp.curCount,
             editMode: editClick.afterDown.editMode,
+          },
+          cmInside: {
+            point: cmInside.point,
+            hitTarget: cmInside.hitTarget,
+            prevented: cmInside.prevented,
+            menuVisible: cmInside.menuVisible,
+            before: snapBrief(cmInside.before),
+            after: snapBrief(cmInside.after),
+            curCount: cmInside.after.curCount,
+            curBytes: cmInside.after.curBytes,
+            curZones: cmInside.after.curZones,
           },
           cmCell: {
             point: cmCell.point,
@@ -1302,6 +1337,13 @@ export async function run(): Promise<void> {
             editClick.afterDown.curCount === 1 &&
             Array.isArray(editClick.afterDown.curBytes) &&
             editClick.afterDown.curBytes[0] === 8,
+          cmInsideCurOk:
+            cmInside.after.curCount === 1 &&
+            Array.isArray(cmInside.after.curBytes) &&
+            cmInside.after.curBytes[0] === 8 &&
+            Array.isArray(cmInside.after.curZones) &&
+            cmInside.after.curZones[0] === 'ascii',
+          asyncFlushOk: Number(large.asyncFlushCount) > 0,
           cmCellCurOk:
             cmCell.after.curCount === 1 &&
             Array.isArray(cmCell.after.curBytes) &&
@@ -1406,7 +1448,10 @@ export async function run(): Promise<void> {
         Number(large.combinedStats.p95) < 2,
         `large drag combined per-step+frame P95 must stay under 2ms (got ${large.combinedStats.p95})`,
       );
-      assert.ok(Number(large.flushStats.n) > 0, 'large drag must schedule at least one coalesced rAF flush inside the frame budget');
+      assert.ok(
+        Number(large.asyncFlushCount) > 0,
+        `large drag must run async rAF flushes (got ${large.asyncFlushCount})`,
+      );
       assert.equal(large.totalCounts.rowTextWrites, 0, 'large drag pointer path must not rewrite row text');
       assert.equal(large.totalCounts.rowAppends, 0, 'large drag pointer path must not rebuild row DOM');
       assert.ok(Number(large.totalCounts.created) <= 8, `large drag must not create row elements (got ${large.totalCounts.created})`);
@@ -1427,6 +1472,12 @@ export async function run(): Promise<void> {
       assert.deepEqual(editClick.afterDown.curBytes, [8], 'edit-mode click must move .cur to the clicked byte');
       assert.deepEqual(editClick.afterDown.curZones, ['hex'], 'edit-mode click must put .cur on the clicked hex cell only');
       assert.equal(editClick.afterUp.curCount, 1, 'edit-mode click release must keep a single .cur cell');
+      assert.equal(cmInside.menuVisible, true, 'edit-mode contextmenu inside the selection must open the menu');
+      assert.equal(cmInside.after.anchorByte, 8, 'contextmenu inside the selection must preserve anchor');
+      assert.equal(cmInside.after.focusByte, 8, 'contextmenu inside the selection must preserve focus');
+      assert.equal(cmInside.after.curCount, 1, 'contextmenu inside the selection must leave exactly one .cur cell');
+      assert.deepEqual(cmInside.after.curBytes, [8], 'contextmenu inside the selection must keep .cur on the cursor byte');
+      assert.deepEqual(cmInside.after.curZones, ['ascii'], 'contextmenu inside the selection must move .cur to the active zone');
       assert.equal(cmCell.after.curCount, 1, 'edit-mode contextmenu collapse must leave exactly one .cur cell');
       assert.deepEqual(cmCell.after.curBytes, [3], 'edit-mode contextmenu must move .cur to the clicked byte');
       assert.deepEqual(cmCell.after.curZones, ['hex'], 'edit-mode contextmenu must put .cur on the clicked hex cell only');
