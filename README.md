@@ -76,10 +76,12 @@ and data dumps.
   per-line wrap heights (`wrapLines` = `0`), or a fixed visual-line height
   when `wrapLines` is set to `1`–`100`. Wrapped row heights come from
   encoding-aware estimates (exact text width for rendered lines; sampled
-  bytes/characters for the rest) with a measured fallback, so short lines do
-  not leave a spare blank visual line and long lines are not clipped. While a
-  drag selection is in progress, content-width and horizontal-scroll changes
-  are deferred until pointer release.
+  bytes/characters for the rest). Rendered rows are measured before paint and
+  unmeasured rows keep a one-way guard, so short lines do not leave a spare
+  blank visual line and rendered long lines are not clipped by the estimated
+  box. While a drag selection is in progress, content-width and
+  horizontal-scroll changes are deferred until pointer release; dragging over
+  the scrollbar zone clamps the endpoint to the nearest row's visible caret.
 - **Line editing, opt-in** — the viewer is read-only until you explicitly
   enable editing (with a confirmation). Editing replaces whole lines; Save
   (Ctrl+S) patches same-length lines in place and rewrites the file when any

@@ -1110,9 +1110,11 @@ async function t11aWrapFixture(
   file: string,
   expectedEncoding: string,
   sampleLines: number[],
-): Promise<{ failures: string[]; measured: number }> {
+): Promise<{ failures: string[]; measured: number; baseShort: number; overrides: number }> {
   const failures: string[] = [];
   let measured = 0;
+  let baseShort = 0;
+  let overrides = 0;
   const p = await openPanel(file);
   try {
     p.reveal();
@@ -1139,8 +1141,10 @@ async function t11aWrapFixture(
         const actual = r.contentLines;
         const blankPx = Math.round((r.height - actual * unit) * 10) / 10;
         const clipped = r.contentLines > alloc;
+        if (r.baseVis > 0 && r.baseVis < actual) baseShort++;
+        if (r.overrideVis > 0) overrides++;
         console.log(
-          `T11a-MEASURE|wrap|${label}|sample=${sampleLine}|line=${r.line}|alloc=${alloc}|actual=${actual}|blankPx=${blankPx}|clipped=${clipped}|textLen=${r.textLen}|visAt=${r.visAt}|baseVis=${r.baseVis}|overrideVis=${r.overrideVis}|boxH=${r.boxH}|eff=${snap.effectiveChars}`,
+          `T11a-MEASURE|wrap|${label}|sample=${sampleLine}|line=${r.line}|alloc=${alloc}|actual=${actual}|blankPx=${blankPx}|clipped=${clipped}|textLen=${r.textLen}|visAt=${r.visAt}|baseVis=${r.baseVis}|overrideVis=${r.overrideVis}|boxH=${r.boxH}|eff=${snap.effectiveChars}|entryCols=${r.entryCols}|ctWidth=${r.ctWidth}|rectLines=${r.rectLines}|rectCols=${r.rectCols}|renderedLines=${r.renderedLines}`,
         );
         if (clipped) failures.push(`${label} line ${r.line} clipped (alloc=${alloc}, actual=${actual})`);
         if (actual > 0 && alloc - actual > 1) {
@@ -1152,7 +1156,10 @@ async function t11aWrapFixture(
     p.dispose();
     await sleep(150);
   }
-  return { failures, measured };
+  console.log(
+    `T11a-MEASURE|wrap-summary|${label}|measured=${measured}|baseShort=${baseShort}|overrides=${overrides}`,
+  );
+  return { failures, measured, baseShort, overrides };
 }
 
 async function runT11aTextChecks(): Promise<void> {
@@ -1162,6 +1169,8 @@ async function runT11aTextChecks(): Promise<void> {
   const utf16File = makeUtf16Fixture();
   try {
     // 1. wrap-blank: allocated visual lines vs actual rendered content lines
+    let totalBaseShort = 0;
+    let totalOverrides = 0;
     for (const spec of [
       { label: 'cp1252', file: cpFile, enc: 'windows-1252', samples: [0, 30, 90, 180, 270] },
       { label: 'utf8-zh', file: utf8File, enc: 'utf8', samples: [0, 9, 36, 72, 108] },
@@ -1169,10 +1178,17 @@ async function runT11aTextChecks(): Promise<void> {
     ]) {
       const res = await t11aWrapFixture(spec.label, spec.file, spec.enc, spec.samples);
       failures.push(...res.failures);
+      totalBaseShort += res.baseShort;
+      totalOverrides += res.overrides;
       if (res.measured === 0) failures.push(`wrap-blank ${spec.label}: no rows measured`);
     }
+    if (totalBaseShort > 0) {
+      failures.push(`wrap-blank: baseVis underestimated actual on ${totalBaseShort} rows (overrides=${totalOverrides})`);
+    }
     if (failures.length === 0) {
-      console.log('wrap-blank PASS: allocated visual lines within 1 of actual for cp1252/utf8-zh/utf16, clipped=0');
+      console.log(
+        `wrap-blank PASS: allocated visual lines within 1 of actual for cp1252/utf8-zh/utf16, clipped=0; baseShort=0 overrides=${totalOverrides}`,
+      );
     } else {
       console.log(`T11a-FAIL|wrap-blank|${failures.slice(0, 12).join(' ; ')}`);
     }
@@ -1296,6 +1312,27 @@ async function runT11aTextChecks(): Promise<void> {
       failures.push(...skipFailures);
       console.log(`T11a-FAIL|fill-skip|${skipFailures.slice(0, 12).join(' ; ')}`);
     }
+
+    // 4. cache bound: every rendered/loaded line cache entry must be evictable;
+    // the column cache must not outlive lineCache (e4073b9 leak check).
+    const cacheFailures = await runT11aCacheCheck();
+    if (cacheFailures.length > 0) {
+      failures.push(...cacheFailures);
+      console.log(`T11a-FAIL|cache-bound|${cacheFailures.slice(0, 12).join(' ; ')}`);
+    } else {
+      console.log('cache-bound PASS: column cache stays bounded with lineCache');
+    }
+
+    // 5. drag endpoint on the scrollbar zone + pointermove buttons=0 reset
+    for (const wrap of [false, true]) {
+      const dragFailures = await runT11aDragCheck(wrap ? 'wrap' : 'nowrap', cpFile, wrap);
+      if (dragFailures.length > 0) {
+        failures.push(...dragFailures.map((f) => `drag-${wrap ? 'wrap' : 'nowrap'}: ${f}`));
+        console.log(`T11a-FAIL|drag-${wrap ? 'wrap' : 'nowrap'}|${dragFailures.slice(0, 12).join(' ; ')}`);
+      } else {
+        console.log(`drag-${wrap ? 'wrap' : 'nowrap'} PASS: scrollbar-zone drag clamps to visible content edge; buttons=0 resets drag`);
+      }
+    }
   } finally {
     rm(cpFile);
     rm(utf8File);
@@ -1304,6 +1341,80 @@ async function runT11aTextChecks(): Promise<void> {
   if (failures.length > 0) {
     throw new Error(`T11a text checks failed: ${failures.slice(0, 20).join(' ; ')}`);
   }
+}
+
+async function runT11aCacheCheck(): Promise<string[]> {
+  const failures: string[] = [];
+  const lines: string[] = [];
+  for (let i = 0; i < 7000; i++) lines.push(`${i}:${'y'.repeat(57)}`);
+  const file = makeFile('t11a-cache.txt', lines.join('\n') + '\n');
+  const p = await openPanel(file);
+  try {
+    p.reveal();
+    p.setWordWrap(true);
+    await sleep(220);
+    for (let k = 0; k < 110; k++) {
+      p.gotoLine(Math.min(6990, k * 62));
+      await sleep(24);
+    }
+    await sleep(500);
+    const snap = await p.probeTextForTest({ op: 'snapshot' });
+    console.log(
+      `T11a-MEASURE|cache|lineCache=${snap.lineCacheSize}|colCache=${snap.lineColumnsCacheSize}|totalLines=${snap.totalLines}`,
+    );
+    if (snap.lineCacheSize === 0) failures.push('lineCache is empty after scroll');
+    if (snap.lineColumnsCacheSize > snap.lineCacheSize) {
+      failures.push(`lineColumnsCache=${snap.lineColumnsCacheSize} exceeds lineCache=${snap.lineCacheSize}`);
+    }
+    if (snap.lineCacheSize > 8000) failures.push(`lineCache=${snap.lineCacheSize} exceeds bound 8000`);
+  } finally {
+    p.dispose();
+    await sleep(150);
+    rm(file);
+  }
+  return failures;
+}
+
+async function runT11aDragCheck(label: string, file: string, wrap: boolean): Promise<string[]> {
+  const failures: string[] = [];
+  const p = await openPanel(file);
+  try {
+    p.reveal();
+    p.setWordWrap(wrap);
+    await t11aReadStable(p);
+    await p.probeTextForTest({ op: 'setScroll', scrollTop: 0, scrollLeft: 0, render: true });
+    await sleep(140);
+    const control = await p.probeTextForTest({ op: 'dragSelect', fromLine: 0, fromChar: 5, rightInset: 60 });
+    const edge = await p.probeTextForTest({ op: 'dragSelect', fromLine: 0, fromChar: 5, rightInset: 4 });
+    console.log(
+      `T11a-MEASURE|drag|${label}|control|textLen=${control.selection.textLen}|contained=${JSON.stringify(control.selection.contained)}|rects=${control.selection.rectCount}|errors=${JSON.stringify(control.errors)}`,
+    );
+    console.log(
+      `T11a-MEASURE|drag|${label}|edge|textLen=${edge.selection.textLen}|contained=${JSON.stringify(edge.selection.contained)}|rects=${edge.selection.rectCount}|errors=${JSON.stringify(edge.errors)}`,
+    );
+    if (control.selection.textLen <= 0) {
+      failures.push(`control selection empty (${JSON.stringify(control.selection)})`);
+    }
+    if (edge.selection.textLen !== control.selection.textLen) {
+      failures.push(`textLen edge=${edge.selection.textLen} != control=${control.selection.textLen}`);
+    }
+    if (edge.selection.rectCount !== control.selection.rectCount) {
+      failures.push(`rectCount edge=${edge.selection.rectCount} != control=${control.selection.rectCount}`);
+    }
+    if (JSON.stringify(edge.selection.contained) !== JSON.stringify(control.selection.contained)) {
+      failures.push(
+        `contained edge=${JSON.stringify(edge.selection.contained)} != control=${JSON.stringify(control.selection.contained)}`,
+      );
+    }
+    await p.probeTextForTest({ op: 'dragAbort', fromLine: 0 });
+    const abort = await p.probeTextForTest({ op: 'snapshot' });
+    console.log(`T11a-MEASURE|drag|${label}|abort|dragActive=${abort.dragActive}`);
+    if (abort.dragActive) failures.push('textDragActive stayed true after pointermove with buttons=0');
+  } finally {
+    p.dispose();
+    await sleep(150);
+  }
+  return failures;
 }
 
 export async function main(): Promise<void> {

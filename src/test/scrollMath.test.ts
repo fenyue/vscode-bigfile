@@ -142,10 +142,17 @@ test('visLinesOf: ceil(length/effective) with no unconditional +1; cap scales wi
   assert.equal(visLinesOf(0, 40), 1); // empty line still occupies one row
   assert.equal(visLinesOf(-5, 40), 1); // unknown length degrades to a single row
   assert.equal(visLinesOf(80, 0), 80); // guard: non-positive budget degrades to 1 column
-  // Narrow viewport: the ceiling follows maxChars instead of a fixed 100.
-  assert.equal(visLinesOf(100000, 15, 2000), Math.ceil(2000 / 15) + 2);
-  assert.equal(visLinesOf(100000, 15), Math.ceil(2000 / 15) + 2);
+  // Narrow viewport / high zoom: the cap follows maxChars × wide-column factor
+  // (2000 code units × 2 columns for CJK / UTF-16), not a fixed 100 lines.
+  assert.equal(visLinesOf(100000, 15, 2000), Math.max(100, Math.ceil(4000 / 15) + 2));
+  assert.equal(visLinesOf(100000, 15), Math.max(100, Math.ceil(4000 / 15) + 2));
+  assert.equal(visLinesOf(4000, 29, 2000), Math.ceil(4000 / 29));
+  assert.equal(visLinesOf(4000, 15, 2000), Math.ceil(4000 / 15));
   assert.equal(visLinesOf(1000, 100, 500), 10);
+  // UTF-16 Chinese: 2000 code units × 2 display columns = 4000 columns must
+  // fit at high zoom (~29 effective chars) and in narrow windows.
+  assert.equal(visLinesOf(2000 * 2, 29, 2000), Math.ceil(4000 / 29));
+  assert.equal(visLinesOf(2000 * 2, 20, 2000), Math.ceil(4000 / 20));
 });
 
 test('uniform rows degenerate to the old formulas exactly (lineToScroll) / ±1 line (inverse)', () => {
@@ -369,8 +376,8 @@ test('displayedLineBytes: giant lines cap at display-column budget; short lines 
   assert.ok(visLinesOf(giant, 69) * 18 < 1800, 'long-line row height drops below 1800px at 69 cols');
   assert.equal(visLinesOf(giant, 40), 100);
   assert.equal(visLinesOf(displayedLineBytes(2000), 40), 50);
-  // Narrow viewport: cap grows past 100 from maxChars (ceil(2000/20)+2 = 102).
-  assert.equal(visLinesOf(giant, 20), Math.max(100, Math.ceil(2000 / 20) + 2));
+  // Narrow viewport: the actual 4000 columns fit (cap ceiling is ceil(4000/20)+2 = 202).
+  assert.equal(visLinesOf(giant, 20), Math.ceil(4000 / 20));
   assert.equal(visLinesOf(displayedLineBytes(500), 100), visLinesOf(500, 100));
   assert.equal(visLinesOf(displayedLineBytes(4000), 40), visLinesOf(4000, 40));
 });
@@ -412,6 +419,34 @@ test('textColumns: wide CJK glyphs use measured width and tabs expand to stops',
   assert.equal(textColumns('\t'), 4);
   assert.equal(textColumns('ab\t'), 4);
   assert.equal(textColumns(''), 0);
+});
+
+test('textColumns: emoji wide ranges, regional indicators, zero-width modifiers and combining marks', () => {
+  // Emoji blocks absent from the old table render two columns.
+  assert.equal(textColumns('🚀'), 2); // U+1F680 (U+1F680..1F6FF)
+  assert.equal(textColumns('🩷'), 2); // U+1FA77 (U+1FA70..1FAFF)
+  assert.equal(textColumns('☀'), 2); // U+2600 (U+2600..27BF)
+  // Regional-indicator pairs form one 2-column flag; a lone RI is wide too.
+  assert.equal(textColumns('🇨🇳'), 2);
+  assert.equal(textColumns('🇨'), 2);
+  // Zero-width code points do not consume a column.
+  assert.equal(textColumns('e\u0301'), 1); // combining acute
+  assert.equal(textColumns('a\ufe0f'), 1); // VS16 on non-wide base
+  assert.equal(textColumns('👍🏽'), 2); // skin-tone modifier
+  assert.equal(textColumns('👨‍👩‍👧‍👦'), 2); // ZWJ family is one wide cluster
+  assert.equal(textColumns('ab\u200dcd'), 4); // ZWJ itself is zero width
+  // GBK / Big5 give two display columns for a wide CJK glyph decoded via TextDecoder.
+  const gbk = new TextDecoder('gbk').decode(new Uint8Array([0xd6, 0xd0])); // 中
+  const big5 = new TextDecoder('big5').decode(new Uint8Array([0xa4, 0xa4])); // 中
+  assert.equal(gbk, '中');
+  assert.equal(big5, '中');
+  assert.equal(textColumns(gbk), 2);
+  assert.equal(textColumns(big5), 2);
+  // Encoding-aware display length for legacy CJK encodings stays in the 2-col family.
+  assert.equal(encodingFamilyOf('gbk'), 'multibyte');
+  assert.equal(encodingFamilyOf('big5'), 'multibyte');
+  assert.equal(displayLengthOfLine(4001, 2000, 'gbk', 2, 2), 4000);
+  assert.equal(displayLengthOfLine(4001, 2000, 'big5', 2, 2), 4000);
 });
 
 test('insertIndexOrdered: lower_bound insertion keeps line numbers ascending', () => {

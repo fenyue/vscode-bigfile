@@ -59,21 +59,31 @@ export function scrollToLine(scrollTop: number, total: number, spacerH: number, 
 // beyond it. Spacer height, scroll mapping and row positioning all read this
 // one table, so the three consumers can never disagree about a line's place.
 
+/** Max display columns per maxChars code unit: wide CJK/emoji glyphs render
+ * two columns while the host truncates by UTF-16 code units. */
+export const MAX_DISPLAY_COLS_PER_CHAR = 2;
+
 /** Visual lines a line of `lineLength` display columns needs when the wrap
  * column budget is `effectiveChars`. No unconditional extra line: the row box
  * is sized to display content, and render's measured-height guard only ever
  * raises a row when real glyph metrics need another visual line. The cap is
- * derived from maxChars (not a fixed 100) so narrow viewports never truncate
+ * derived from the maximum display columns (maxChars × wide-column factor,
+ * default 2 for CJK/UTF-16) so narrow viewports and high zoom never truncate
  * the allocation and overflow hidden. */
 export function visLinesOf(
   lineLength: number,
   effectiveChars: number,
   maxChars: number = MAX_LINE_DISPLAY_CHARS_DEFAULT,
+  maxDisplayCols?: number,
 ): number {
   const b = Number.isFinite(lineLength) && lineLength > 0 ? lineLength : 0;
   const e = Number.isFinite(effectiveChars) && effectiveChars > 0 ? effectiveChars : 1;
   const mc = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : MAX_LINE_DISPLAY_CHARS_DEFAULT;
-  const cap = Math.max(100, Math.ceil(mc / e) + 2);
+  const maxCols =
+    typeof maxDisplayCols === 'number' && Number.isFinite(maxDisplayCols) && maxDisplayCols > 0
+      ? Math.max(mc, maxDisplayCols)
+      : mc * MAX_DISPLAY_COLS_PER_CHAR;
+  const cap = Math.max(100, Math.ceil(maxCols / e) + 2);
   return Math.min(cap, Math.max(1, Math.ceil(b / e)));
 }
 
@@ -111,9 +121,8 @@ function clampRatio(v: number, lo: number, hi: number, fallback: number): number
   return v;
 }
 
-/** Max content bytes the host can display for one line at `maxChars` code
- * units: single-byte encodings keep 1 byte/unit, UTF-16 keeps 2 bytes/unit,
- * multibyte encodings scale by the sampled bytes/char ratio. */
+/** @deprecated Test-only compatibility helper; production layout uses the
+ * encoding-aware `displayLengthOfLine` / `maxCols` cap path instead. */
 export function maxDisplayBytesFor(
   maxChars: number,
   encoding: string = 'utf8',
@@ -236,6 +245,8 @@ export const MAX_DISPLAY_BYTES_DEFAULT = Math.min(
   Math.max(16, MAX_LINE_DISPLAY_CHARS_DEFAULT) * 2,
 );
 
+/** @deprecated Test-only compatibility helper; production code uses
+ * `displayLengthOfLine` and measured rendered columns. */
 export function displayedLineBytes(
   lineBytes: number,
   maxDisplayBytes: number = MAX_DISPLAY_BYTES_DEFAULT,
@@ -249,17 +260,66 @@ export function displayedLineBytes(
   return Math.min(bytes, cap);
 }
 
+const COMBINING_MARK_RE = /\p{M}/u;
+
+/** Zero-width code points: combining marks, ZWJ/VS16/variation selectors,
+ * skin-tone modifiers, zero-width format characters and emoji tag chars. */
+function isZeroWidthCodePoint(cp: number): boolean {
+  if (cp === 0x200b || cp === 0x200c || cp === 0x200e || cp === 0x200f || cp === 0x2060 || cp === 0xfeff) {
+    return true;
+  }
+  if (cp >= 0xfe00 && cp <= 0xfe0f) return true; // VS1..VS16
+  if (cp >= 0xe0100 && cp <= 0xe01ef) return true; // variation selectors supplement
+  if (cp >= 0x1f3fb && cp <= 0x1f3ff) return true; // emoji skin-tone modifiers
+  if (cp >= 0xe0020 && cp <= 0xe007f) return true; // emoji tag sequence
+  if (cp >= 0x0300) return COMBINING_MARK_RE.test(String.fromCodePoint(cp));
+  return false;
+}
+
+function isRegionalIndicatorCodePoint(cp: number): boolean {
+  return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
 /** Display columns of decoded text: East Asian wide glyphs take `wideCols`
- * columns (measured from the live font), tabs advance to the next stop. */
+ * columns (measured from the live font), tabs advance to the next stop.
+ * Wide emoji blocks, regional-indicator pairs and zero-width modifiers follow
+ * the browser's actual glyph advances closely enough for wrap allocation. */
 export function textColumns(text: string, wideCols = 2, tabWidth = 4): number {
   const w = Number.isFinite(wideCols) && wideCols > 0 ? wideCols : 2;
   const tw = Number.isFinite(tabWidth) && tabWidth > 0 ? Math.floor(tabWidth) : 4;
   let cols = 0;
+  let joinNext = false;
+  let regionalOpen = false;
   for (const ch of text) {
     const cp = ch.codePointAt(0) ?? 0;
     if (cp === 9) {
       cols += tw - (cols % tw);
-    } else if (cp >= 0x20 && isWideCodePoint(cp)) {
+      joinNext = false;
+      regionalOpen = false;
+      continue;
+    }
+    if (cp === 0x200d) {
+      joinNext = true; // ZWJ joins the next wide emoji component into this cluster
+      regionalOpen = false;
+      continue;
+    }
+    if (isZeroWidthCodePoint(cp)) continue;
+    if (isRegionalIndicatorCodePoint(cp)) {
+      joinNext = false;
+      if (regionalOpen) {
+        regionalOpen = false; // second half of a flag pair adds no column
+      } else {
+        regionalOpen = true;
+        cols += w;
+      }
+      continue;
+    }
+    regionalOpen = false;
+    if (joinNext) {
+      joinNext = false;
+      if (isWideCodePoint(cp)) continue; // joined emoji component: zero extra width
+    }
+    if (cp >= 0x20 && isWideCodePoint(cp)) {
       cols += w;
     } else {
       cols += 1;
@@ -273,6 +333,7 @@ function isWideCodePoint(cp: number): boolean {
     (cp >= 0x1100 && cp <= 0x115f) ||
     cp === 0x2329 ||
     cp === 0x232a ||
+    (cp >= 0x2600 && cp <= 0x27bf) || // misc symbols / dingbats (emoji wide)
     (cp >= 0x2e80 && cp <= 0x303e) ||
     (cp >= 0x3041 && cp <= 0x33ff) ||
     (cp >= 0x3400 && cp <= 0x4dbf) ||
@@ -284,7 +345,9 @@ function isWideCodePoint(cp: number): boolean {
     (cp >= 0xff00 && cp <= 0xff60) ||
     (cp >= 0xffe0 && cp <= 0xffe6) ||
     (cp >= 0x1f300 && cp <= 0x1f64f) ||
+    (cp >= 0x1f680 && cp <= 0x1f6ff) ||
     (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+    (cp >= 0x1fa70 && cp <= 0x1faff) ||
     (cp >= 0x20000 && cp <= 0x3fffd)
   );
 }

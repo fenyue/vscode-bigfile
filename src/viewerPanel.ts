@@ -60,6 +60,8 @@ import type {
   ReloadMsg,
 } from './protocol.js';
 
+declare const __BIGFILE_PROBE__: boolean;
+
 export interface ViewerConfig {
   autoOpenThresholdMB: number;
   maxLineDisplayChars: number;
@@ -81,7 +83,7 @@ export type SaveResult = { ok: true } | { ok: false; error: string };
 
 /** T11a test-only text probe request (never sent in normal operation). */
 export interface TextProbeRequest {
-  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection';
+  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort';
   scrollTop?: number;
   scrollLeft?: number;
   render?: boolean;
@@ -89,6 +91,7 @@ export interface TextProbeRequest {
   fromChar?: number;
   toLine?: number;
   toChar?: number;
+  rightInset?: number;
 }
 
 export interface TextProbeRow {
@@ -100,6 +103,8 @@ export interface TextProbeRow {
   textLen: number;
   spanH: number;
   renderedLines: number;
+  rectLines: number;
+  rectCols: number;
   contentLines: number;
   visAt: number;
   baseVis: number;
@@ -112,6 +117,7 @@ export interface TextProbeRow {
   inlineHeight: string;
   rawBytes: number;
   entryTotal: number;
+  entryCols: number;
 }
 
 export interface TextProbeSelectionPoint {
@@ -130,6 +136,7 @@ export interface TextProbeSelection {
   anchor: TextProbeSelectionPoint;
   focus: TextProbeSelectionPoint;
   contained: number[];
+  rectCount: number;
 }
 
 export interface TextProbeStability {
@@ -168,7 +175,16 @@ export interface TextProbeSnapshot {
   domOrderScrambled: boolean;
   selection: TextProbeSelection;
   nodeStability: TextProbeStability;
+  lineCacheSize: number;
+  lineColumnsCacheSize: number;
+  dragActive: boolean;
+  degraded?: Record<string, number>;
   errors: string[];
+}
+
+/** Test-only bridge method, installed on the prototype in dev/test builds. */
+export interface BigFileViewerPanel {
+  probeTextForTest(req: TextProbeRequest, timeoutMs?: number): Promise<TextProbeSnapshot>;
 }
 
 interface SearchHit {
@@ -537,12 +553,12 @@ export class BigFileViewerPanel {
   private resolveReady!: () => void;
   /** Integration-test webview probe waiters (resolved by webviewProbe). */
   private readonly probeResolvers: ((p: WebviewProbeMsg) => void)[] = [];
-  /** T11a text probe waiters, keyed by request seq. */
-  private readonly textProbePending = new Map<
+  /** T11a text probe waiters (dev/test builds only), keyed by request seq. */
+  private readonly probePending = new Map<
     number,
     { resolve: (p: TextProbeSnapshot) => void; timer: NodeJS.Timeout }
   >();
-  private textProbeSeq = 0;
+  private probeSeq = 0;
 
   constructor(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig, binary = false) {
     this.uri = uri;
@@ -624,6 +640,8 @@ export class BigFileViewerPanel {
       /* fd may already be gone after a rewrite */
     }
     for (const d of this.disposables.splice(0)) d.dispose();
+    for (const [, p] of this.probePending) clearTimeout(p.timer);
+    this.probePending.clear();
     this.resolveReady(); // never leave the test bridge hanging
   }
 
@@ -730,16 +748,18 @@ export class BigFileViewerPanel {
 
   private onMessage(e: unknown): void {
     if (this.disposed) return;
-    const rawType = (e as { type?: string } | null)?.type;
-    if (rawType === 'textProbeResult') {
-      const p = e as TextProbeSnapshot;
-      const waiter = this.textProbePending.get(p.seq);
-      if (waiter) {
-        clearTimeout(waiter.timer);
-        this.textProbePending.delete(p.seq);
-        waiter.resolve(p);
+    if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+      const rawType = (e as { type?: string } | null)?.type;
+      if (rawType === 'textProbeResult') {
+        const p = e as TextProbeSnapshot;
+        const waiter = this.probePending.get(p.seq);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          this.probePending.delete(p.seq);
+          waiter.resolve(p);
+        }
+        return;
       }
-      return;
     }
     const m = e as WebviewToHostMsg | ReplaceOneMsg | ReplaceAllMsg | BinaryWebviewToHostMsg;
     switch (m.type) {
@@ -2171,19 +2191,6 @@ export class BigFileViewerPanel {
     this.post(this.reloadMsg());
   }
 
-  /** T11a: drive the test-only text probe in the live webview. */
-  probeTextForTest(req: TextProbeRequest, timeoutMs = 4000): Promise<TextProbeSnapshot> {
-    const seq = ++this.textProbeSeq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.textProbePending.delete(seq);
-        reject(new Error(`text probe timed out: ${req.op}`));
-      }, timeoutMs);
-      this.textProbePending.set(seq, { resolve, timer });
-      this.post({ type: 'textProbe', seq, ...req });
-    });
-  }
-
   /** Ask the live webview for its DOM state (T8a integration assertions). */
   probeWebviewForTest(timeoutMs = 3000, setScrollLeft?: number): Promise<WebviewProbeMsg> {
     return new Promise((resolve, reject) => {
@@ -2247,4 +2254,30 @@ function readEditorTabSize(): number {
   }
   const n = Math.floor(Number(v));
   return Number.isFinite(n) && n > 0 && n <= 16 ? n : 4;
+}
+
+// Test-only text probe bridge: entirely eliminated from production builds.
+// typeof guard keeps plain Node unit tests loadable where the compile-time
+// define is absent; esbuild folds the whole condition to false in production.
+if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+  BigFileViewerPanel.prototype.probeTextForTest = function (
+    this: BigFileViewerPanel,
+    req: TextProbeRequest,
+    timeoutMs = 4000,
+  ): Promise<TextProbeSnapshot> {
+    const self = this as unknown as {
+      probeSeq: number;
+      probePending: Map<number, { resolve: (p: TextProbeSnapshot) => void; timer: NodeJS.Timeout }>;
+      post(msg: unknown): void;
+    };
+    const seq = ++self.probeSeq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        self.probePending.delete(seq);
+        reject(new Error(`text probe timed out: ${req.op}`));
+      }, timeoutMs);
+      self.probePending.set(seq, { resolve, timer });
+      self.post({ type: 'textProbe', seq, ...req });
+    });
+  };
 }

@@ -14,6 +14,7 @@ async function main() {
     target: 'node16', // match engines.vscode ^1.75 (Electron 22 / Node 16 host)
     outdir: 'out',
     external: ['vscode'],
+    define: { __BIGFILE_PROBE__: production ? 'false' : 'true' },
     minify: production,
     sourcemap: !production,
     logLevel: 'info',
@@ -25,6 +26,7 @@ async function main() {
     platform: 'browser',
     target: 'es2020',
     outfile: 'out/webview.bundle.js',
+    define: { __BIGFILE_PROBE__: production ? 'false' : 'true' },
     minify: production,
     sourcemap: false, // never ship sourcemaps inside the injected webview HTML
     logLevel: 'info',
