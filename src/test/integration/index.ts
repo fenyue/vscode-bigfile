@@ -150,6 +150,79 @@ async function waitScanDone(panel: PanelBridge, totalLines: number, timeoutMs = 
   assert.fail(`line scan must finish at ${totalLines} lines (scanDone=${st.scanDone}, totalLines=${st.totalLines})`);
 }
 
+// ---- T11c binary-selection probe channel (test-only) ----
+// The integration suite talks directly to the live webview's binary probe
+// actions (pointer dispatch + DOM/layout counters), matching the scout probe.
+
+type ProbeData = Record<string, any>;
+
+interface RawWebviewLike {
+  postMessage(msg: unknown): Thenable<boolean>;
+  onDidReceiveMessage(listener: (msg: unknown) => void): { dispose(): void };
+}
+
+interface BinaryProbeHost {
+  selMessages: number;
+  send(action: string, params?: Record<string, unknown>): Promise<ProbeData>;
+  dispose(): void;
+}
+
+function attachBinaryProbe(panel: PanelBridge): BinaryProbeHost {
+  const raw = panel as unknown as { panel?: { webview?: RawWebviewLike } };
+  const webview = raw.panel?.webview;
+  assert.ok(webview, 'raw webview channel must be reachable for the T11c binary probe');
+  const pending = new Map<number, { resolve: (v: ProbeData) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  let rid = 0;
+  const host: BinaryProbeHost = {
+    selMessages: 0,
+    send(action, params) {
+      return new Promise<ProbeData>((resolve, reject) => {
+        const id = ++rid;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`binary probe timeout action=${action} id=${id}`));
+        }, 30000);
+        pending.set(id, { resolve, reject, timer });
+        void webview.postMessage({ type: 'binaryTestAction', id, action, params: params ?? {} });
+      });
+    },
+    dispose() {
+      for (const p of pending.values()) clearTimeout(p.timer);
+      pending.clear();
+      sub.dispose();
+    },
+  };
+  const sub = webview.onDidReceiveMessage((msg: unknown) => {
+    if (!msg || typeof msg !== 'object') return;
+    const m = msg as { type?: string; id?: number; ok?: boolean; data?: ProbeData; error?: string };
+    if (m.type === 'selectionChanged') {
+      host.selMessages++;
+      return;
+    }
+    if (m.type === 'binaryTestResult' && typeof m.id === 'number') {
+      const p = pending.get(m.id);
+      if (!p) return;
+      pending.delete(m.id);
+      clearTimeout(p.timer);
+      if (m.ok) p.resolve(m.data ?? {});
+      else p.reject(new Error(`binary probe action failed: ${m.error ?? 'unknown'}`));
+    }
+  });
+  return host;
+}
+
+function binaryProbeLayoutReads(counts: ProbeData): number {
+  return (
+    Number(counts.readClientHeight ?? 0) +
+    Number(counts.readClientWidth ?? 0) +
+    Number(counts.readOffsetWidth ?? 0) +
+    Number(counts.readOffsetHeight ?? 0) +
+    Number(counts.readScrollWidth ?? 0) +
+    Number(counts.readScrollHeight ?? 0) +
+    Number(counts.readGbr ?? 0)
+  );
+}
+
 async function openPanel(file: string): Promise<PanelBridge> {
   const panel = (await vscode.commands.executeCommand('viewbigfile.openFile', vscode.Uri.file(file))) as PanelBridge | undefined;
   assert.ok(panel, 'openFile must return the panel instance (test bridge)');
@@ -981,6 +1054,202 @@ export async function run(): Promise<void> {
     assert.equal(after9[1], 0xad, 'neighbouring byte 1 must stay untouched');
     assert.equal(after9[2], 0xbe, 'neighbouring byte 2 must stay untouched');
     assert.equal(after9[3], 0xef, 'neighbouring byte 3 must stay untouched');
+
+    // 10. binary selection probe (T11c): coordinate hit-testing, coalesced
+    //     selection updates and pointer lifecycle on the live webview.
+    const bprobe = attachBinaryProbe(bp);
+    try {
+      await bprobe.send('reset');
+      const click1 = await bprobe.send('click', { byte: 8, zone: 'hex' });
+      const click2 = await bprobe.send('click', { byte: 18, zone: 'hex', shiftKey: true });
+      const gaps = (await bprobe.send('gapClicks')) as ProbeData[];
+      const loading = await bprobe.send('loadingClick', { targetRow: 3000 });
+      const stuck = await bprobe.send('stuckDrag', { byteA: 0 });
+      const bounds = await bprobe.send('boundsDrag', { targetRow: 10 });
+      const selBeforeBatch = bprobe.selMessages;
+      const batch = await bprobe.send('dragBatch', { steps: 120 });
+      await sleep(120);
+      const batchSelDelta = bprobe.selMessages - selBeforeBatch;
+      const selBeforeLarge = bprobe.selMessages;
+      const large = await bprobe.send('dragLarge', { steps: 120, sweepSteps: 20, intervalMs: 8, rowsPerScroll: 1 });
+      await sleep(120);
+      const largeSelDelta = bprobe.selMessages - selBeforeLarge;
+
+      const snapBrief = (s: ProbeData): Record<string, unknown> => ({
+        anchor: s.anchorByte,
+        focus: s.focusByte,
+        sel: s.selCount,
+        dragging: s.dragging,
+        filled: s.filledCellCount,
+      });
+      console.log(
+        `HEXSEL-BIGFILE PROBE clickShift ${JSON.stringify({
+          click1: { down: snapBrief(click1.afterDown), up: snapBrief(click1.afterUp) },
+          click2: { down: snapBrief(click2.afterDown), up: snapBrief(click2.afterUp) },
+        })}`,
+      );
+      console.log(
+        `HEXSEL-BIGFILE PROBE gaps ${JSON.stringify(
+          gaps.map((g) => ({
+            name: g.name,
+            expectedByte: g.expectedByte,
+            point: g.point,
+            hitTarget: g.hitTarget,
+            hitByte: g.hitByte,
+            downPrevented: g.downPrevented,
+            down: snapBrief(g.afterDown),
+            up: snapBrief(g.afterUp),
+          })),
+        )}`,
+      );
+      console.log(
+        `HEXSEL-BIGFILE PROBE loadingClick ${JSON.stringify({
+          point: loading.point,
+          targetRow: loading.targetRow,
+          expectedRow: loading.expectedRow,
+          hitTarget: loading.hitTarget,
+          hitByte: loading.hitByte,
+          downPrevented: loading.downPrevented,
+          before: snapBrief(loading.before),
+          down: snapBrief(loading.afterDown),
+          afterLoad: snapBrief(loading.afterLoad),
+          painted: loading.painted,
+        })}`,
+      );
+      console.log(
+        `HEXSEL-BIGFILE PROBE stuckDrag ${JSON.stringify({
+          afterDown: snapBrief(stuck.afterDown),
+          afterMoveBtn1: snapBrief(stuck.afterMoveBtn1),
+          afterMoveBtn0_noUp: snapBrief(stuck.afterMoveBtn0_noUp),
+          afterUpThenMoveBtn0: snapBrief(stuck.afterUpThenMoveBtn0),
+        })}`,
+      );
+      console.log(
+        `HEXSEL-BIGFILE PROBE boundsDrag ${JSON.stringify({
+          targetRow: bounds.targetRow,
+          expected: bounds.expected,
+          downPrevented: bounds.downPrevented,
+          afterDown: snapBrief(bounds.afterDown),
+          afterAbove: snapBrief(bounds.afterAbove),
+          afterBelowLeft: snapBrief(bounds.afterBelowLeft),
+          afterBelowRight: snapBrief(bounds.afterBelowRight),
+          post: snapBrief(bounds.post),
+        })}`,
+      );
+      console.log(
+        `HEXSEL-BIGFILE PROBE dragBatch ${JSON.stringify({
+          stepStats: batch.stepStats,
+          selBytes: batch.selBytes,
+          selMessages: batchSelDelta,
+          post: snapBrief(batch.post),
+          counts: {
+            created: batch.totalCounts.created,
+            rowTextWrites: batch.totalCounts.rowTextWrites,
+            rowAppends: batch.totalCounts.rowAppends,
+            layoutReads: binaryProbeLayoutReads(batch.totalCounts),
+          },
+        })}`,
+      );
+      console.log(
+        `HEXSEL-BIGFILE PROBE dragLarge ${JSON.stringify({
+          stepStats: large.stepStats,
+          selBytes: large.selBytes,
+          selMessages: largeSelDelta,
+          rowsScrolled: large.rowsScrolled,
+          post: snapBrief(large.post),
+          counts: {
+            created: large.totalCounts.created,
+            rowTextWrites: large.totalCounts.rowTextWrites,
+            rowAppends: large.totalCounts.rowAppends,
+            layoutReads: binaryProbeLayoutReads(large.totalCounts),
+          },
+        })}`,
+      );
+
+      // single click + shift extend
+      assert.equal(click1.downPrevented, true, 'binary pointerdown inside content must preventDefault');
+      assert.equal(click1.afterDown.anchorByte, 8, 'single click must set anchor to the clicked byte');
+      assert.equal(click1.afterDown.focusByte, 8, 'single click must set focus = anchor');
+      assert.equal(click1.afterDown.selCount, 2, 'single click must paint hex + ascii cells of the byte');
+      assert.equal(click1.afterUp.dragging, false, 'single click pointerup must end dragging');
+      assert.equal(click2.downPrevented, true, 'shift-click pointerdown inside content must preventDefault');
+      assert.equal(click2.afterDown.anchorByte, 8, 'shift-click must keep the existing anchor');
+      assert.equal(click2.afterDown.focusByte, 18, 'shift-click must extend focus to the clicked byte');
+      assert.equal(click2.afterDown.selCount, 22, 'shift-click must paint both zones across the range');
+      assert.equal(click2.afterDown.dragging, true, 'shift-click pointerdown starts dragging');
+      assert.equal(click2.afterUp.dragging, false, 'shift-click pointerup ends dragging');
+
+      // four gap classes select the nearest cell on pointerdown
+      for (const g of gaps) {
+        assert.equal(g.downPrevented, true, `gap ${g.name} pointerdown must preventDefault`);
+        assert.equal(g.afterDown.anchorByte, g.expectedByte, `gap ${g.name} must press-select the nearest byte`);
+        assert.equal(g.afterDown.focusByte, g.expectedByte, `gap ${g.name} must set focus=anchor`);
+        assert.ok(Number(g.afterDown.selCount) >= 2, `gap ${g.name} must paint the selected cells (got ${g.afterDown.selCount})`);
+        assert.equal(g.afterUp.dragging, false, `gap ${g.name} pointerup must end dragging`);
+      }
+
+      // loading row: coordinate mapping lands anchor before data arrives, then paints
+      assert.equal(loading.before.filledCellCount, 0, 'loading click fixture must start with unfilled rows');
+      assert.equal(loading.downPrevented, true, 'loading-row pointerdown must preventDefault');
+      assert.ok(Number(loading.afterDown.anchorByte) >= 0, 'click on an unloaded row must still set the anchor');
+      assert.equal(loading.afterDown.focusByte, loading.afterDown.anchorByte, 'loading click must collapse anchor=focus');
+      assert.equal(
+        Math.floor(Number(loading.afterDown.anchorByte) / 16),
+        loading.expectedRow,
+        `loading click row must come from coordinate math (expected row ${loading.expectedRow}, got byte ${loading.afterDown.anchorByte})`,
+      );
+      assert.equal(loading.painted, true, 'selection must be painted once the loading row data arrives');
+      assert.ok(Number(loading.afterLoad.selCount) >= 2, 'loaded selection must paint both zones');
+
+      // lost pointerup / buttons=0 guard
+      assert.equal(stuck.afterDown.anchorByte, 0, 'stuck-drag down anchors byte 0');
+      assert.equal(stuck.afterMoveBtn1.focusByte, 16, 'buttons=1 move extends focus to byte 16');
+      assert.equal(stuck.afterMoveBtn1.dragging, true, 'buttons=1 move keeps dragging active');
+      assert.equal(stuck.afterMoveBtn0_noUp.focusByte, 16, 'buttons=0 move must not change the selection');
+      assert.equal(stuck.afterMoveBtn0_noUp.dragging, false, 'buttons=0 move must reset dragging');
+      assert.equal(stuck.afterUpThenMoveBtn0.focusByte, 16, 'moves after the reset must stay ignored');
+
+      // dragging outside the content clamps to the first/last visible byte
+      assert.equal(bounds.downPrevented, true, 'bounds-drag pointerdown must preventDefault');
+      assert.equal(bounds.afterDown.anchorByte, bounds.expected.topFirst, 'bounds drag anchors the top visible byte');
+      assert.equal(bounds.afterAbove.focusByte, bounds.expected.topFirst, 'dragging above must clamp to the first visible byte');
+      assert.equal(bounds.afterBelowLeft.focusByte, bounds.expected.bottomFirst, 'dragging below-left must clamp to the first byte of the last visible row');
+      assert.equal(bounds.afterBelowRight.focusByte, bounds.expected.bottomLast, 'dragging below-right must clamp to the last visible byte');
+      assert.equal(bounds.post.dragging, false, 'bounds drag pointerup ends dragging');
+
+      // same-frame batch drag: coalesced selection posts + zero row rebuild/layout reads
+      assert.ok(batchSelDelta >= 1, 'batch drag must still notify selectionChanged on flush');
+      assert.ok(
+        batchSelDelta <= 2,
+        `synchronous 120-step drag must coalesce selectionChanged to <=2 posts (got ${batchSelDelta})`,
+      );
+      assert.equal(batch.totalCounts.rowTextWrites, 0, 'batch drag must not rewrite row text');
+      assert.equal(batch.totalCounts.rowAppends, 0, 'batch drag must not rebuild row DOM');
+      assert.ok(Number(batch.totalCounts.created) <= 8, `batch drag must not create row elements (got ${batch.totalCounts.created})`);
+      assert.equal(binaryProbeLayoutReads(batch.totalCounts), 0, 'batch drag pointer path must do zero layout reads');
+      assert.equal(batch.post.anchorByte, batch.fromByte, 'batch drag anchor is the first clicked byte');
+      assert.equal(batch.post.focusByte, batch.toByte, 'batch drag focus lands on the last target byte');
+      assert.equal(batch.post.dragging, false, 'batch drag pointerup ends dragging');
+
+      // ~120 steps/sec drag across ~2000 bytes with scrolling
+      assert.equal(large.intervalMs, 8, 'large drag uses an ~8ms (120Hz) step cadence');
+      assert.ok(
+        Number(large.selBytes) >= 1900 && Number(large.selBytes) <= 2300,
+        `large drag must select ~2000 bytes (got ${large.selBytes})`,
+      );
+      assert.ok(Number(large.stepStats.p95) < 2, `large drag per-step P95 must stay under 2ms (got ${large.stepStats.p95})`);
+      assert.equal(large.totalCounts.rowTextWrites, 0, 'large drag pointer path must not rewrite row text');
+      assert.equal(large.totalCounts.rowAppends, 0, 'large drag pointer path must not rebuild row DOM');
+      assert.ok(Number(large.totalCounts.created) <= 8, `large drag must not create row elements (got ${large.totalCounts.created})`);
+      assert.equal(binaryProbeLayoutReads(large.totalCounts), 0, 'large drag pointer path must do zero layout reads');
+      assert.equal(large.post.dragging, false, 'large drag pointerup ends dragging');
+      assert.ok(largeSelDelta >= 1 && largeSelDelta <= Number(large.steps) + 2, `large drag selection posts stay bounded (got ${largeSelDelta})`);
+
+      console.log('hexsel-bigfile PASS');
+    } finally {
+      bprobe.dispose();
+    }
+
     bp.dispose();
   } finally {
     rm(fBin);

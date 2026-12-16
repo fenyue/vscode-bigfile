@@ -57,6 +57,8 @@ import type {
   BinaryRowJson,
   BinaryHostToWebviewMsg,
   BinarySearchExtras,
+  BinaryTestActionMsg,
+  BinaryTestResultMsg,
   BytesPerGroup,
   ProbeWebviewMsg,
   RowRun,
@@ -286,6 +288,32 @@ let binaryWidthDirty = true;
 let lastStatusText = '';
 /** Count of handled reload messages (test probe synchronization only). */
 let reloadCount = 0;
+/** Last painted binary selection range (inclusive); -1/-1 = nothing painted. */
+let paintedSelLo = -1;
+let paintedSelHi = -1;
+/** Pending coalesced selection flush (rAF) for pointer drags (T11c). */
+let binarySelFlushFrame = 0;
+let binarySelFlushDirty = false;
+let binaryPointerId: number | null = null;
+/** Cached binary grid geometry for pointer hit-testing (T11c): scroller
+ * client box + per-column cell x ranges in scroller content coordinates.
+ * Refreshed only on layout changes so pointermove never reads layout. */
+interface BinaryGridCellGeom {
+  zone: 'hex' | 'ascii';
+  col: number;
+  left: number;
+  right: number;
+  center: number;
+}
+interface BinaryGridGeom {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  cells: readonly BinaryGridCellGeom[];
+}
+let binaryGridGeom: BinaryGridGeom | undefined;
+let binaryGridGeomDirty = true;
 
 const lineCache = new Map<number, LineEntry>();
 const tokenCache = new Map<number, { text: string; tokens: Token[] }>();
@@ -969,6 +997,7 @@ function applyRowMetrics(): void {
   // Column width depends on font metrics and the binary grid: mark it stale
   // here (resize/zoom/config/init all funnel through this writer).
   if (binaryMode) binaryWidthDirty = true;
+  binaryGridGeomDirty = true;
   // Binary rows live on their own 20/12 grid (fatal-item #6): the text 18/10
   // baseline never mixes into the hex layout.
   unitRowH = binaryMode ? hexUnitRowHeight(currentFontPx()) : unitRowHeight(currentFontPx());
@@ -1532,12 +1561,18 @@ function renderBinary(): void {
     fillBinaryRow(i, r);
   }
   applyBinaryContentWidth();
+  if (binaryGridGeomDirty || !binaryGridGeom) refreshBinaryGridGeom();
   // Fetch only the first contiguous missing run (not the whole window): a
   // one-row scroll becomes a 1-row reqRows; disjoint gaps fill one run per
   // reply via the render the rows handler triggers. An in-flight request that
   // already covers the run's start is awaited instead of duplicated.
   const missingRun = firstMissingRowRun(lo, hi, hasBinaryRow);
   if (missingRun) sendBinaryRows(missingRun);
+  // A full binary repaint (rows/scroll/reload) resets the painted baseline so
+  // the next delta paint starts from what is actually in the DOM.
+  const sel = binarySelectionRange();
+  paintedSelLo = sel.lo;
+  paintedSelHi = sel.hi;
   updateStatus();
 }
 
@@ -1680,44 +1715,256 @@ function evictBinaryCache(): void {
   }
 }
 
-// ---- binary selection (T5b): pointer drag sets anchor·focus in byte space ----
+/** Inclusive painted-selection interval (-1/-1 when empty). */
+function binarySelectionRange(): { lo: number; hi: number } {
+  if (anchorByte < 0 || focusByte < 0) return { lo: -1, hi: -1 };
+  return anchorByte <= focusByte ? { lo: anchorByte, hi: focusByte } : { lo: focusByte, hi: anchorByte };
+}
 
-function binaryByteFromEvent(e: Event): { byte: number; zone: 'hex' | 'ascii' } | undefined {
-  const el = (e.target as HTMLElement).closest('[data-byte]') as HTMLElement | null;
-  if (!el) return undefined;
-  const byte = Number(el.dataset.byte);
-  if (!Number.isInteger(byte) || byte < 0) return undefined;
-  return { byte, zone: el.dataset.zone === 'ascii' ? 'ascii' : 'hex' };
+function binarySelectionValid(lo: number, hi: number): boolean {
+  return lo >= 0 && hi >= lo;
+}
+
+/**
+ * Toggle `sel` only on rendered cells whose membership flipped between the
+ * old and new inclusive byte ranges (T11c hot path: pointer moves never
+ * rebuild rows). Unloaded rows repaint via binaryCellClass once data lands.
+ */
+function paintBinarySelection(oldLo: number, oldHi: number, newLo: number, newHi: number): void {
+  const hadOld = binarySelectionValid(oldLo, oldHi);
+  const hasNew = binarySelectionValid(newLo, newHi);
+  if (!hadOld && !hasNew) return;
+  for (const [line, r] of rowEls) {
+    const rowStart = line * bytesPerRow;
+    const rowEnd = rowStart + bytesPerRow - 1;
+    const touchesOld = hadOld && oldHi >= rowStart && oldLo <= rowEnd;
+    const touchesNew = hasNew && newHi >= rowStart && newLo <= rowEnd;
+    if (!touchesOld && !touchesNew) continue;
+    const spans = r.ct.children;
+    for (let s = 0; s < spans.length; s++) {
+      const cells = (spans[s] as HTMLElement).children;
+      for (let c = 0; c < cells.length; c++) {
+        const cell = cells[c] as HTMLElement;
+        const raw = cell.dataset.byte;
+        if (raw === undefined) continue;
+        const b = Number(raw);
+        if (!Number.isInteger(b)) continue;
+        const was = hadOld && b >= oldLo && b <= oldHi;
+        const now = hasNew && b >= newLo && b <= newHi;
+        if (was !== now) cell.classList.toggle('sel', now);
+      }
+    }
+  }
+}
+
+/** Flush the coalesced selection delta: at most one paint + one post per
+ * animation frame, forced synchronously on pointerdown/pointerup/cancel. */
+function flushBinarySelection(): void {
+  if (binarySelFlushFrame) {
+    cancelAnimationFrame(binarySelFlushFrame);
+    binarySelFlushFrame = 0;
+  }
+  const next = binarySelectionRange();
+  if (next.lo !== paintedSelLo || next.hi !== paintedSelHi) {
+    paintBinarySelection(paintedSelLo, paintedSelHi, next.lo, next.hi);
+    paintedSelLo = next.lo;
+    paintedSelHi = next.hi;
+  }
+  if (binarySelFlushDirty) {
+    binarySelFlushDirty = false;
+    vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
+  }
+  updateStatus();
+}
+
+function scheduleBinarySelectionFlush(): void {
+  binarySelFlushDirty = true;
+  if (binarySelFlushFrame) return;
+  binarySelFlushFrame = requestAnimationFrame(() => {
+    binarySelFlushFrame = 0;
+    flushBinarySelection();
+  });
+}
+
+/** End the pointer gesture: release capture, clear the drag flag and flush
+ * any pending selection update before the next interaction can start. */
+function stopBinaryDrag(): void {
+  const wasDragging = dragging;
+  dragging = false;
+  const pid = binaryPointerId;
+  binaryPointerId = null;
+  if (pid !== null && rowsEl.hasPointerCapture(pid)) rowsEl.releasePointerCapture(pid);
+  if (wasDragging || binarySelFlushDirty || binarySelFlushFrame !== 0) {
+    flushBinarySelection();
+  }
+}
+
+/** Re-measure the hidden probe row + scroller client box for coordinate
+ * hit-testing. Only called on layout changes (render when dirty / first use). */
+function refreshBinaryGridGeom(): void {
+  if (!binaryMode || totalLines <= 0 || bytesPerRow <= 0) return;
+  const probe = document.createElement('div');
+  probe.className = 'row';
+  probe.style.top = '0';
+  probe.style.visibility = 'hidden';
+  probe.style.pointerEvents = 'none';
+  const ln = document.createElement('span');
+  ln.className = 'ln';
+  ln.textContent = formatOffset(0, offsetWidth);
+  const ct = document.createElement('span');
+  ct.className = 'ct';
+  const hex = document.createElement('span');
+  hex.className = 'hex';
+  const ascii = document.createElement('span');
+  ascii.className = 'ascii';
+  for (let c = 0; c < bytesPerRow; c++) {
+    const cell = document.createElement('span');
+    cell.className = hasGroupGap(c, bytesPerRow, bytesPerGroup) ? 'cell gap' : 'cell';
+    cell.textContent = '00';
+    hex.appendChild(cell);
+    const acell = document.createElement('span');
+    acell.className = 'acell';
+    acell.textContent = '0';
+    ascii.appendChild(acell);
+  }
+  ct.append(hex, ascii);
+  probe.append(ln, ct);
+  rowsEl.appendChild(probe);
+  try {
+    const scRect = scroller.getBoundingClientRect();
+    const clientW = scroller.clientWidth;
+    const clientH = scroller.clientHeight;
+    if (!(clientW > 0) || !(clientH > 0)) return; // hidden webview: retry next render
+    const offset = -scRect.left + scroller.scrollLeft;
+    const cells: BinaryGridCellGeom[] = [];
+    const collect = (span: HTMLElement, zone: 'hex' | 'ascii'): void => {
+      const items = span.children;
+      for (let col = 0; col < items.length; col++) {
+        const r = items[col].getBoundingClientRect();
+        const left = r.left + offset;
+        const right = r.right + offset;
+        cells.push({ zone, col, left, right, center: (left + right) / 2 });
+      }
+    };
+    collect(hex, 'hex');
+    collect(ascii, 'ascii');
+    binaryGridGeom = { left: scRect.left, top: scRect.top, width: clientW, height: clientH, cells };
+    binaryGridGeomDirty = false;
+  } finally {
+    probe.remove();
+  }
+}
+
+// ---- binary selection (T5b/T11c): coordinate hit-testing in byte space ----
+
+function binaryByteFromEvent(
+  e: MouseEvent,
+  clampOutside: boolean,
+): { byte: number; zone: 'hex' | 'ascii' } | undefined {
+  if (!binaryMode || totalLines <= 0 || size <= 0) return undefined;
+  if (binaryGridGeomDirty || !binaryGridGeom) refreshBinaryGridGeom();
+  const geom = binaryGridGeom;
+  if (!geom || geom.cells.length === 0) return undefined;
+  if (
+    !clampOutside &&
+    (e.clientX < geom.left ||
+      e.clientX > geom.left + geom.width ||
+      e.clientY < geom.top ||
+      e.clientY > geom.top + geom.height)
+  ) {
+    return undefined; // keep scrollbar / outside clicks native
+  }
+  const maxRelY = Math.max(0, geom.height - 0.5);
+  const relY = Math.max(0, Math.min(maxRelY, e.clientY - geom.top));
+  const scrollTop = scroller.scrollTop;
+  // Same mapping renderBinary uses: rowsEl is translated by scrollToY(first)
+  // and rows stack by rowH from there.
+  const first = scrollToLine(scrollTop, totalLines, spacerH, rowH, geom.height);
+  const baseY = lineToScroll(first, totalLines, spacerH, rowH, geom.height);
+  const rowAt = (ry: number): number => {
+    const raw = first + Math.floor((scrollTop + ry - baseY) / rowH);
+    return Math.max(0, Math.min(totalLines - 1, raw));
+  };
+  const topRow = rowAt(0);
+  const bottomRow = rowAt(maxRelY);
+  let row = rowAt(relY);
+  row = Math.max(topRow, Math.min(bottomRow, row));
+  const contentX = e.clientX - geom.left + scroller.scrollLeft;
+  let hit: BinaryGridCellGeom | undefined;
+  let nearest = geom.cells[0];
+  let nearestDist = Infinity;
+  for (const c of geom.cells) {
+    if (contentX >= c.left && contentX <= c.right) {
+      hit = c;
+      break;
+    }
+    const d = Math.abs(contentX - c.center);
+    if (d < nearestDist) {
+      nearestDist = d;
+      nearest = c;
+    }
+  }
+  const chosen = hit ?? nearest;
+  const byte = Math.min(size - 1, Math.max(0, row * bytesPerRow + chosen.col));
+  return { byte, zone: chosen.zone };
 }
 
 rowsEl.addEventListener('pointerdown', (e: PointerEvent) => {
   if (!binaryMode || e.button !== 0) return; // right/middle never moves the selection
-  const hit = binaryByteFromEvent(e);
+  const hit = binaryByteFromEvent(e, false);
   if (!hit) return;
-  // No preventDefault: it would suppress the compatibility mousedown that
-  // focuses the scroller (keyboard scrolling); text selection is already
-  // suppressed via `user-select: none` on binary rows.
+  // Content hit (cells, gaps, ascii margin, gutter): own the gesture so the
+  // browser does not start native text selection/drag.
+  e.preventDefault();
+  scroller.focus(); // preventDefault suppresses the compatibility mousedown focus
+  try {
+    rowsEl.setPointerCapture(e.pointerId);
+    binaryPointerId = e.pointerId;
+  } catch (err) {
+    // Synthetic events (tests) and stale pointer ids have no active pointer;
+    // window listeners still deliver the gesture.
+    const name = err instanceof DOMException ? err.name : '';
+    if (name !== 'NotFoundError' && name !== 'InvalidPointerId' && name !== 'InvalidStateError') throw err;
+  }
   lastZone = hit.zone;
   if (editMode) cursor = { byte: hit.byte, nibble: 0 };
   if (!e.shiftKey || anchorByte < 0) anchorByte = hit.byte;
   focusByte = hit.byte;
   dragging = true;
-  vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
-  render();
+  binarySelFlushDirty = true;
+  flushBinarySelection();
 });
 
 window.addEventListener('pointermove', (e: PointerEvent) => {
   if (!binaryMode || !dragging) return;
-  const hit = binaryByteFromEvent(e);
+  // Lost pointerup / released button: reset instead of letting a phantom
+  // pointer drag keep moving the selection.
+  if (e.buttons === 0) {
+    stopBinaryDrag();
+    return;
+  }
+  const hit = binaryByteFromEvent(e, true);
   if (!hit || hit.byte === focusByte) return;
   focusByte = hit.byte;
   lastZone = hit.zone;
-  vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
-  render();
+  scheduleBinarySelectionFlush();
 });
 
 window.addEventListener('pointerup', () => {
-  dragging = false;
+  if (!binaryMode) return;
+  if (dragging || binarySelFlushDirty || binarySelFlushFrame !== 0) stopBinaryDrag();
+});
+
+window.addEventListener('pointercancel', () => {
+  if (binaryMode) stopBinaryDrag();
+});
+
+window.addEventListener('blur', () => {
+  if (binaryMode) stopBinaryDrag();
+});
+
+rowsEl.addEventListener('lostpointercapture', () => {
+  if (binaryMode && dragging) stopBinaryDrag();
 });
 
 // ---- binary context menu (T8b): hexfile parity mapped via data-byte/data-zone ----
@@ -1770,7 +2017,7 @@ scroller.addEventListener('contextmenu', (e: MouseEvent) => {
   if (!binaryMode) return; // text mode keeps the native menu
   e.preventDefault(); // never the native menu — ours is drawn in the webview
   if (size <= 0) return;
-  const hit = binaryByteFromEvent(e);
+  const hit = binaryByteFromEvent(e, false);
   if (!hit) {
     // Empty area: only offer the menu when there is a selection to act on.
     if (anchorByte >= 0 && focusByte >= 0) openContextMenu(e.clientX, e.clientY);
@@ -2094,6 +2341,45 @@ function setSegmentText(el: HTMLElement, segments: readonly SpanSegment[]): void
   }
 }
 
+/** In-place segment patch: only nodes whose kind/class/text changed are
+ * rewritten/replaced (T11c drag status updates touch only changed spans). */
+function syncSegmentText(el: HTMLElement, segments: readonly SpanSegment[]): void {
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const existing = el.childNodes[i];
+    if (seg.cls) {
+      if (
+        existing &&
+        existing.nodeType === Node.ELEMENT_NODE &&
+        (existing as HTMLElement).tagName === 'SPAN' &&
+        (existing as HTMLElement).className === seg.cls
+      ) {
+        const span = existing as HTMLElement;
+        if (span.textContent !== seg.text) span.textContent = seg.text;
+        continue;
+      }
+      const span = document.createElement('span');
+      span.className = seg.cls;
+      span.textContent = seg.text;
+      if (existing) el.replaceChild(span, existing);
+      else el.appendChild(span);
+    } else {
+      if (existing && existing.nodeType === Node.TEXT_NODE) {
+        if ((existing as Text).data !== seg.text) (existing as Text).data = seg.text;
+        continue;
+      }
+      const node = document.createTextNode(seg.text);
+      if (existing) el.replaceChild(node, existing);
+      else el.appendChild(node);
+    }
+  }
+  while (el.childNodes.length > segments.length) {
+    const last = el.lastChild;
+    if (!last) break;
+    el.removeChild(last);
+  }
+}
+
 const STATUS_CLASS: Record<'label' | 'value' | 'offset' | 'selection', 'k' | 'v' | 'off' | 'sel'> = {
   label: 'k',
   value: 'v',
@@ -2157,13 +2443,14 @@ function updateStatus(): void {
       row: STR.row,
     },
   );
-  setSegmentText(
+  syncSegmentText(
     statusBar,
     statusSegments.map((s) => (s.kind === 'plain' ? { text: s.text } : { text: s.text, cls: STATUS_CLASS[s.kind] })),
   );
 }
 
 function updateToolbar(): void {
+  if (binaryMode) binaryGridGeomDirty = true;
   saveBtn.classList.toggle('dirty', dirtyFlag);
   editBtn.classList.toggle('on', editMode);
   if (!binaryMode) wrapBtn.classList.toggle('on', wordWrap);
@@ -2710,3 +2997,668 @@ window.addEventListener('message', (ev: MessageEvent) => {
 });
 
 vscode.postMessage({ type: 'ready' });
+
+// ---- binary (hex) selection integration probe (T11c, test-only) ----
+// Tests drive the live webview through `binaryTestAction` messages. The hooks
+// install on the first action only; counters stay inactive unless a synthetic
+// pointer event is being dispatched, so normal operation pays nothing.
+interface BinaryProbeCounts {
+  created: number;
+  rowTextWrites: number;
+  rowAppends: number;
+  classAdd: number;
+  classRemove: number;
+  classToggle: number;
+  classNameSet: number;
+  readClientHeight: number;
+  readClientWidth: number;
+  readOffsetWidth: number;
+  readOffsetHeight: number;
+  readScrollWidth: number;
+  readScrollHeight: number;
+  readGbr: number;
+}
+
+function emptyBinaryProbeCounts(): BinaryProbeCounts {
+  return {
+    created: 0,
+    rowTextWrites: 0,
+    rowAppends: 0,
+    classAdd: 0,
+    classRemove: 0,
+    classToggle: 0,
+    classNameSet: 0,
+    readClientHeight: 0,
+    readClientWidth: 0,
+    readOffsetWidth: 0,
+    readOffsetHeight: 0,
+    readScrollWidth: 0,
+    readScrollHeight: 0,
+    readGbr: 0,
+  };
+}
+
+let binaryProbeActive = false;
+let binaryProbeCounts = emptyBinaryProbeCounts();
+let binaryProbeHooksInstalled = false;
+
+function ensureBinaryProbeHooks(): void {
+  if (binaryProbeHooksInstalled) return;
+  binaryProbeHooksInstalled = true;
+  const ce = document.createElement.bind(document);
+  document.createElement = ((tag: string, options?: ElementCreationOptions): HTMLElement => {
+    if (binaryProbeActive) binaryProbeCounts.created++;
+    return ce(tag, options);
+  }) as typeof document.createElement;
+  const proto = Element.prototype;
+  const wrapGetter = (name: string, key: keyof BinaryProbeCounts): void => {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    if (!d || !d.get) return;
+    const get = d.get;
+    Object.defineProperty(proto, name, {
+      configurable: true,
+      enumerable: d.enumerable ?? false,
+      get(this: Element): unknown {
+        if (binaryProbeActive) binaryProbeCounts[key]++;
+        return get.call(this);
+      },
+    });
+  };
+  wrapGetter('clientHeight', 'readClientHeight');
+  wrapGetter('clientWidth', 'readClientWidth');
+  wrapGetter('offsetWidth', 'readOffsetWidth');
+  wrapGetter('offsetHeight', 'readOffsetHeight');
+  wrapGetter('scrollWidth', 'readScrollWidth');
+  wrapGetter('scrollHeight', 'readScrollHeight');
+  const gbr = proto.getBoundingClientRect;
+  proto.getBoundingClientRect = function (this: Element): DOMRect {
+    if (binaryProbeActive) binaryProbeCounts.readGbr++;
+    return gbr.call(this);
+  };
+  const td = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+  if (td && td.get && td.set) {
+    const tset = td.set;
+    Object.defineProperty(Node.prototype, 'textContent', {
+      configurable: true,
+      enumerable: td.enumerable ?? false,
+      get: td.get,
+      set(this: Node, v: string | null): void {
+        if (binaryProbeActive) {
+          if (rowsEl.contains(this)) binaryProbeCounts.rowTextWrites++;
+        }
+        tset.call(this, v);
+      },
+    });
+  }
+  const cd = Object.getOwnPropertyDescriptor(proto, 'className');
+  if (cd && cd.get && cd.set) {
+    const cset = cd.set;
+    Object.defineProperty(proto, 'className', {
+      configurable: true,
+      enumerable: cd.enumerable ?? false,
+      get: cd.get,
+      set(this: Element, v: string): void {
+        if (binaryProbeActive) binaryProbeCounts.classNameSet++;
+        cset.call(this, v);
+      },
+    });
+  }
+  const clAdd = DOMTokenList.prototype.add;
+  DOMTokenList.prototype.add = function (this: DOMTokenList, ...tokens: string[]): void {
+    if (binaryProbeActive) binaryProbeCounts.classAdd++;
+    clAdd.apply(this, tokens);
+  };
+  const clRemove = DOMTokenList.prototype.remove;
+  DOMTokenList.prototype.remove = function (this: DOMTokenList, ...tokens: string[]): void {
+    if (binaryProbeActive) binaryProbeCounts.classRemove++;
+    clRemove.apply(this, tokens);
+  };
+  const clToggle = DOMTokenList.prototype.toggle;
+  DOMTokenList.prototype.toggle = function (this: DOMTokenList, token: string, force?: boolean): boolean {
+    if (binaryProbeActive) binaryProbeCounts.classToggle++;
+    return force === undefined ? clToggle.call(this, token) : clToggle.call(this, token, force);
+  };
+  const append = Node.prototype.appendChild;
+  Node.prototype.appendChild = function <T extends Node>(this: Node, node: T): T {
+    if (binaryProbeActive && rowsEl.contains(this)) binaryProbeCounts.rowAppends++;
+    return append.call(this, node) as T;
+  } as typeof Node.prototype.appendChild;
+}
+
+function binaryProbeSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function binaryProbeParamNumber(params: Record<string, unknown> | undefined, key: string, fallback: number): number {
+  const v = params ? params[key] : undefined;
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function binaryProbeParamString(params: Record<string, unknown> | undefined, key: string, fallback: string): string {
+  const v = params ? params[key] : undefined;
+  return typeof v === 'string' ? v : fallback;
+}
+
+function binaryProbeParamBool(params: Record<string, unknown> | undefined, key: string, fallback: boolean): boolean {
+  const v = params ? params[key] : undefined;
+  return typeof v === 'boolean' ? v : fallback;
+}
+
+interface BinaryProbeDispatch {
+  dur: number;
+  counts: BinaryProbeCounts;
+  prevented: boolean;
+}
+
+function binaryProbeDispatch(
+  type: string,
+  target: EventTarget,
+  x: number,
+  y: number,
+  buttons: number,
+  button: number,
+  shiftKey: boolean,
+): BinaryProbeDispatch {
+  const ev = new PointerEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    pointerId: 1,
+    pointerType: 'mouse',
+    isPrimary: true,
+    button,
+    buttons,
+    clientX: x,
+    clientY: y,
+    shiftKey,
+    view: window,
+  });
+  binaryProbeCounts = emptyBinaryProbeCounts();
+  binaryProbeActive = true;
+  const t0 = performance.now();
+  try {
+    target.dispatchEvent(ev);
+  } finally {
+    binaryProbeActive = false;
+  }
+  const dur = performance.now() - t0;
+  return { dur, counts: { ...binaryProbeCounts }, prevented: ev.defaultPrevented };
+}
+
+function binaryProbeMergeCounts(agg: BinaryProbeCounts, c: BinaryProbeCounts): void {
+  for (const k of Object.keys(agg) as (keyof BinaryProbeCounts)[]) agg[k] += c[k];
+}
+
+function binaryProbeStats(durations: number[]): Record<string, number> {
+  if (durations.length === 0) return { n: 0, sum: 0, avg: 0, p50: 0, p95: 0, max: 0 };
+  const sorted = durations.slice().sort((a, b) => a - b);
+  const sum = sorted.reduce((a, b) => a + b, 0);
+  const at = (p: number): number => sorted[Math.min(sorted.length - 1, Math.floor(p * (sorted.length - 1)))];
+  return {
+    n: sorted.length,
+    sum: +sum.toFixed(3),
+    avg: +(sum / sorted.length).toFixed(3),
+    p50: +at(0.5).toFixed(3),
+    p95: +at(0.95).toFixed(3),
+    max: +sorted[sorted.length - 1].toFixed(3),
+  };
+}
+
+function binaryProbeSnapshot(): Record<string, unknown> {
+  const cells = rowsEl.querySelectorAll('.cell, .acell');
+  let filled = 0;
+  let sel = 0;
+  for (const c of Array.from(cells) as HTMLElement[]) {
+    if (c.dataset.byte !== undefined) filled++;
+    if (c.classList.contains('sel')) sel++;
+  }
+  return {
+    anchorByte,
+    focusByte,
+    dragging,
+    rowCount: rowEls.size,
+    cellCount: cells.length,
+    filledCellCount: filled,
+    selCount: sel,
+    scrollTop: scroller.scrollTop,
+    scrollLeft: scroller.scrollLeft,
+    rowH,
+    bytesPerRow,
+    totalRows,
+    size,
+    statusText: statusBar.textContent ?? '',
+  };
+}
+
+function binaryProbeTargetAt(x: number, y: number): Element {
+  return document.elementFromPoint(x, y) || scroller;
+}
+
+function binaryProbeCellForByte(byte: number, zone: 'hex' | 'ascii'): HTMLElement | null {
+  return rowsEl.querySelector(`[data-byte="${byte}"][data-zone="${zone}"]`) as HTMLElement | null;
+}
+
+function binaryProbePointOf(el: Element): { x: number; y: number; r: DOMRect } {
+  const r = el.getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, r };
+}
+
+function binaryProbeVisibleRows(): { el: HTMLElement; r: DOMRect }[] {
+  const scR = scroller.getBoundingClientRect();
+  return (Array.from(rowsEl.children) as HTMLElement[])
+    .filter((el) => el.classList.contains('row'))
+    .map((el) => ({ el, r: el.getBoundingClientRect() }))
+    .filter((x) => x.r.height > 0 && x.r.top + x.r.height / 2 > scR.top + 2 && x.r.top + x.r.height / 2 < scR.bottom - 2)
+    .sort((a, b) => a.r.top - b.r.top);
+}
+
+function binaryProbeIntersectingRows(): { el: HTMLElement; r: DOMRect }[] {
+  const scR = scroller.getBoundingClientRect();
+  const scBottom = scR.top + scroller.clientHeight;
+  return (Array.from(rowsEl.children) as HTMLElement[])
+    .filter((el) => el.classList.contains('row'))
+    .map((el) => ({ el, r: el.getBoundingClientRect() }))
+    .filter((x) => x.r.height > 0 && x.r.top < scBottom && x.r.bottom > scR.top)
+    .sort((a, b) => a.r.top - b.r.top);
+}
+
+function binaryProbeFirstHexCell(rowEl: Element): HTMLElement | null {
+  const cells = Array.from(rowEl.querySelectorAll('.cell')) as HTMLElement[];
+  return cells.find((el) => el.dataset.byte !== undefined && el.dataset.zone === 'hex') ?? null;
+}
+
+function binaryProbeTag(el: Element | null): string {
+  if (!el) return 'null';
+  const cls = typeof el.className === 'string' && el.className ? `.${el.className.split(/\s+/).filter(Boolean).join('.')}` : '';
+  const b = (el as HTMLElement).dataset ? (el as HTMLElement).dataset.byte : undefined;
+  return `${el.tagName}${el.id ? `#${el.id}` : ''}${cls}${b !== undefined ? `[${b}]` : ''}`;
+}
+
+async function binaryProbeWaitTopCells(): Promise<void> {
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline) {
+    const rows = binaryProbeVisibleRows();
+    if (rows.length > 0 && binaryProbeFirstHexCell(rows[0].el) !== null) return;
+    await binaryProbeSleep(20);
+  }
+  throw new Error('binary probe: top visible rows did not load cells');
+}
+
+async function binaryProbeResetTop(): Promise<Record<string, unknown>> {
+  anchorByte = -1;
+  focusByte = -1;
+  dragging = false;
+  scroller.scrollTop = 0;
+  render();
+  await binaryProbeWaitTopCells();
+  render();
+  return binaryProbeSnapshot();
+}
+
+async function binaryProbeClick(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const kind = binaryProbeParamString(params, 'target', 'byte');
+  const zone: 'hex' | 'ascii' = binaryProbeParamString(params, 'zone', 'hex') === 'ascii' ? 'ascii' : 'hex';
+  let x = 0;
+  let y = 0;
+  if (kind === 'byte') {
+    const byte = binaryProbeParamNumber(params, 'byte', 0);
+    const el = binaryProbeCellForByte(byte, zone);
+    if (!el) throw new Error(`binary probe: no cell for byte ${byte} (${zone})`);
+    const pt = binaryProbePointOf(el);
+    x = pt.x;
+    y = pt.y;
+  } else if (kind === 'cellGap' || kind === 'groupGap') {
+    const byte = binaryProbeParamNumber(params, 'byte', kind === 'cellGap' ? 15 : 0);
+    const el = binaryProbeCellForByte(byte, 'hex');
+    if (!el) throw new Error(`binary probe: no hex cell for gap byte ${byte}`);
+    const r = el.getBoundingClientRect();
+    x = r.right + 2;
+    y = r.top + r.height / 2;
+  } else if (kind === 'asciiMargin' || kind === 'gutter') {
+    const rowIndex = Math.max(0, Math.floor(binaryProbeParamNumber(params, 'rowIndex', 2)));
+    const rows = binaryProbeVisibleRows();
+    const row = rows[Math.min(rowIndex, rows.length - 1)];
+    if (!row) throw new Error('binary probe: no visible row for gap click');
+    y = row.r.top + row.r.height / 2;
+    if (kind === 'gutter') {
+      x = row.r.left + 8;
+    } else {
+      const ascii = row.el.querySelector('.ascii') as HTMLElement | null;
+      if (!ascii) throw new Error('binary probe: row has no ascii span');
+      x = ascii.getBoundingClientRect().left - 6;
+    }
+  } else {
+    throw new Error(`binary probe: unknown click target ${kind}`);
+  }
+  x = Math.round(x * 10) / 10;
+  y = Math.round(y * 10) / 10;
+  const target = binaryProbeTargetAt(x, y);
+  const before = binaryProbeSnapshot();
+  const down = binaryProbeDispatch('pointerdown', target, x, y, 1, 0, binaryProbeParamBool(params, 'shiftKey', false));
+  const afterDown = binaryProbeSnapshot();
+  const up = binaryProbeDispatch('pointerup', binaryProbeTargetAt(x, y), x, y, 0, 0, false);
+  const afterUp = binaryProbeSnapshot();
+  return {
+    point: { x, y },
+    hitTarget: binaryProbeTag(target),
+    hitByte: target instanceof HTMLElement && target.dataset.byte !== undefined ? Number(target.dataset.byte) : null,
+    before,
+    afterDown,
+    afterUp,
+    downPrevented: down.prevented,
+    downCounts: down.counts,
+    downDur: down.dur,
+    upCounts: up.counts,
+  };
+}
+
+async function binaryProbeGapClicks(): Promise<Record<string, unknown>[]> {
+  const specs: { name: string; expectedByte: number; params: Record<string, unknown> }[] = [
+    { name: 'cellGap', expectedByte: 15, params: { target: 'cellGap', byte: 15 } },
+    { name: 'groupGap', expectedByte: 0, params: { target: 'groupGap', byte: 0 } },
+    { name: 'asciiMargin', expectedByte: 32, params: { target: 'asciiMargin', rowIndex: 2 } },
+    { name: 'gutter', expectedByte: 32, params: { target: 'gutter', rowIndex: 2 } },
+  ];
+  const out: Record<string, unknown>[] = [];
+  for (const spec of specs) {
+    await binaryProbeResetTop();
+    const r = await binaryProbeClick(spec.params);
+    out.push({ name: spec.name, expectedByte: spec.expectedByte, ...r });
+  }
+  return out;
+}
+
+async function binaryProbeDragLarge(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  await binaryProbeResetTop();
+  const totalSteps = Math.max(1, Math.floor(binaryProbeParamNumber(params, 'steps', 120)));
+  const sweepSteps = Math.max(1, Math.min(totalSteps, Math.floor(binaryProbeParamNumber(params, 'sweepSteps', 20))));
+  const intervalMs = Math.max(0, binaryProbeParamNumber(params, 'intervalMs', 8));
+  const rowsPerScroll = Math.max(1, Math.floor(binaryProbeParamNumber(params, 'rowsPerScroll', 1)));
+  const rows = binaryProbeVisibleRows();
+  if (rows.length < 2) throw new Error('binary probe: not enough visible rows');
+  const topCell = binaryProbeFirstHexCell(rows[0].el);
+  const bottomCell = binaryProbeFirstHexCell(rows[rows.length - 1].el);
+  if (!topCell || !bottomCell) throw new Error('binary probe: top/bottom hex cells missing');
+  const startPt = binaryProbePointOf(topCell);
+  const endPt = binaryProbePointOf(bottomCell);
+  const pre = binaryProbeSnapshot();
+  const durations: number[] = [];
+  const agg = emptyBinaryProbeCounts();
+  const dispatch = (type: string, target: EventTarget, x: number, y: number, buttons: number, button: number): void => {
+    const res = binaryProbeDispatch(type, target, x, y, buttons, button, false);
+    durations.push(res.dur);
+    binaryProbeMergeCounts(agg, res.counts);
+  };
+  let x = startPt.x;
+  let y = startPt.y;
+  dispatch('pointerdown', binaryProbeTargetAt(x, y), x, y, 1, 0);
+  let rowsScrolled = 0;
+  for (let i = 1; i <= totalSteps; i++) {
+    if (i <= sweepSteps) {
+      const t = i / sweepSteps;
+      x = startPt.x + (endPt.x - startPt.x) * t;
+      y = startPt.y + (endPt.y - startPt.y) * t;
+    } else {
+      scroller.scrollTop = scroller.scrollTop + rowsPerScroll * rowH;
+      rowsScrolled += rowsPerScroll;
+      render();
+      x = endPt.x;
+      y = endPt.y;
+    }
+    if (intervalMs > 0) await binaryProbeSleep(intervalMs);
+    x = Math.round(x * 10) / 10;
+    y = Math.round(y * 10) / 10;
+    dispatch('pointermove', binaryProbeTargetAt(x, y), x, y, 1, 0);
+  }
+  dispatch('pointerup', binaryProbeTargetAt(x, y), x, y, 0, 0);
+  const post = binaryProbeSnapshot();
+  const a = anchorByte;
+  const f = focusByte;
+  return {
+    steps: totalSteps,
+    sweepSteps,
+    intervalMs,
+    rowsScrolled,
+    fromByte: Number(topCell.dataset.byte),
+    toByte: Number(bottomCell.dataset.byte),
+    pre,
+    post,
+    selBytes: a >= 0 && f >= 0 ? Math.abs(f - a) + 1 : 0,
+    stepStats: binaryProbeStats(durations),
+    totalCounts: agg,
+    perStepAvg: Object.fromEntries(
+      (Object.keys(agg) as (keyof BinaryProbeCounts)[]).map((k) => [k, +(agg[k] / (totalSteps + 1)).toFixed(2)]),
+    ),
+  };
+}
+
+async function binaryProbeDragBatch(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  await binaryProbeResetTop();
+  const steps = Math.max(1, Math.floor(binaryProbeParamNumber(params, 'steps', 120)));
+  const rows = binaryProbeVisibleRows();
+  if (rows.length < 2) throw new Error('binary probe: not enough visible rows');
+  const topCell = binaryProbeFirstHexCell(rows[0].el);
+  const bottomCell = binaryProbeFirstHexCell(rows[rows.length - 1].el);
+  if (!topCell || !bottomCell) throw new Error('binary probe: top/bottom hex cells missing');
+  const startPt = binaryProbePointOf(topCell);
+  const endPt = binaryProbePointOf(bottomCell);
+  const durations: number[] = [];
+  const agg = emptyBinaryProbeCounts();
+  const dispatch = (type: string, target: EventTarget, x: number, y: number, buttons: number, button: number): void => {
+    const res = binaryProbeDispatch(type, target, x, y, buttons, button, false);
+    durations.push(res.dur);
+    binaryProbeMergeCounts(agg, res.counts);
+  };
+  let x = startPt.x;
+  let y = startPt.y;
+  dispatch('pointerdown', binaryProbeTargetAt(x, y), x, y, 1, 0);
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    x = Math.round((startPt.x + (endPt.x - startPt.x) * t) * 10) / 10;
+    y = Math.round((startPt.y + (endPt.y - startPt.y) * t) * 10) / 10;
+    dispatch('pointermove', binaryProbeTargetAt(x, y), x, y, 1, 0);
+  }
+  dispatch('pointerup', binaryProbeTargetAt(x, y), x, y, 0, 0);
+  const post = binaryProbeSnapshot();
+  const a = anchorByte;
+  const f = focusByte;
+  return {
+    steps,
+    fromByte: Number(topCell.dataset.byte),
+    toByte: Number(bottomCell.dataset.byte),
+    post,
+    selBytes: a >= 0 && f >= 0 ? Math.abs(f - a) + 1 : 0,
+    stepStats: binaryProbeStats(durations),
+    totalCounts: agg,
+  };
+}
+
+async function binaryProbeLoadingClick(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  await binaryProbeResetTop();
+  const targetRow = Math.max(0, Math.min(totalLines - 10, Math.floor(binaryProbeParamNumber(params, 'targetRow', 3000))));
+  scroller.scrollTop = scrollToY(targetRow);
+  render();
+  const scRect = scroller.getBoundingClientRect();
+  const x = Math.round((scRect.left + Math.min(scRect.width - 20, 260)) * 10) / 10;
+  const y = Math.round((scRect.top + rowH * 2.3) * 10) / 10;
+  const target = binaryProbeTargetAt(x, y);
+  const before = binaryProbeSnapshot();
+  const down = binaryProbeDispatch('pointerdown', target, x, y, 1, 0, false);
+  const afterDown = binaryProbeSnapshot();
+  const up = binaryProbeDispatch('pointerup', binaryProbeTargetAt(x, y), x, y, 0, 0, false);
+  const anchorAfterClick = anchorByte;
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline) {
+    if (rowsEl.querySelector('.cell[data-byte]') !== null) break;
+    await binaryProbeSleep(20);
+  }
+  const afterLoad = binaryProbeSnapshot();
+  let painted = false;
+  if (anchorAfterClick >= 0) {
+    const cells = Array.from(rowsEl.querySelectorAll(`[data-byte="${anchorAfterClick}"]`)) as HTMLElement[];
+    painted = cells.some((el) => el.classList.contains('sel'));
+  }
+  return {
+    point: { x, y },
+    targetRow,
+    expectedRow: targetRow + 2,
+    before,
+    afterDown,
+    afterLoad,
+    anchorAfterClick,
+    painted,
+    hitTarget: binaryProbeTag(target),
+    hitByte: target instanceof HTMLElement && target.dataset.byte !== undefined ? Number(target.dataset.byte) : null,
+    downPrevented: down.prevented,
+    downCounts: down.counts,
+    upCounts: up.counts,
+  };
+}
+
+async function binaryProbeBoundsDrag(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  await binaryProbeResetTop();
+  const targetRow = Math.max(0, Math.min(totalLines - 60, Math.floor(binaryProbeParamNumber(params, 'targetRow', 10))));
+  scroller.scrollTop = scrollToY(targetRow);
+  render();
+  const deadline = Date.now() + 2500;
+  let rows = binaryProbeIntersectingRows();
+  while (Date.now() < deadline) {
+    rows = binaryProbeIntersectingRows();
+    if (rows.length >= 2) {
+      const topCell = binaryProbeFirstHexCell(rows[0].el);
+      const bottomFirst = binaryProbeFirstHexCell(rows[rows.length - 1].el);
+      if (topCell && bottomFirst) break;
+    }
+    await binaryProbeSleep(20);
+  }
+  rows = binaryProbeIntersectingRows();
+  if (rows.length < 2) throw new Error('binary probe: no intersecting rows for bounds drag');
+  const scR = scroller.getBoundingClientRect();
+  const topCell = binaryProbeFirstHexCell(rows[0].el);
+  const bottomRow = rows[rows.length - 1];
+  const bottomFirst = binaryProbeFirstHexCell(bottomRow.el);
+  const acells = (Array.from(bottomRow.el.querySelectorAll('.acell')) as HTMLElement[]).filter(
+    (el) => el.dataset.byte !== undefined,
+  );
+  const bottomLast = acells.length > 0 ? acells[acells.length - 1] : null;
+  if (!topCell || !bottomFirst || !bottomLast) throw new Error('binary probe: bounds cells missing');
+  const startPt = binaryProbePointOf(topCell);
+  const expected = {
+    topFirst: Number(topCell.dataset.byte),
+    bottomFirst: Number(bottomFirst.dataset.byte),
+    bottomLast: Number(bottomLast.dataset.byte),
+  };
+  const down = binaryProbeDispatch('pointerdown', binaryProbeTargetAt(startPt.x, startPt.y), startPt.x, startPt.y, 1, 0, false);
+  const afterDown = binaryProbeSnapshot();
+  const aboveX = scR.left - 80;
+  const aboveY = scR.top - 80;
+  const mAbove = binaryProbeDispatch('pointermove', scroller, aboveX, aboveY, 1, 0, false);
+  const afterAbove = binaryProbeSnapshot();
+  const belowLeftX = scR.left - 80;
+  const belowY = scR.top + scroller.clientHeight + 80;
+  const mBelowLeft = binaryProbeDispatch('pointermove', scroller, belowLeftX, belowY, 1, 0, false);
+  const afterBelowLeft = binaryProbeSnapshot();
+  const belowRightX = scR.left + scroller.clientWidth + 80;
+  const mBelowRight = binaryProbeDispatch('pointermove', scroller, belowRightX, belowY, 1, 0, false);
+  const afterBelowRight = binaryProbeSnapshot();
+  const up = binaryProbeDispatch('pointerup', scroller, belowRightX, belowY, 0, 0, false);
+  const post = binaryProbeSnapshot();
+  return {
+    targetRow,
+    expected,
+    afterDown,
+    afterAbove,
+    afterBelowLeft,
+    afterBelowRight,
+    post,
+    downPrevented: down.prevented,
+    counts: { down: down.counts, above: mAbove.counts, belowLeft: mBelowLeft.counts, belowRight: mBelowRight.counts, up: up.counts },
+  };
+}
+
+async function binaryProbeStuckDrag(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  await binaryProbeResetTop();
+  const base = Math.max(0, Math.floor(binaryProbeParamNumber(params, 'byteA', 0)));
+  const c1 = binaryProbeCellForByte(base, 'hex');
+  const c2 = binaryProbeCellForByte(base + bytesPerRow, 'hex');
+  const c3 = binaryProbeCellForByte(base + 2 * bytesPerRow, 'hex');
+  if (!c1 || !c2 || !c3) throw new Error('binary probe: stuck-drag cells missing');
+  const p1 = binaryProbePointOf(c1);
+  const p2 = binaryProbePointOf(c2);
+  const p3 = binaryProbePointOf(c3);
+  const d = binaryProbeDispatch('pointerdown', binaryProbeTargetAt(p1.x, p1.y), p1.x, p1.y, 1, 0, false);
+  const s1 = binaryProbeSnapshot();
+  const m1 = binaryProbeDispatch('pointermove', binaryProbeTargetAt(p2.x, p2.y), p2.x, p2.y, 1, 0, false);
+  const s2 = binaryProbeSnapshot();
+  const m0 = binaryProbeDispatch('pointermove', binaryProbeTargetAt(p3.x, p3.y), p3.x, p3.y, 0, 0, false);
+  const s3 = binaryProbeSnapshot();
+  const u = binaryProbeDispatch('pointerup', binaryProbeTargetAt(p3.x, p3.y), p3.x, p3.y, 0, 0, false);
+  const s4 = binaryProbeSnapshot();
+  const mAfter = binaryProbeDispatch('pointermove', binaryProbeTargetAt(p2.x, p2.y), p2.x, p2.y, 0, 0, false);
+  const s5 = binaryProbeSnapshot();
+  return {
+    afterDown: s1,
+    afterMoveBtn1: { ...s2, counts: m1.counts },
+    afterMoveBtn0_noUp: { ...s3, counts: m0.counts },
+    afterUp: s4,
+    afterUpThenMoveBtn0: { ...s5, counts: mAfter.counts },
+    counts: { down: d.counts, move1: m1.counts, move0: m0.counts, up: u.counts, afterUpMove: mAfter.counts },
+  };
+}
+
+window.addEventListener('message', (ev: MessageEvent) => {
+  const req = ev.data as Partial<BinaryTestActionMsg> | undefined;
+  if (!req || req.type !== 'binaryTestAction' || typeof req.id !== 'number' || typeof req.action !== 'string') {
+    return;
+  }
+  const id = req.id;
+  const action = req.action;
+  const params = req.params;
+  ensureBinaryProbeHooks();
+  void (async () => {
+    try {
+      let data: unknown;
+      switch (action) {
+        case 'state':
+          data = binaryProbeSnapshot();
+          break;
+        case 'reset':
+          data = await binaryProbeResetTop();
+          break;
+        case 'click':
+          data = await binaryProbeClick(params ?? {});
+          break;
+        case 'gapClicks':
+          data = await binaryProbeGapClicks();
+          break;
+        case 'dragLarge':
+          data = await binaryProbeDragLarge(params ?? {});
+          break;
+        case 'dragBatch':
+          data = await binaryProbeDragBatch(params ?? {});
+          break;
+        case 'loadingClick':
+          data = await binaryProbeLoadingClick(params ?? {});
+          break;
+        case 'boundsDrag':
+          data = await binaryProbeBoundsDrag(params ?? {});
+          break;
+        case 'stuckDrag':
+          data = await binaryProbeStuckDrag(params ?? {});
+          break;
+        default:
+          throw new Error(`unknown binary probe action ${action}`);
+      }
+      const reply: BinaryTestResultMsg = { type: 'binaryTestResult', id, ok: true, data };
+      vscode.postMessage(reply);
+    } catch (err) {
+      const reply: BinaryTestResultMsg = {
+        type: 'binaryTestResult',
+        id,
+        ok: false,
+        error: err instanceof Error ? err.stack ?? err.message : String(err),
+      };
+      vscode.postMessage(reply);
+    }
+  })();
+});
