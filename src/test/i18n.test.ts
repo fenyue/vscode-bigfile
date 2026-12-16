@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadStrings } from '../i18n.js';
+import { loadStrings, webviewStrings } from '../i18n.js';
 
 test('zh* languages select the Chinese table', () => {
   for (const lang of ['zh', 'zh-cn', 'zh-tw', 'ZH-CN', 'zh_CN']) {
@@ -61,4 +61,29 @@ test('en and zh tables expose the same keys and T8a binary labels', () => {
   assert.equal(zh.binaryTitle('x.bin'), 'HEX — x.bin');
   assert.match(en.invalidHex('ZZ'), /ZZ/);
   assert.match(zh.invalidHex('ZZ'), /ZZ/);
+});
+
+test('T8b i18n: context-menu labels + binary edit confirmation in both tables', () => {
+  const en = loadStrings('en');
+  const zh = loadStrings('zh-cn');
+  const enWeb = webviewStrings(en);
+  const zhWeb = webviewStrings(zh);
+  assert.equal(enWeb.copyContent, 'Copy content');
+  assert.equal(zhWeb.copyContent, '复制内容');
+  assert.equal(enWeb.copyByteString, 'Copy byte string');
+  assert.equal(zhWeb.copyByteString, '复制字节字符串');
+  assert.equal(enWeb.cut, 'Cut');
+  assert.equal(zhWeb.cut, '剪切');
+  assert.equal(enWeb.paste, 'Paste');
+  assert.equal(zhWeb.paste, '粘贴');
+  for (const s of [en, zh]) {
+    assert.ok(s.editWarnTitleBinary.length > 0);
+    assert.ok(s.editWarnDetailBinary.length > 0);
+  }
+  assert.match(en.editWarnDetailBinary, /overwrite/i);
+  assert.match(zh.editWarnDetailBinary, /覆盖/);
+  assert.doesNotMatch(en.editWarnDetailBinary, /whole lines/i);
+  assert.doesNotMatch(zh.editWarnDetailBinary, /整行/);
+  assert.notEqual(en.editWarnDetailBinary, en.editWarnDetail);
+  assert.notEqual(zh.editWarnDetailBinary, zh.editWarnDetail);
 });

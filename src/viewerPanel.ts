@@ -327,6 +327,16 @@ body.binary .cell.mod, body.binary .acell.mod { color: #f66; font-weight: 600; }
 body.binary .cell.hit, body.binary .acell.hit {
   outline: 1px solid var(--vscode-editor-findMatchHighlightBorder, #d60); }
 body.binary .cell.cur, body.binary .acell.cur { outline: 1px solid var(--vscode-focusBorder); }
+/* T8b: binary context menu (DOM created lazily by the webview; hexfile parity) */
+body.binary #ctxmenu { position: fixed; z-index: 30; display: none; min-width: 140px; padding: 4px 0;
+  border-radius: 3px; font-size: 12px;
+  background: var(--vscode-menu-background, #252526);
+  color: var(--vscode-menu-foreground, #ccc);
+  border: 1px solid var(--vscode-menu-border, #454545);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4); }
+body.binary #ctxmenu .mi { padding: 3px 14px; cursor: pointer; white-space: nowrap; }
+body.binary #ctxmenu .mi:hover { background: var(--vscode-menu-selectionBackground, #094771);
+  color: var(--vscode-menu-selectionForeground, #fff); }
 `;
 
 export class BigFileViewerPanel {
@@ -652,6 +662,9 @@ export class BigFileViewerPanel {
         break;
       case 'pasteRequest':
         void this.pasteClipboard();
+        break;
+      case 'undo':
+        this.handleBinaryUndo();
         break;
       case 'editByte':
         this.handleEditByte(m.offset, m.value);
@@ -1193,10 +1206,19 @@ export class BigFileViewerPanel {
 
   // ---- editing ----
 
+  /** Confirmation copy for toggleEdit: binary mode is overwrite editing, not
+   * whole-line replacement, so it must never reuse the text-mode warning. */
+  private editConfirmStrings(): { title: string; detail: string } {
+    return this.binaryMode
+      ? { title: this.S.editWarnTitleBinary, detail: this.S.editWarnDetailBinary }
+      : { title: this.S.editWarnTitle, detail: this.S.editWarnDetail };
+  }
+
   async toggleEdit(): Promise<void> {
     if (this.disposed) return;
     if (!this.editEnabled) {
-      const pick = await vscode.window.showWarningMessage(this.S.editWarnTitle, { modal: true, detail: this.S.editWarnDetail }, this.S.editEnable);
+      const prompt = this.editConfirmStrings();
+      const pick = await vscode.window.showWarningMessage(prompt.title, { modal: true, detail: prompt.detail }, this.S.editEnable);
       if (pick !== this.S.editEnable) return;
     }
     this.setEditEnabled(!this.editEnabled);
@@ -1527,6 +1549,17 @@ export class BigFileViewerPanel {
   private handleEditByte(offset: number, value: number): void {
     if (this.disposed || !this.editEnabled) return;
     if (this.setPendingByte(offset, value)) this.post({ type: 'dirty', dirty: true });
+  }
+
+  /** T8b Ctrl+Z: revert the last pending overwrite. An empty stack is a silent
+   * no-op (no dirty message, no repaint); a hit refreshes dirty state and asks
+   * the webview to refetch the affected row so the disk value reappears. */
+  private handleBinaryUndo(): void {
+    if (this.disposed || !this.binaryMode || !this.editEnabled) return;
+    const entry = this.hexEdits.undo();
+    if (entry === null) return;
+    this.post({ type: 'dirty', dirty: this.binaryDirty() });
+    this.post({ type: 'bytesEdited', from: entry.offset, to: entry.offset });
   }
 
   // ---- binary clipboard (T5b) ----
@@ -2018,6 +2051,14 @@ export class BigFileViewerPanel {
 
   editByteForTest(offset: number, value: number): void {
     this.setPendingByte(offset, value);
+  }
+
+  undoForTest(): void {
+    this.handleBinaryUndo();
+  }
+
+  editPromptForTest(): { title: string; detail: string } {
+    return this.editConfirmStrings();
   }
 }
 

@@ -80,6 +80,9 @@ export type BinaryWebviewToHostMsg =
   | CopyRequestMsg
   | { type: 'cutRequest' }
   | { type: 'pasteRequest' }
+  /** T8b: undo the latest pending overwrite edit (edit mode only; an empty
+   * stack is a silent no-op host-side). */
+  | { type: 'undo' }
   | EditByteMsg
   | GotoOffsetRequestMsg
   | WebviewProbeMsg;

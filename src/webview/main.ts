@@ -89,6 +89,10 @@ type WebviewStringsEx = WebviewStrings & {
   bytes: string;
   hexBytes: string;
   gotoOffsetPlaceholder: string;
+  copyContent: string;
+  copyByteString: string;
+  cut: string;
+  paste: string;
 };
 
 const ROW_H = 18;
@@ -171,6 +175,10 @@ let STR: WebviewStringsEx = {
   bytes: 'bytes',
   hexBytes: 'Hex bytes',
   gotoOffsetPlaceholder: '0x20 / 32 / 1KB',
+  copyContent: 'Copy content',
+  copyByteString: 'Copy byte string',
+  cut: 'Cut',
+  paste: 'Paste',
 };
 
 let totalLines = 0;
@@ -578,6 +586,7 @@ function submitGoto(): void {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    closeContextMenu();
     if (editingLine >= 0) return; // row editor handles its own Esc
     if (dialogLayer.classList.contains('open')) closeDialog();
     return;
@@ -595,6 +604,23 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---- binary keyboard (T5b) ----
+
+/** Nibble/byte cursor movement (hexfile parity): in the hex zone Left/Right
+ * step between high/low nibbles, in the ASCII zone they step bytes. */
+function moveBinaryCursor(dir: 1 | -1, maxByte: number): void {
+  if (lastZone === 'hex') {
+    if (dir < 0) {
+      if (cursor.nibble === 1) cursor = { byte: cursor.byte, nibble: 0 };
+      else if (cursor.byte > 0) cursor = { byte: cursor.byte - 1, nibble: 1 };
+    } else if (cursor.nibble === 0) {
+      cursor = { byte: cursor.byte, nibble: 1 };
+    } else if (cursor.byte < maxByte) {
+      cursor = { byte: cursor.byte + 1, nibble: 0 };
+    }
+  } else {
+    cursor = { byte: Math.max(0, Math.min(maxByte, cursor.byte + dir)), nibble: 0 };
+  }
+}
 
 /**
  * Binary clipboard + editing keys. Ctrl+C always routes through the host
@@ -624,6 +650,13 @@ function handleBinaryKeydown(e: KeyboardEvent): void {
     if (editMode) {
       e.preventDefault();
       vscode.postMessage({ type: 'pasteRequest' });
+    }
+    return;
+  }
+  if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+    if (editMode) {
+      e.preventDefault();
+      vscode.postMessage({ type: 'undo' });
     }
     return;
   }
@@ -661,10 +694,10 @@ function handleBinaryKeydown(e: KeyboardEvent): void {
     let handled = true;
     switch (e.key) {
       case 'ArrowLeft':
-        cursor = { byte: Math.max(0, cursor.byte - 1), nibble: 0 };
+        moveBinaryCursor(-1, maxByte);
         break;
       case 'ArrowRight':
-        cursor = { byte: Math.min(maxByte, cursor.byte + 1), nibble: 0 };
+        moveBinaryCursor(1, maxByte);
         break;
       case 'ArrowUp':
         cursor = { byte: Math.max(0, cursor.byte - bytesPerRow), nibble: 0 };
@@ -672,14 +705,28 @@ function handleBinaryKeydown(e: KeyboardEvent): void {
       case 'ArrowDown':
         cursor = { byte: Math.min(maxByte, cursor.byte + bytesPerRow), nibble: 0 };
         break;
+      case 'Home':
+        cursor = { byte: cursor.byte - (cursor.byte % bytesPerRow), nibble: 0 };
+        break;
+      case 'End':
+        cursor = {
+          byte: Math.min(maxByte, cursor.byte - (cursor.byte % bytesPerRow) + bytesPerRow - 1),
+          nibble: 0,
+        };
+        break;
+      case 'Backspace': // overwrite mode: movement only, never changes length
+        moveBinaryCursor(-1, maxByte);
+        break;
+      case 'Delete':
+        moveBinaryCursor(1, maxByte);
+        break;
       default:
         handled = false;
     }
     if (handled) {
-      e.preventDefault(); // the byte cursor owns the arrows while editing
+      e.preventDefault(); // the byte cursor owns arrows/home/end/backspace/delete while editing
       anchorByte = cursor.byte;
       focusByte = cursor.byte;
-      lastZone = 'hex';
       ensureBinaryRowVisible(rowOfByte(cursor.byte, bytesPerRow));
       render();
     }
@@ -1161,6 +1208,7 @@ scroller.addEventListener('mousedown', () => scroller.focus());
 
 scroller.addEventListener('keydown', (e: KeyboardEvent) => {
   if (e.key !== 'Home' && e.key !== 'End') return; // arrows/Page keys: native scroll
+  if (binaryMode && editMode) return; // binary edit mode owns Home/End (row-start/end cursor)
   // fail-closed: the row editor owns the keyboard while editing, and a file
   // that is not indexed yet has no meaningful last line — leave both to the
   // browser instead of jumping into undefined territory.
@@ -1516,6 +1564,88 @@ window.addEventListener('pointermove', (e: PointerEvent) => {
 window.addEventListener('pointerup', () => {
   dragging = false;
 });
+
+// ---- binary context menu (T8b): hexfile parity mapped via data-byte/data-zone ----
+
+let ctxMenu: HTMLDivElement | undefined;
+
+function closeContextMenu(): void {
+  if (ctxMenu !== undefined) ctxMenu.style.display = 'none';
+}
+
+function ensureContextMenu(): HTMLDivElement {
+  if (ctxMenu !== undefined) return ctxMenu;
+  const el = document.createElement('div');
+  el.id = 'ctxmenu';
+  document.body.appendChild(el);
+  ctxMenu = el;
+  return el;
+}
+
+function openContextMenu(x: number, y: number): void {
+  const menu = ensureContextMenu();
+  menu.textContent = '';
+  const addItem = (text: string, action: () => void): void => {
+    const item = document.createElement('div');
+    item.className = 'mi';
+    item.textContent = text;
+    item.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      closeContextMenu();
+      action();
+    });
+    menu.appendChild(item);
+  };
+  // Copy entries are always present; cut/paste exist only in edit mode.
+  addItem(STR.copyContent, () => vscode.postMessage({ type: 'copyRequest', format: 'text' }));
+  addItem(STR.copyByteString, () => vscode.postMessage({ type: 'copyRequest', format: 'hex' }));
+  if (editMode) {
+    addItem(STR.cut, () => vscode.postMessage({ type: 'cutRequest' }));
+    addItem(STR.paste, () => vscode.postMessage({ type: 'pasteRequest' }));
+  }
+  menu.style.display = 'block';
+  // Measure after display, then clamp so the menu never leaves the viewport.
+  const w = menu.offsetWidth || 160;
+  const h = menu.offsetHeight || 96;
+  menu.style.left = `${Math.max(0, Math.min(x, window.innerWidth - w - 4))}px`;
+  menu.style.top = `${Math.max(0, Math.min(y, window.innerHeight - h - 4))}px`;
+}
+
+scroller.addEventListener('contextmenu', (e: MouseEvent) => {
+  if (!binaryMode) return; // text mode keeps the native menu
+  e.preventDefault(); // never the native menu — ours is drawn in the webview
+  if (size <= 0) return;
+  const hit = binaryByteFromEvent(e);
+  if (!hit) {
+    // Empty area: only offer the menu when there is a selection to act on.
+    if (anchorByte >= 0 && focusByte >= 0) openContextMenu(e.clientX, e.clientY);
+    return;
+  }
+  lastZone = hit.zone;
+  if (!inBinarySelection(hit.byte)) {
+    // Right-click outside the selection collapses it to the clicked byte;
+    // inside the selection it is preserved (copy acts on the whole selection).
+    anchorByte = hit.byte;
+    focusByte = hit.byte;
+    if (editMode) cursor = { byte: hit.byte, nibble: 0 };
+    vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
+    render();
+  }
+  openContextMenu(e.clientX, e.clientY);
+});
+
+// Click outside the menu or a scroll closes the menu.
+document.addEventListener(
+  'pointerdown',
+  (e) => {
+    if (ctxMenu === undefined || ctxMenu.style.display === 'none') return;
+    const t = e.target as Node | null;
+    if (t !== null && ctxMenu.contains(t)) return;
+    closeContextMenu();
+  },
+  true,
+);
+scroller.addEventListener('scroll', closeContextMenu);
 
 // ---- syntax tokens ----
 function tokensFor(line: number, text: string): Token[] | null {

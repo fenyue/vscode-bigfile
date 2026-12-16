@@ -51,6 +51,8 @@ interface PanelBridge {
   copyHexForTest(): Promise<string>;
   copyTextForTest(): Promise<string>;
   editByteForTest(offset: number, value: number): void;
+  undoForTest(): void;
+  editPromptForTest(): { title: string; detail: string };
   reveal(): void;
   dispose(): void;
 }
@@ -259,6 +261,11 @@ export async function run(): Promise<void> {
     const bHtml = bp.webviewHtmlForTest();
     assert.ok(bHtml.includes('<div id="status"></div>'), 'binary HTML carries the #status bottom bar');
     assert.ok(bHtml.includes('body.binary #status'), 'status visibility is scoped to body.binary');
+    assert.ok(bHtml.includes('body.binary #ctxmenu'), 'context menu CSS is scoped to body.binary (T8b)');
+    const binPrompt = bp.editPromptForTest();
+    assert.match(binPrompt.title, /overwrite|覆盖/i, `binary edit prompt title must mention overwrite (got "${binPrompt.title}")`);
+    assert.match(binPrompt.detail, /overwrite|覆盖/i, `binary edit prompt must describe overwrite editing (got "${binPrompt.detail}")`);
+    assert.doesNotMatch(binPrompt.detail, /whole lines|整行/i, 'binary prompt must not reuse text whole-line warning');
     const st9 = bp.getState();
     assert.equal(st9.size, binBytes.length);
     assert.equal(st9.totalLines, Math.ceil(binBytes.length / 16), 'binary totalLines = hex row count');
@@ -358,6 +365,23 @@ export async function run(): Promise<void> {
     assert.equal(bp.getState().editEnabled, true);
     bp.editByteForTest(0, 0xaa);
     assert.equal(bp.getState().dirty, true, 'a binary byte edit must mark the session dirty');
+
+    // Ctrl+Z undo chain (T8b): LIFO revert, dirty drops to false on the last
+    // undo, empty stack is a silent no-op, rows refetch restores disk bytes.
+    bp.editByteForTest(1, 0xbb);
+    bp.undoForTest();
+    assert.equal(bp.getState().dirty, true, 'one pending edit remains after one undo');
+    let rowUndo = await bp.getRowsForTest(0, 1);
+    assert.equal(rowUndo.rows[0].bytes[1], 0xad, 'undo restores byte 1 to its disk value');
+    assert.equal(rowUndo.rows[0].bytes[0], 0xaa, 'undo leaves byte 0 edited');
+    bp.undoForTest();
+    assert.equal(bp.getState().dirty, false, 'undo of the last edit clears dirty');
+    bp.undoForTest(); // empty stack: silent no-op
+    assert.equal(bp.getState().dirty, false, 'empty undo stack must not set dirty');
+    rowUndo = await bp.getRowsForTest(0, 1);
+    assert.equal(rowUndo.rows[0].bytes[0], 0xde, 'byte 0 restored to disk value after undo');
+    bp.editByteForTest(0, 0xaa); // re-apply for the save assertions below
+
     const r9 = await bp.saveForTest();
     assert.equal(r9.ok, true, `binary save failed: ${JSON.stringify(r9)}`);
     const after9 = fs.readFileSync(fBin);

@@ -80,6 +80,15 @@ export interface BigFileStrings extends WebviewStrings {
   readonly gotoOffsetPlaceholder: string;
   binaryTitle(fileName: string): string;
   invalidHex(input: string): string;
+  // T8b binary interaction parity
+  /** Context menu labels (binary mode; shipped via webviewStrings). */
+  readonly copyContent: string;
+  readonly copyByteString: string;
+  readonly cut: string;
+  readonly paste: string;
+  /** Binary-mode overwrite edit confirmation (host prompt only). */
+  readonly editWarnTitleBinary: string;
+  readonly editWarnDetailBinary: string;
 }
 
 const en: BigFileStrings = {
@@ -171,6 +180,13 @@ const en: BigFileStrings = {
   gotoOffsetPlaceholder: '0x20 / 32 / 1KB',
   binaryTitle: (fileName) => `HEX — ${fileName}`,
   invalidHex: (input) => `Invalid hex byte string: "${input}"`,
+  copyContent: 'Copy content',
+  copyByteString: 'Copy byte string',
+  cut: 'Cut',
+  paste: 'Paste',
+  editWarnTitleBinary: 'Enable overwrite edit mode?',
+  editWarnDetailBinary:
+    'Overwrite editing replaces bytes in place. Type hex digits (hex zone) or printable characters (ASCII zone) to overwrite the current byte; Ctrl+Z undoes pending edits. Save patches modified bytes in place — the file size never changes.',
 };
 
 const zh: BigFileStrings = {
@@ -262,6 +278,13 @@ const zh: BigFileStrings = {
   gotoOffsetPlaceholder: '0x20 / 32 / 1KB',
   binaryTitle: (fileName) => `HEX — ${fileName}`,
   invalidHex: (input) => `无效的十六进制字节串："${input}"`,
+  copyContent: '复制内容',
+  copyByteString: '复制字节字符串',
+  cut: '剪切',
+  paste: '粘贴',
+  editWarnTitleBinary: '开启覆盖式编辑？',
+  editWarnDetailBinary:
+    '覆盖式编辑：直接就地替换字节。在十六进制区输入 hex 位或在 ASCII 区输入可见字符即可覆写当前字节；Ctrl+Z 撤销待保存的修改。保存时就地写回修改的字节，文件大小不会改变。',
 };
 
 export function loadStrings(language: string): BigFileStrings {
@@ -296,6 +319,10 @@ export function webviewStrings(
   readonly bytes: string;
   readonly hexBytes: string;
   readonly gotoOffsetPlaceholder: string;
+  readonly copyContent: string;
+  readonly copyByteString: string;
+  readonly cut: string;
+  readonly paste: string;
 } {
   return {
     search: s.search,
@@ -345,5 +372,9 @@ export function webviewStrings(
     bytes: s.bytes,
     hexBytes: s.hexBytes,
     gotoOffsetPlaceholder: s.gotoOffsetPlaceholder,
+    copyContent: s.copyContent,
+    copyByteString: s.copyByteString,
+    cut: s.cut,
+    paste: s.paste,
   };
 }
