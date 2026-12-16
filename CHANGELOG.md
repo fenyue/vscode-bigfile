@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1 — 2026-12-16
+
+### Fixed
+
+- Review hardening (all included in the 0.3.x line): wrap-mode prefix-sum
+  row-top table no longer gets poisoned with NaN by sparse line batches from
+  goto/search jumps; binary `bytesPerRow` hot-switch re-anchors the viewport by
+  byte offset instead of stale row index; replace-one and save are mutexed
+  against concurrent replace-all (save backup prompt no longer races edits);
+  failed row requests clear the webview inflight key; stale-grid row replies
+  are dropped; variable-length edits update wrap row heights; copy/cut
+  selection capped at 16 MiB; same-second backups can no longer overwrite each
+  other; docs wording for `binary.bytesPerRow` matches live-apply behavior;
+  a rejected byte edit no longer flashes a false dirty state.
+
 ## 0.3.0 — 2026-12-15
 
 ### Added
