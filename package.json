@@ -159,16 +159,6 @@
           "command": "viewbigfile.openAsBinary",
           "when": "resourceScheme == file",
           "group": "navigation@5"
-        },
-        {
-          "command": "viewbigfile.copyHex",
-          "when": "resourceScheme == file",
-          "group": "navigation@6"
-        },
-        {
-          "command": "viewbigfile.copyText",
-          "when": "resourceScheme == file",
-          "group": "navigation@7"
         }
       ]
     },

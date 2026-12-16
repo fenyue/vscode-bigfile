@@ -43,6 +43,7 @@ import { bytesToHex, parseHexInput } from './hexFormat.js';
 import { rowOfByte, totalRowsFor, parseBytesPerGroup } from './binaryProtocol.js';
 import type {
   BinaryRowJson,
+  BinarySearchExtras,
   BinaryWebviewToHostMsg,
   ProbeWebviewMsg,
   RowsMsg,
@@ -72,7 +73,7 @@ export interface ViewerConfig {
   saveBackup: 'ask' | 'always' | 'never';
   /** Binary (hex) view columns per row (viewbigfile.binary.bytesPerRow). */
   binaryBytesPerRow: number;
-  /** Binary (hex) grouping gap width (viewbigfile.binary.bytesPerGroup: 1|2|4|8). */
+  /** Binary (hex) bytes per group (viewbigfile.binary.bytesPerGroup: 1|2|4|8). */
   binaryBytesPerGroup: number;
 }
 
@@ -191,7 +192,8 @@ body { display: flex; flex-direction: column;
 #toolbar, .dialog, .toast { font-size: var(--vscode-editor-font-size, 13px); }
 #scroller { flex: 1 1 auto; position: relative; overflow: auto; outline: none; }
 #status { display: none; flex: 0 0 auto; padding: 2px 8px; font-size: 11px; opacity: 0.75;
-  white-space: pre; border-top: 1px solid var(--vscode-panel-border, #333); }
+  white-space: pre; overflow: hidden; text-overflow: ellipsis;
+  border-top: 1px solid var(--vscode-panel-border, #333); }
 /* A scroll container needs focus for arrow/PageUp/PageDown; :focus-visible only,
    so a plain mouse click does not leave a permanent border. */
 #scroller:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: -1px; }
@@ -221,7 +223,7 @@ body.binary #rows { user-select: none; }
 .row .hex { flex: none; white-space: pre; }
 .row .ascii { flex: none; margin-left: 2ch; white-space: pre; }
 .cell { display: inline-block; width: 2ch; text-align: center; margin-right: 1ch; }
-.cell.gap { margin-right: 2ch; } /* wide separator every 8 bytes */
+.cell.gap { margin-right: 2ch; } /* wider separator after each bytesPerGroup group */
 .acell { display: inline-block; width: 1ch; text-align: center; }
 .cell.empty, .acell.empty { opacity: 0.3; }
 .cell.sel, .acell.sel { background: var(--vscode-editor-selectionBackground, rgba(51,153,255,.35)); }
@@ -306,7 +308,7 @@ body.binary #toolbar button { font-size: 11px; padding: 2px 8px; border: none; c
   color: var(--vscode-button-secondaryForeground, #ccc); }
 body.binary #toolbar button.on { outline: 1px solid var(--vscode-focusBorder, #007fd4); font-weight: 600; }
 body.binary #toolbar button.dirty { background: var(--vscode-button-background, #0e639c);
-  color: var(--vscode-button-foreground, #fff); font-weight: 600; }
+  color: var(--vscode-button-foreground, #fff); font-weight: 600; outline: none; }
 body.binary #toolbar .mode, body.binary #toolbar .enc-label { font-size: 11px; opacity: 0.8; margin-left: 6px; }
 body.binary #toolbar select { font-size: 11px; padding: 1px 2px; border-radius: 2px;
   background: var(--vscode-dropdown-background, #3c3c3c);
@@ -384,7 +386,7 @@ export class BigFileViewerPanel {
   private readonly binaryMode: boolean;
   /** Hex columns per row (viewbigfile.binary.bytesPerRow: 8|16|32). */
   private bytesPerRow: number;
-  /** Bytes per grouping gap (viewbigfile.binary.bytesPerGroup: 1|2|4|8). */
+  /** Bytes per group (viewbigfile.binary.bytesPerGroup: 1|2|4|8). */
   private bytesPerGroup: ReturnType<typeof parseBytesPerGroup>;
   /** Pending byte overwrites (hexfile's HexEditorState; save patches in place). */
   private readonly hexEdits = new HexEditorState();
@@ -681,15 +683,13 @@ export class BigFileViewerPanel {
           })
           .catch(() => undefined);
         break;
-      case 'search':
+      case 'search': {
         // Binary mode adds an explicit hexMode flag (BinarySearchExtras on the
         // shared search message); the text path ignores it entirely.
-        void this.runSearch(
-          m.needle,
-          m.caseSensitive,
-          this.binaryMode && (m as { hexMode?: boolean }).hexMode === true,
-        );
+        const extra = m as typeof m & BinarySearchExtras;
+        void this.runSearch(m.needle, m.caseSensitive, this.binaryMode && extra.hexMode === true);
         break;
+      }
       case 'searchNext':
         void this.jumpHit(m.fromOffset, 1);
         break;
@@ -1451,20 +1451,25 @@ export class BigFileViewerPanel {
   }
 
   /**
-   * Binary search: the input is tried as a hex byte string first ("DE AD",
-   * "0xdead…"), else encoded with the panel encoding; a needle the encoding
-   * cannot represent refuses with a toast. The Buffer needle drives
-   * searcherBytes over readDirect (a scan never pollutes the viewport LRU).
+   * Binary search: `hexMode` true parses the input strictly as a hex byte
+   * string ("DE AD", "0xdead…"); false encodes it as text with the panel
+   * encoding. Empty, invalid or unencodable needles clear the hit list with a
+   * warning. The Buffer needle drives searcherBytes over readDirect (a scan
+   * never pollutes the viewport LRU).
    */
   private async runBinarySearch(input: string, hexMode: boolean): Promise<void> {
     if (this.disposed || this.replaceBusy) return;
+    // Any call supersedes in-flight scans — including the early exits below
+    // (empty input, invalid hex, lossy text): bump the generation BEFORE the
+    // checks so an older scan can never land hits after this one cleared them.
+    this.searchGen++;
     let needle: Buffer | undefined;
     if (hexMode) {
-      // Checked "Hex bytes": strict parse (no text fallback). An invalid or
-      // empty needle clears the hit list with a warning — never reuses old hits.
+      // Checked "Hex bytes": strict parse (no text fallback).
       if (input.trim().length === 0) {
         this.hits = [];
         this.hitsTruncated = false;
+        this.post({ type: 'toast', text: this.S.emptySearch, kind: 'warn' });
         this.post({ type: 'searchDone', hits: [], truncated: false });
         return;
       }
@@ -1492,10 +1497,11 @@ export class BigFileViewerPanel {
     if (needle.length === 0) {
       this.hits = [];
       this.hitsTruncated = false;
+      this.post({ type: 'toast', text: this.S.emptySearch, kind: 'warn' });
       this.post({ type: 'searchDone', hits: [], truncated: false });
       return;
     }
-    const gen = ++this.searchGen;
+    const gen = this.searchGen;
     const hits: SearchHit[] = [];
     try {
       await searchBytes(this.reader, needle, {
@@ -1556,6 +1562,9 @@ export class BigFileViewerPanel {
    * the webview to refetch the affected row so the disk value reappears. */
   private handleBinaryUndo(): void {
     if (this.disposed || !this.binaryMode || !this.editEnabled) return;
+    // A save in flight snapshots and clears hexEdits: an undo landing mid-save
+    // would either be dropped by the post-save reload or race the patches.
+    if (this.saveBusy) return;
     const entry = this.hexEdits.undo();
     if (entry === null) return;
     this.post({ type: 'dirty', dirty: this.binaryDirty() });
@@ -2004,6 +2013,11 @@ export class BigFileViewerPanel {
 
   bytesPerGroupForTest(): number {
     return this.bytesPerGroup;
+  }
+
+  /** Scroll the binary grid to a byte offset through the real goto path. */
+  gotoOffsetForTest(offset: number): void {
+    this.gotoBinaryOffset(offset);
   }
 
   webviewHtmlForTest(): string {

@@ -57,6 +57,9 @@ test('en and zh tables expose the same keys and T8a binary labels', () => {
     assert.ok(en[key].length > 0 && zh[key].length > 0, key);
   }
   assert.match(en.gotoOffsetPlaceholder, /0x20/);
+  assert.match(en.hexSearchPlaceholder, /Hex bytes/i);
+  assert.match(zh.hexSearchPlaceholder, /十六进制字节/);
+  assert.ok(en.emptySearch.length > 0 && zh.emptySearch.length > 0, 'emptySearch warning present in both tables');
   assert.equal(en.binaryTitle('x.bin'), 'HEX — x.bin');
   assert.equal(zh.binaryTitle('x.bin'), 'HEX — x.bin');
   assert.match(en.invalidHex('ZZ'), /ZZ/);

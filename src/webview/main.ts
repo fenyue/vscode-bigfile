@@ -48,12 +48,15 @@ import {
 import type {
   BinaryRowJson,
   BinaryHostToWebviewMsg,
+  BinarySearchExtras,
   BytesPerGroup,
+  WebviewProbeMsg,
 } from '../binaryProtocol.js';
 import { formatBinaryStatus } from './statusText.js';
 import type {
   WebviewStrings,
   HostToWebviewMsg,
+  SearchMsg,
   SearchHitJson,
   EncodingOptionJson,
   EncodingSetting,
@@ -160,7 +163,7 @@ let STR: WebviewStringsEx = {
   wrap: 'Wrap',
   selectAllWarn: 'Virtualized view: Ctrl+A selects rendered lines only',
   binaryLabel: 'HEX',
-  hexSearchPlaceholder: 'Hex bytes (e.g. DE AD) or text…',
+  hexSearchPlaceholder: 'Search text; check Hex bytes for DE AD…',
   gotoOffsetTitle: 'Go to offset',
   editHintBinary: 'Type hex digits (hex zone) or printable characters (ASCII zone) to overwrite bytes.',
   noSelection: 'No bytes selected',
@@ -351,6 +354,9 @@ makeDraggable(dlgHead, dialog);
 let dialogMode: 'find' | 'goto' = 'find';
 
 function openDialog(mode: 'find' | 'goto'): void {
+  // Hex bytes resets when the dialog switches kind (find ↔ goto), matching
+  // hexfile's fresh-dialog default; reopening the same kind keeps the choice.
+  if (mode !== dialogMode) hexBytesBox.checked = false;
   dialogMode = mode;
   const isFind = mode === 'find';
   dlgTitle.textContent = isFind ? STR.search : binaryMode ? STR.gotoOffsetTitle : STR.gotoTitle;
@@ -480,12 +486,14 @@ function submitSearch(): void {
   searchFinished = false;
   searchPct = -1;
   countLabel.textContent = '';
-  const payload: { type: 'search'; needle: string; caseSensitive: boolean; hexMode?: boolean } = {
+  // Binary mode marks the shared SearchMsg with the explicit hexMode flag
+  // (BinarySearchExtras keeps the webview sender and host receiver in sync).
+  const payload: SearchMsg & BinarySearchExtras = {
     type: 'search',
     needle: searchNeedle,
     caseSensitive: caseBtn.dataset.on === '1',
   };
-  if (binaryMode) payload.hexMode = hexBytesBox.checked; // explicit binary flag (T8a)
+  if (binaryMode) payload.hexMode = hexBytesBox.checked;
   vscode.postMessage(payload);
 }
 
@@ -727,6 +735,9 @@ function handleBinaryKeydown(e: KeyboardEvent): void {
       e.preventDefault(); // the byte cursor owns arrows/home/end/backspace/delete while editing
       anchorByte = cursor.byte;
       focusByte = cursor.byte;
+      // Keyboard movement replaces the selection like a pointer click; keep
+      // the host's hexSelection in sync or copy/cut/paste act on stale bytes.
+      vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
       ensureBinaryRowVisible(rowOfByte(cursor.byte, bytesPerRow));
       render();
     }
@@ -1284,6 +1295,7 @@ function render(): void {
     for (const [, r] of rowEls) r.root.remove();
     rowEls.clear();
     resetContentWidth();
+    updateStatus(); // keep the bottom bar truthful even for an empty view
     return;
   }
   if (fullWrap) {
@@ -1424,11 +1436,12 @@ function binaryCellClass(absByte: number, isMod: boolean, zone: 'hex' | 'ascii')
 }
 
 /**
- * One hex row: sticky gutter = hex offset, hex cells (2ch per byte, wide gap
- * every 8 bytes), ascii cells (1ch per byte, one decoded character per byte —
- * continuation bytes stay blank). Placeholder columns past a short tail row —
- * and rows not fetched yet — pad with dimmed empties so both columns stay
- * aligned (hexfile rule). createElement/textContent only.
+ * One hex row: sticky gutter = hex offset, hex cells (2ch per byte, a wider
+ * gap after every `bytesPerGroup` bytes), ascii cells (1ch per byte, one
+ * decoded character per byte — continuation bytes stay blank). Placeholder
+ * columns past a short tail row — and rows not fetched yet — pad with dimmed
+ * empties so both columns stay aligned (hexfile rule). createElement/
+ * textContent only.
  */
 function fillBinaryRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLElement }): void {
   const row = rowCache.get(i);
@@ -2399,14 +2412,21 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'doSearchPrev':
       vscode.postMessage({ type: 'searchPrev', fromOffset: topOffset() });
       break;
-    case 'probeWebview':
-      vscode.postMessage({
+    case 'probeWebview': {
+      const firstRowIdx = firstVisible();
+      const topRow = rowEls.get(firstRowIdx);
+      const probe: WebviewProbeMsg = {
         type: 'webviewProbe',
         bodyClass: document.body.className,
         statusText: statusBar.textContent ?? '',
         binary: binaryMode,
-      });
+        topByte: binaryMode && totalRows > 0 ? (rowCache.get(firstRowIdx)?.offset ?? firstRowIdx * bytesPerRow) : -1,
+        firstRowGapCount: binaryMode && topRow ? topRow.ct.querySelectorAll('.cell.gap').length : 0,
+        scrollTop: scroller.scrollTop,
+      };
+      vscode.postMessage(probe);
       break;
+    }
   }
 });
 

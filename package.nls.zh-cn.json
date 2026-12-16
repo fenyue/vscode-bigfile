@@ -21,5 +21,5 @@
   "viewbigfile.wrapLines.description": "换行后每行占用的可视行数：0 = 自动（按视口宽度与 maxLineDisplayChars 推导），1-100 = 固定上限。仅在开启 wordWrap 时生效。",
   "viewbigfile.saveBackup.description": "保存时是否备份原文件：每次询问、总是备份（<文件>.bak，已存在则用 <文件>.bak-年月日-时分秒），或不备份。取消备份或备份失败都会中止保存。",
   "viewbigfile.binary.bytesPerRow.description": "十六进制视图每行显示的字节数：8、16 或 32。每行包含偏移列、十六进制字节列与 ASCII 字符列；修改即时作用于已打开的十六进制视图。",
-  "viewbigfile.binary.bytesPerGroup.description": "十六进制视图的分组间距：每个分组包含 1、2、4 或 8 个字节（默认 1，即每字节一格）。十六进制列在分组之间显示更宽的间距；修改即时作用于已打开的十六进制视图。"
+  "viewbigfile.binary.bytesPerGroup.description": "十六进制视图每组包含的字节数：1、2、4 或 8（默认 1，即每字节一组）。每组之后在十六进制列显示更宽的间距以分隔下一组；修改即时作用于已打开的十六进制视图。"
 }

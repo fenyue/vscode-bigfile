@@ -40,7 +40,16 @@ interface PanelBridge {
   isBinaryMode(): boolean;
   bytesPerRowForTest(): number;
   bytesPerGroupForTest(): number;
-  probeWebviewForTest(timeoutMs?: number): Promise<{ bodyClass: string; statusText: string; binary: boolean }>;
+  /** Scroll the binary grid to a byte offset through the real goto path. */
+  gotoOffsetForTest(offset: number): void;
+  probeWebviewForTest(timeoutMs?: number): Promise<{
+    bodyClass: string;
+    statusText: string;
+    binary: boolean;
+    topByte: number;
+    firstRowGapCount: number;
+    scrollTop: number;
+  }>;
   getRowsForTest(firstRow: number, count: number): Promise<{
     firstRow: number;
     rows: { offset: number; bytes: number[]; edited: number[]; text: string[] }[];
@@ -242,7 +251,8 @@ export async function run(): Promise<void> {
   const binBytes = Buffer.concat([
     Buffer.from([0xde, 0xad, 0xbe, 0xef]),
     Buffer.from('hello binary world\n', 'latin1'),
-    Buffer.alloc(64, 0x00),
+    // trailing zeros keep the grid scrollable (T8c scroll-anchor probe)
+    Buffer.alloc(64 * 1024, 0x00),
   ]);
   const fBin = makeFile('bin-fix.dat', binBytes);
   try {
@@ -297,10 +307,14 @@ export async function run(): Promise<void> {
     const txt = await bp.copyTextForTest();
     assert.equal(txt, 'hello binary world', `copyText must decode the selection (got ${JSON.stringify(txt)})`);
 
-    // copyHex / copyText commands hit the active binary panel (T8a)
+    // copyHex / copyText commands hit the active binary panel (T8a). Write a
+    // sentinel first so an already-matching clipboard cannot fake a pass (T8c).
     bp.setSelectionForTest(0, 3);
     bp.reveal();
     await new Promise((r) => setTimeout(r, 200)); // let the active-panel view state land
+    const sentinelHex = `sentinel-hex-${Date.now()}`;
+    await vscode.env.clipboard.writeText(sentinelHex);
+    assert.equal(await vscode.env.clipboard.readText(), sentinelHex, 'clipboard sentinel before copyHex');
     await vscode.commands.executeCommand('viewbigfile.copyHex');
     let clipHex = '';
     const clipDeadline = Date.now() + 2000;
@@ -311,6 +325,9 @@ export async function run(): Promise<void> {
     }
     assert.equal(clipHex, 'DE AD BE EF', 'viewbigfile.copyHex writes the hex byte string to the clipboard');
     bp.setSelectionForTest(4, 21);
+    const sentinelText = `sentinel-text-${Date.now()}`;
+    await vscode.env.clipboard.writeText(sentinelText);
+    assert.equal(await vscode.env.clipboard.readText(), sentinelText, 'clipboard sentinel before copyText');
     await vscode.commands.executeCommand('viewbigfile.copyText');
     let clipText = '';
     const clipTextDeadline = Date.now() + 2000;
@@ -321,19 +338,47 @@ export async function run(): Promise<void> {
     }
     assert.equal(clipText, 'hello binary world', 'viewbigfile.copyText writes decoded text to the clipboard');
 
-    // bytesPerGroup hot-config (T8a): 4 then back to default 1
+    // bytesPerGroup hot-config (T8a/T8c): 4 then back to default 1. Scroll to
+    // a known byte first and probe the live webview: the group gap count must
+    // change while the top byte (scroll anchor) stays put.
+    const bpgAnchorByte = 16 * 200;
+    bp.gotoOffsetForTest(bpgAnchorByte);
+    let beforeBpg = await bp.probeWebviewForTest();
+    const anchorDeadline = Date.now() + 2000;
+    while (anchorDeadline > Date.now() && (beforeBpg.topByte !== bpgAnchorByte || beforeBpg.firstRowGapCount !== 15)) {
+      await new Promise((r) => setTimeout(r, 50));
+      beforeBpg = await bp.probeWebviewForTest();
+    }
+    assert.equal(beforeBpg.topByte, bpgAnchorByte, 'binary view scrolled to row 200 (byte anchor)');
+    assert.equal(beforeBpg.firstRowGapCount, 15, 'group 1: gap after every byte except the row last column');
     await cfg.update('binary.bytesPerGroup', 4, vscode.ConfigurationTarget.Global);
     const bpgDeadline = Date.now() + 2000;
     while (bpgDeadline > Date.now() && bp.bytesPerGroupForTest() !== 4) {
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.equal(bp.bytesPerGroupForTest(), 4, 'binary.bytesPerGroup hot-config must reach the panel');
+    let afterBpg = await bp.probeWebviewForTest();
+    const gapDeadline = Date.now() + 2000;
+    while (gapDeadline > Date.now() && afterBpg.firstRowGapCount !== 3) {
+      await new Promise((r) => setTimeout(r, 50));
+      afterBpg = await bp.probeWebviewForTest();
+    }
+    assert.equal(afterBpg.firstRowGapCount, 3, 'group 4: 16-byte row shows 3 group gaps');
+    assert.equal(afterBpg.topByte, bpgAnchorByte, 'bytesPerGroup hot-switch keeps the byte anchor');
     await cfg.update('binary.bytesPerGroup', 1, vscode.ConfigurationTarget.Global);
     const bpgBack = Date.now() + 2000;
     while (bpgBack > Date.now() && bp.bytesPerGroupForTest() !== 1) {
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.equal(bp.bytesPerGroupForTest(), 1, 'bytesPerGroup restores to 1');
+    let backBpg = await bp.probeWebviewForTest();
+    const gapBackDeadline = Date.now() + 2000;
+    while (gapBackDeadline > Date.now() && backBpg.firstRowGapCount !== 15) {
+      await new Promise((r) => setTimeout(r, 50));
+      backBpg = await bp.probeWebviewForTest();
+    }
+    assert.equal(backBpg.firstRowGapCount, 15, 'group 1 restores 15 gaps per row');
+    assert.equal(backBpg.topByte, bpgAnchorByte, 'bytesPerGroup restore keeps the byte anchor');
 
     // bytesPerRow setting reaches the open panel (config event → updateConfig)
     await vscode.workspace

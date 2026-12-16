@@ -17,6 +17,10 @@
   - 编辑键盘 parity：hex 区左右键在高低 nibble 间移动、ASCII 区按字节移动；Home/End 跳到当前行首/行尾字节；Backspace/Delete 仅移动光标（覆写模式不改文件长度）；非编辑态 Home/End/PageUp/PageDown 保持原有滚动行为。
   - 二进制模式专属编辑确认文案（覆盖式编辑说明，不再复用文本模式整行替换警告）；文本模式确认文案不变。
 
+### Fixed (review hardening)
+
+- 二进制模式评审修复（T8c）：编辑态键盘移动同步选区给宿主（复制/剪切/粘贴不再使用旧选区）；二进制搜索早退先递增 `searchGen` 取消在途旧搜索，空/非法输入给出提示；`body.binary` 脏保存按钮去掉残留 outline；底栏 `#status` 超长省略；二进制 Find 占位符说明 `Hex bytes` 复选框语义；Find/Go-to 切换时重置复选框；undo 与保存互斥；`BinarySearchExtras` 双端类型绑定；copy 命令从编辑器标题菜单移除（保留命令面板）；空文件 render 刷新底栏；分组配置文案统一为「每组字节数」。
+
 ## 0.3.1 — 2026-12-16
 
 ### Fixed

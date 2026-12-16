@@ -21,5 +21,5 @@
   "viewbigfile.wrapLines.description": "Visual lines per wrapped row: 0 = auto (derived from the viewport width and maxLineDisplayChars), 1-100 = fixed cap. Only used when wordWrap is enabled.",
   "viewbigfile.saveBackup.description": "Ask on every save, always create a backup copy (<file>.bak, or <file>.bak-YYYYMMDD-HHmmss when one already exists), or never back up. A declined or failed backup cancels the save.",
   "viewbigfile.binary.bytesPerRow.description": "Bytes per row in the binary (hex) view: 8, 16 or 32. Each row shows a hex offset, the hex bytes and an ASCII column; changes apply immediately to open binary views.",
-  "viewbigfile.binary.bytesPerGroup.description": "Bytes per grouping gap in the binary (hex) view: 1, 2, 4 or 8. A wider gap separates groups in the hex column (default 1 = every byte). Changes apply immediately to open binary views."
+  "viewbigfile.binary.bytesPerGroup.description": "Bytes per group in the binary (hex) view: 1, 2, 4 or 8 (default 1 = every byte). A wider gap separates each group from the next in the hex column. Changes apply immediately to open binary views."
 }

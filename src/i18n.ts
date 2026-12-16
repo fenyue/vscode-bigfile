@@ -48,7 +48,8 @@ export interface BigFileStrings extends WebviewStrings {
   // binary (hex) mode (T5b)
   /** Status-bar mode badge for binary views. */
   readonly binaryLabel: string;
-  /** Find dialog placeholder: hex byte string or plain text. */
+  /** Find dialog placeholder in binary mode: text by default; the Hex bytes
+   * checkbox switches the input to hex byte strings. */
   readonly hexSearchPlaceholder: string;
   /** Go-to dialog title/placeholder in binary mode (offset, not line). */
   readonly gotoOffsetTitle: string;
@@ -78,6 +79,8 @@ export interface BigFileStrings extends WebviewStrings {
   readonly bytes: string;
   readonly hexBytes: string;
   readonly gotoOffsetPlaceholder: string;
+  /** Empty binary search input warning (host toast). */
+  readonly emptySearch: string;
   binaryTitle(fileName: string): string;
   invalidHex(input: string): string;
   // T8b binary interaction parity
@@ -156,7 +159,8 @@ const en: BigFileStrings = {
   selectAllWarn: 'Virtualized view: Ctrl+A selects rendered lines only',
   // binary (hex) mode
   binaryLabel: 'HEX',
-  hexSearchPlaceholder: 'Hex bytes (e.g. DE AD) or text…',
+  hexSearchPlaceholder: 'Search text; check Hex bytes for DE AD…',
+  emptySearch: 'Enter text or hex bytes to find',
   gotoOffsetTitle: 'Go to offset',
   editHintBinary:
     'Click a byte, then type hex digits (hex zone) or printable characters (ASCII zone) to overwrite bytes. Ctrl+C/X/V act on the selection.',
@@ -254,7 +258,8 @@ const zh: BigFileStrings = {
   selectAllWarn: '大文件模式：Ctrl+A 只能选中已渲染的可见行',
   // 十六进制模式
   binaryLabel: 'HEX',
-  hexSearchPlaceholder: '十六进制字节串（如 DE AD）或文本…',
+  hexSearchPlaceholder: '搜索文本；勾选“十六进制字节”可按 DE AD 查找…',
+  emptySearch: '请输入要查找的文本或十六进制字节',
   gotoOffsetTitle: '跳转到偏移',
   editHintBinary:
     '点击字节后，在十六进制区输入 hex 位（0-9a-f）或在 ASCII 区输入可见字符即可覆写字节；Ctrl+C/X/V 作用于选区。',

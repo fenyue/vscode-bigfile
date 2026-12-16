@@ -11,9 +11,10 @@ and data dumps.
 - **Binary (hex) view** — open any file as fixed-size hex rows (offset column,
   hex bytes, ASCII column) via "Open as Binary (Hex)" in the explorer/editor
   context menu, the editor title bar or the command palette. Columns per row
-  follow `viewbigfile.binary.bytesPerRow` (8/16/32, default 16) and grouping
-  gaps follow `viewbigfile.binary.bytesPerGroup` (1/2/4/8, default 1). The
-  toolbar adds Copy Hex / Copy Text buttons (also commands
+  follow `viewbigfile.binary.bytesPerRow` (8/16/32, default 16); grouping
+  follows `viewbigfile.binary.bytesPerGroup` (bytes per group: 1, 2, 4 or 8,
+  default 1 — a wider gap separates groups in the hex column). The toolbar
+  adds Copy Hex / Copy Text buttons (also commands
   `viewbigfile.copyHex` / `viewbigfile.copyText`), an Encoding label and an
   Editing / Read-only mode badge; a bottom status bar shows Size, Encoding,
   Offset and the selected byte range. Find accepts hex byte strings when the
@@ -116,8 +117,8 @@ silently copying a partial selection.
 - `viewbigfile.binary.bytesPerRow` (default `16`) — bytes per row in the
   binary (hex) view: `8`, `16` or `32`. Changes apply immediately to open
   binary views (the viewport re-anchors on the same byte).
-- `viewbigfile.binary.bytesPerGroup` (default `1`) — bytes per grouping gap in
-  the binary (hex) view: `1`, `2`, `4` or `8` (a wider gap separates groups in
+- `viewbigfile.binary.bytesPerGroup` (default `1`) — bytes per group in the
+  binary (hex) view: `1`, `2`, `4` or `8` (a wider gap separates groups in
   the hex column). Changes apply immediately to open binary views.
 - `viewbigfile.saveBackup` (default `ask`) — back the original file up before
   a save: `ask` (three-way dialog), `always` (`<file>.bak`, timestamped when

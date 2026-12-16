@@ -56,9 +56,10 @@ export interface GotoOffsetRequestMsg {
 
 /** T8a: explicit mode flag the binary webview attaches to the shared text
  * `search` message (protocol.ts's SearchMsg stays frozen for text mode).
- * true = parse the needle strictly as hex bytes; false = encode as text. */
+ * true = parse the needle strictly as hex bytes; false = encode as text.
+ * Optional on the wire: text-mode search messages omit it. */
 export interface BinarySearchExtras {
-  hexMode: boolean;
+  hexMode?: boolean;
 }
 
 /** Integration-test probe: host asks the webview for its live DOM state
@@ -72,6 +73,12 @@ export interface WebviewProbeMsg {
   bodyClass: string;
   statusText: string;
   binary: boolean;
+  /** Byte offset of the top visible hex row; -1 outside binary mode (T8c). */
+  topByte: number;
+  /** `.cell.gap` count in the top visible hex row (grouping hot-switch probe). */
+  firstRowGapCount: number;
+  /** Scroller scrollTop in px (anchor probe across config hot-switches). */
+  scrollTop: number;
 }
 
 export type BinaryWebviewToHostMsg =
