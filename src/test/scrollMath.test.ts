@@ -5,14 +5,20 @@ import {
   MAX_DISPLAY_BYTES_DEFAULT,
   WALK_BYTE_CAP,
   WRAP_FULL_LIMIT,
+  contentBytesOf,
+  displayLengthOfLine,
   displayedLineBytes,
+  encodingFamilyOf,
+  insertIndexOrdered,
   lineToScroll,
   maxDisplayBytesFor,
+  newlineBytesOf,
   scrollToLine,
   seedWrapTops,
   shouldUseFullWrap,
   spacerHeight,
   maxScrollOf,
+  textColumns,
   topOfLine,
   visLinesOf,
   wrapLineToScroll,
@@ -126,15 +132,20 @@ function buildRowTops(heights: number[]): number[] {
   return tops;
 }
 
-test('visLinesOf: the old auto formula — bytes/effective columns, capped at 100', () => {
-  assert.equal(visLinesOf(10, 40), 2); // ceil(10/40)+1
-  assert.equal(visLinesOf(80, 40), 3);
-  assert.equal(visLinesOf(39, 40), 2);
-  assert.equal(visLinesOf(40, 40), 2);
-  assert.equal(visLinesOf(4000, 40), 100); // visual-line cap
+test('visLinesOf: ceil(length/effective) with no unconditional +1; cap scales with maxChars', () => {
+  assert.equal(visLinesOf(10, 40), 1);
+  assert.equal(visLinesOf(80, 40), 2);
+  assert.equal(visLinesOf(39, 40), 1);
+  assert.equal(visLinesOf(40, 40), 1);
+  assert.equal(visLinesOf(41, 40), 2);
+  assert.equal(visLinesOf(4000, 40), 100); // max(100, ceil(2000/40)+2)=100
   assert.equal(visLinesOf(0, 40), 1); // empty line still occupies one row
-  assert.equal(visLinesOf(-5, 40), 1); // unknown bytes degrade to a single row
-  assert.equal(visLinesOf(80, 0), 81); // guard: non-positive budget degrades to 1 column
+  assert.equal(visLinesOf(-5, 40), 1); // unknown length degrades to a single row
+  assert.equal(visLinesOf(80, 0), 80); // guard: non-positive budget degrades to 1 column
+  // Narrow viewport: the ceiling follows maxChars instead of a fixed 100.
+  assert.equal(visLinesOf(100000, 15, 2000), Math.ceil(2000 / 15) + 2);
+  assert.equal(visLinesOf(100000, 15), Math.ceil(2000 / 15) + 2);
+  assert.equal(visLinesOf(1000, 100, 500), 10);
 });
 
 test('uniform rows degenerate to the old formulas exactly (lineToScroll) / ±1 line (inverse)', () => {
@@ -337,26 +348,80 @@ test('displayedLineBytes: giant lines cap at display-column budget; short lines 
   assert.equal(displayedLineBytes(10 * 1024 * 1024, 0), MAX_DISPLAY_BYTES_DEFAULT);
   assert.equal(maxDisplayBytesFor(2000), MAX_DISPLAY_BYTES_DEFAULT);
   assert.equal(maxDisplayBytesFor(500), 500 * 2);
-  assert.equal(maxDisplayBytesFor(15), 16 * 2, 'min-16 config clamp preserved');
   assert.equal(maxDisplayBytesFor(Number.NaN), MAX_DISPLAY_BYTES_DEFAULT);
   assert.equal(maxDisplayBytesFor(0), MAX_DISPLAY_BYTES_DEFAULT);
   assert.equal(maxDisplayBytesFor(-10), MAX_DISPLAY_BYTES_DEFAULT);
   assert.equal(maxDisplayBytesFor(10_000_000), WALK_BYTE_CAP, 'huge maxChars clamps to WALK_BYTE_CAP');
-  // Typical viewport column budgets are well below the 100-visual-line ceiling:
-  // 100 cols → 41, 69 cols (800px panel at 13px mono) → 59 (1062px, not 1800px).
+  // Encoding-aware caps: single-byte maxChars bytes, UTF-16 2*maxChars bytes,
+  // multibyte scaled by the loaded-line bytes/char ratio.
+  assert.equal(maxDisplayBytesFor(2000, 'windows-1252'), 2000);
+  assert.equal(maxDisplayBytesFor(2000, 'iso-8859-1'), 2000);
+  assert.equal(maxDisplayBytesFor(2000, 'ascii'), 2000);
+  assert.equal(maxDisplayBytesFor(2000, 'utf16le'), 4000);
+  assert.equal(maxDisplayBytesFor(2000, 'utf16be'), 4000);
+  assert.equal(maxDisplayBytesFor(2000, 'utf8', 3), 6000);
+  assert.equal(maxDisplayBytesFor(15, 'windows-1252'), 15);
+  assert.equal(displayedLineBytes(maxDisplayBytesFor(2000, 'windows-1252')), 2000);
+  // Typical viewport column budgets are well below the visual-line ceiling:
   const giant = displayedLineBytes(10 * 1024 * 1024);
-  assert.equal(visLinesOf(giant, 100), 41);
-  assert.equal(visLinesOf(giant, 69), 59);
+  assert.equal(visLinesOf(giant, 100), 40); // ceil(4000/100)
+  assert.equal(visLinesOf(giant, 69), 58);
   assert.ok(visLinesOf(giant, 69) * 18 < 1800, 'long-line row height drops below 1800px at 69 cols');
-  // 40 cols: the worst-case 4000-column CJK slice still needs 100 visual lines
-  // (the conservative cap is truthful here); an ASCII 2000-char slice is 51.
   assert.equal(visLinesOf(giant, 40), 100);
-  assert.equal(visLinesOf(displayedLineBytes(2000), 40), 51);
-  // 20-column ultra-narrow viewport still reaches the 100-line cap by design.
-  assert.equal(visLinesOf(giant, 20), 100);
-  // Ordinary lines keep the old formula exactly (T4 uniform degeneration).
+  assert.equal(visLinesOf(displayedLineBytes(2000), 40), 50);
+  // Narrow viewport: cap grows past 100 from maxChars (ceil(2000/20)+2 = 102).
+  assert.equal(visLinesOf(giant, 20), Math.max(100, Math.ceil(2000 / 20) + 2));
   assert.equal(visLinesOf(displayedLineBytes(500), 100), visLinesOf(500, 100));
   assert.equal(visLinesOf(displayedLineBytes(4000), 40), visLinesOf(4000, 40));
+});
+
+test('encoding-aware content/display length: terminator excluded, encoding caps', () => {
+  assert.equal(encodingFamilyOf('windows-1252'), 'single');
+  assert.equal(encodingFamilyOf('iso-8859-1'), 'single');
+  assert.equal(encodingFamilyOf('ascii'), 'single');
+  assert.equal(encodingFamilyOf('utf16le'), 'utf16');
+  assert.equal(encodingFamilyOf('utf16be'), 'utf16');
+  assert.equal(encodingFamilyOf('utf8'), 'multibyte');
+  assert.equal(encodingFamilyOf('gbk'), 'multibyte');
+  assert.equal(newlineBytesOf('windows-1252'), 1);
+  assert.equal(newlineBytesOf('utf16le'), 2);
+  assert.equal(contentBytesOf(51, 'utf8'), 50);
+  assert.equal(contentBytesOf(51, 'utf16le'), 49);
+  assert.equal(contentBytesOf(0, 'utf8'), 0);
+  assert.equal(contentBytesOf(Number.NaN, 'utf8'), 0);
+  // Single-byte: cap maxChars bytes; display length ≈ bytes after terminator.
+  assert.equal(displayLengthOfLine(5001, 2000, 'windows-1252'), 2000);
+  assert.equal(displayLengthOfLine(801, 2000, 'windows-1252'), 800);
+  // UTF-16: content bytes / 2 code units, capped at maxChars units × cols/char.
+  assert.equal(displayLengthOfLine(4002, 2000, 'utf16le', 2, 2), 4000);
+  assert.equal(displayLengthOfLine(1002, 500, 'utf16le', 2, 1), 500);
+  assert.equal(displayLengthOfLine(10002, 2000, 'utf16le', 2, 2), 4000);
+  // Multibyte: adaptive bytes/char ratio for unloaded lines, capped at maxChars.
+  assert.equal(displayLengthOfLine(6001, 2000, 'utf8', 3, 2), 4000);
+  assert.equal(displayLengthOfLine(301, 2000, 'utf8', 3, 2), 200);
+  assert.equal(displayLengthOfLine(60001, 2000, 'utf8', 3, 2), 4000);
+  assert.equal(displayLengthOfLine(1001, 2000, 'gbk', 2, 2), 1000);
+  // No samples: conservative defaults (2 bytes/char, 2 cols/char).
+  assert.equal(displayLengthOfLine(1001, 2000, 'utf8'), 1000);
+});
+
+test('textColumns: wide CJK glyphs use measured width and tabs expand to stops', () => {
+  assert.equal(textColumns('abc'), 3);
+  assert.equal(textColumns('中文'), 4);
+  assert.equal(textColumns('中a', 1.5), 2.5);
+  assert.equal(textColumns('\t'), 4);
+  assert.equal(textColumns('ab\t'), 4);
+  assert.equal(textColumns(''), 0);
+});
+
+test('insertIndexOrdered: lower_bound insertion keeps line numbers ascending', () => {
+  const lines = [1, 3, 5];
+  assert.equal(insertIndexOrdered(lines, 0), 0);
+  assert.equal(insertIndexOrdered(lines, 1), 0);
+  assert.equal(insertIndexOrdered(lines, 2), 1);
+  assert.equal(insertIndexOrdered(lines, 5), 2);
+  assert.equal(insertIndexOrdered(lines, 6), 3);
+  assert.equal(insertIndexOrdered([], 7), 0);
 });
 
 // ---- T10a: nowrap compressed grid same-source render + wrap state machine ----

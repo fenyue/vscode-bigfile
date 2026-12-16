@@ -10,6 +10,7 @@ import * as path from 'path';
 import * as os from 'os';
 import assert from 'assert';
 import { BigFileViewerPanel } from '../../viewerPanel.js';
+import type { TextProbeRequest, TextProbeSnapshot, TextProbeRow } from '../../viewerPanel.js';
 
 interface PanelBridge {
   getReady(): Promise<void>;
@@ -48,6 +49,8 @@ interface PanelBridge {
   gotoLine(line: number): void;
   /** Zoom surface: 1 = in, -1 = out, 0 = reset to the theme baseline. */
   zoomBy(dir: 1 | -1 | 0): void;
+  /** T11a: drive the test-only text probe (wrap-blank / sel-order / fill-skip). */
+  probeTextForTest(req: TextProbeRequest, timeoutMs?: number): Promise<TextProbeSnapshot>;
   /** Re-post the reload message (reload-path probe). */
   reloadForTest(): void;
   probeWebviewForTest(timeoutMs?: number, setScrollLeft?: number): Promise<{
@@ -998,7 +1001,309 @@ export async function run(): Promise<void> {
       .update('binary.bytesPerGroup', prevBpg, vscode.ConfigurationTarget.Global);
   }
 
+  await runT11aTextChecks();
+
   console.log(`INTEGRATION PASS: viewbigfile @${vscode.env.language}`);
+}
+
+// ---- T11a: wrap blank / DOM row order / selection / fill-skip probes ----
+
+function lcgBytes(n: number, seed: number): number[] {
+  let s = seed >>> 0;
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    const b = (s >>> 24) & 0xff;
+    out.push(b === 0x0a || b === 0x0d ? 0x20 : b);
+  }
+  return out;
+}
+
+function makeCp1252Fixture(): string {
+  const lens = [50, 120, 256, 500, 800, 1300, 1800, 2000, 2048, 3000];
+  const chunks: Buffer[] = [];
+  // > FULLWRAP_MAX_BYTES (256 KB) so the per-line virtual wrap path renders
+  // instead of the natural-flow fullWrap path.
+  for (let cycle = 0; cycle < 30; cycle++) {
+    for (let j = 0; j < lens.length; j++) {
+      const bytes = lcgBytes(lens[j], 0x9e3779b1 + cycle * 131 + j * 17);
+      if (cycle === 0 && j === 0) {
+        bytes[0] = 0xe9; // invalid UTF-8 lead byte -> auto detects windows-1252
+        bytes[1] = 0x20;
+      }
+      chunks.push(Buffer.from(bytes), Buffer.from([0x0a]));
+    }
+  }
+  return makeFile('t11a-cp1252.js', Buffer.concat(chunks));
+}
+
+function makeUtf8ChineseFixture(): string {
+  const phrase = '中文测试数据换行适配样本留白';
+  const lens = [10, 30, 80, 200, 500, 1000, 1800, 2000, 2200];
+  const lines: string[] = [];
+  for (let cycle = 0; cycle < 16; cycle++) {
+    for (let j = 0; j < lens.length; j++) {
+      let line = '';
+      for (let k = 0; k < lens[j]; k++) line += phrase[(k + cycle + j) % phrase.length];
+      lines.push(line);
+    }
+  }
+  return makeFile('t11a-utf8-zh.txt', lines.join('\n') + '\n');
+}
+
+function makeUtf16Fixture(): string {
+  const phrase = '中文测试数据换行适配样本留白';
+  const lens = [20, 60, 150, 400, 800, 1200, 1800, 2000, 2200];
+  const lines: string[] = [];
+  for (let cycle = 0; cycle < 25; cycle++) {
+    for (let j = 0; j < lens.length; j++) {
+      let line = '';
+      if ((cycle + j) % 2 === 0) {
+        for (let k = 0; k < lens[j]; k++) line += phrase[(k + cycle + j) % phrase.length];
+      } else {
+        line = 'A'.repeat(lens[j]);
+      }
+      lines.push(line);
+    }
+  }
+  const body = Buffer.from(lines.join('\n') + '\n', 'utf16le');
+  const bom = Buffer.from([0xff, 0xfe]);
+  return makeFile('t11a-utf16.txt', Buffer.concat([bom, body]));
+}
+
+function t11aVisibleRows(snap: TextProbeSnapshot): TextProbeRow[] {
+  return snap.rows.filter(
+    (r) => r.bottom > snap.scrollerTop - 1 && r.top < snap.scrollerTop + snap.scrollerClientHeight + 1,
+  );
+}
+
+function t11aRowsSorted(order: number[]): boolean {
+  for (let i = 1; i < order.length; i++) if (order[i] < order[i - 1]) return false;
+  return true;
+}
+
+async function t11aReadStable(panel: PanelBridge, timeoutMs = 4000): Promise<TextProbeSnapshot> {
+  const deadline = Date.now() + timeoutMs;
+  let snap = await panel.probeTextForTest({ op: 'snapshot' });
+  let prev = '';
+  let stable = 0;
+  while (Date.now() < deadline) {
+    const visible = t11aVisibleRows(snap);
+    const key = visible
+      .map((r) => `${r.line}:${r.textLen}:${r.visAt}:${r.boxH}:${r.contentLines}:${r.height}`)
+      .join('|');
+    if (visible.length > 0 && visible.every((r) => r.textLen > 0) && key === prev) {
+      stable++;
+      if (stable >= 2) return snap;
+    } else {
+      stable = 0;
+    }
+    prev = key;
+    await sleep(80);
+    snap = await panel.probeTextForTest({ op: 'snapshot' });
+  }
+  return snap;
+}
+
+async function t11aWrapFixture(
+  label: string,
+  file: string,
+  expectedEncoding: string,
+  sampleLines: number[],
+): Promise<{ failures: string[]; measured: number }> {
+  const failures: string[] = [];
+  let measured = 0;
+  const p = await openPanel(file);
+  try {
+    p.reveal();
+    p.setWordWrap(true);
+    const scanDeadline = Date.now() + 8000;
+    while (Date.now() < scanDeadline) {
+      const st = p.getState();
+      if (st.scanDone && st.totalLines > 0) break;
+      await sleep(50);
+    }
+    const st = p.getState();
+    if (st.encoding !== expectedEncoding) {
+      failures.push(`${label}: encoding expected ${expectedEncoding}, got ${st.encoding}`);
+    }
+    for (const sampleLine of sampleLines) {
+      p.gotoLine(sampleLine);
+      const snap = await t11aReadStable(p);
+      const unit = snap.unitRowH > 0 ? snap.unitRowH : 1;
+      const visible = t11aVisibleRows(snap);
+      for (const r of visible) {
+        if (r.textLen <= 0) continue;
+        measured++;
+        const alloc = Math.max(1, Math.round(r.height / unit));
+        const actual = r.contentLines;
+        const blankPx = Math.round((r.height - actual * unit) * 10) / 10;
+        const clipped = r.contentLines > alloc;
+        console.log(
+          `T11a-MEASURE|wrap|${label}|sample=${sampleLine}|line=${r.line}|alloc=${alloc}|actual=${actual}|blankPx=${blankPx}|clipped=${clipped}|textLen=${r.textLen}|visAt=${r.visAt}|baseVis=${r.baseVis}|overrideVis=${r.overrideVis}|boxH=${r.boxH}|eff=${snap.effectiveChars}`,
+        );
+        if (clipped) failures.push(`${label} line ${r.line} clipped (alloc=${alloc}, actual=${actual})`);
+        if (actual > 0 && alloc - actual > 1) {
+          failures.push(`${label} line ${r.line} blank ${alloc - actual} > 1 (alloc=${alloc}, actual=${actual})`);
+        }
+      }
+    }
+  } finally {
+    p.dispose();
+    await sleep(150);
+  }
+  return { failures, measured };
+}
+
+async function runT11aTextChecks(): Promise<void> {
+  const failures: string[] = [];
+  const cpFile = makeCp1252Fixture();
+  const utf8File = makeUtf8ChineseFixture();
+  const utf16File = makeUtf16Fixture();
+  try {
+    // 1. wrap-blank: allocated visual lines vs actual rendered content lines
+    for (const spec of [
+      { label: 'cp1252', file: cpFile, enc: 'windows-1252', samples: [0, 30, 90, 180, 270] },
+      { label: 'utf8-zh', file: utf8File, enc: 'utf8', samples: [0, 9, 36, 72, 108] },
+      { label: 'utf16', file: utf16File, enc: 'utf16le', samples: [0, 9, 45, 90, 135] },
+    ]) {
+      const res = await t11aWrapFixture(spec.label, spec.file, spec.enc, spec.samples);
+      failures.push(...res.failures);
+      if (res.measured === 0) failures.push(`wrap-blank ${spec.label}: no rows measured`);
+    }
+    if (failures.length === 0) {
+      console.log('wrap-blank PASS: allocated visual lines within 1 of actual for cp1252/utf8-zh/utf16, clipped=0');
+    } else {
+      console.log(`T11a-FAIL|wrap-blank|${failures.slice(0, 12).join(' ; ')}`);
+    }
+
+    // 2. sel-order: DOM order + selection survival
+    const selFailures: string[] = [];
+    const ps = await openPanel(cpFile);
+    try {
+      ps.reveal();
+      ps.setWordWrap(false);
+      await sleep(200);
+      const first = await t11aReadStable(ps);
+      const rowH = first.rowH > 0 ? first.rowH : first.unitRowH;
+      await ps.probeTextForTest({ op: 'setScroll', scrollTop: 40 * rowH, scrollLeft: 0, render: true });
+      await sleep(180);
+      const after40 = await ps.probeTextForTest({ op: 'snapshot' });
+      await ps.probeTextForTest({ op: 'setScroll', scrollTop: 20 * rowH, render: true });
+      await sleep(180);
+      const after20 = await ps.probeTextForTest({ op: 'snapshot' });
+      console.log(
+        `T11a-MEASURE|sel-order|after40|domOrder=${JSON.stringify(after40.domOrder)}|scrambled=${after40.domOrderScrambled}`,
+      );
+      console.log(
+        `T11a-MEASURE|sel-order|after20|domOrder=${JSON.stringify(after20.domOrder)}|scrambled=${after20.domOrderScrambled}`,
+      );
+      if (!t11aRowsSorted(after20.domOrder) || after20.domOrderScrambled) {
+        selFailures.push(`dom row order scrambled after scroll 40->20: ${JSON.stringify(after20.domOrder)}`);
+      }
+      if (!after20.domOrder.includes(20)) selFailures.push('dom order after scroll 20 misses line 20');
+
+      await ps.probeTextForTest({ op: 'setScroll', scrollTop: 4 * rowH, render: true });
+      await sleep(160);
+      await ps.probeTextForTest({ op: 'selectRange', fromLine: 4, fromChar: 10, toLine: 8, toChar: 80 });
+      const selBefore = await ps.probeTextForTest({ op: 'snapshot' });
+      console.log(
+        `T11a-MEASURE|sel-order|multi-before|textLen=${selBefore.selection.textLen}|contained=${JSON.stringify(selBefore.selection.contained)}`,
+      );
+      if (selBefore.selection.textLen <= 0) selFailures.push('multi-line selection setup failed (textLen=0)');
+      await ps.probeTextForTest({ op: 'setScroll', scrollTop: 40 * rowH, render: true });
+      await sleep(220);
+      const selAfter = await ps.probeTextForTest({ op: 'snapshot' });
+      console.log(
+        `T11a-MEASURE|sel-order|multi-after-scroll|textLen=${selAfter.selection.textLen}|contained=${JSON.stringify(selAfter.selection.contained)}|domOrder=${JSON.stringify(selAfter.domOrder)}`,
+      );
+      if (selAfter.selection.textLen !== selBefore.selection.textLen) {
+        selFailures.push(
+          `multi-line selection textLen changed on scroll: ${selBefore.selection.textLen}->${selAfter.selection.textLen}`,
+        );
+      }
+      if (JSON.stringify(selAfter.selection.contained) !== JSON.stringify(selBefore.selection.contained)) {
+        selFailures.push(
+          `multi-line selection contained changed: ${JSON.stringify(selBefore.selection.contained)}->${JSON.stringify(selAfter.selection.contained)}`,
+        );
+      }
+
+      await ps.probeTextForTest({ op: 'clearSelection' });
+      await ps.probeTextForTest({ op: 'setScroll', scrollTop: 6 * rowH, scrollLeft: 0, render: true });
+      await sleep(160);
+      await ps.probeTextForTest({ op: 'selectRange', fromLine: 6, fromChar: 20, toLine: 6, toChar: 120 });
+      const longBefore = await ps.probeTextForTest({ op: 'snapshot' });
+      console.log(
+        `T11a-MEASURE|sel-order|long-before|textLen=${longBefore.selection.textLen}|anchor=${JSON.stringify(longBefore.selection.anchor)}|focus=${JSON.stringify(longBefore.selection.focus)}`,
+      );
+      await ps.probeTextForTest({ op: 'setScroll', scrollLeft: 300, render: true });
+      await sleep(220);
+      const longAfter = await ps.probeTextForTest({ op: 'snapshot' });
+      console.log(
+        `T11a-MEASURE|sel-order|long-after-hscroll|scrollLeft=${longAfter.scrollLeft}|textLen=${longAfter.selection.textLen}|anchor=${JSON.stringify(longAfter.selection.anchor)}|focus=${JSON.stringify(longAfter.selection.focus)}`,
+      );
+      if (longBefore.selection.textLen <= 0) selFailures.push('long-line selection setup failed (textLen=0)');
+      if (longAfter.selection.textLen !== longBefore.selection.textLen) {
+        selFailures.push(
+          `long-line selection collapsed after scrollLeft: ${longBefore.selection.textLen}->${longAfter.selection.textLen}`,
+        );
+      }
+      if (!longAfter.selection.anchor.connected || !longAfter.selection.focus.connected) {
+        selFailures.push('long-line selection endpoints disconnected after scrollLeft');
+      }
+    } finally {
+      ps.dispose();
+      await sleep(150);
+    }
+    if (selFailures.length === 0) {
+      console.log('sel-order PASS: DOM rows sorted after scroll 40->20; multi-line and long-line selections survive scrolling');
+    } else {
+      failures.push(...selFailures);
+      console.log(`T11a-FAIL|sel-order|${selFailures.slice(0, 12).join(' ; ')}`);
+    }
+
+    // 3. fill-skip: unchanged rendered rows keep their text nodes across a scroll frame
+    const skipFailures: string[] = [];
+    const pf = await openPanel(cpFile);
+    try {
+      pf.reveal();
+      pf.setWordWrap(false);
+      await sleep(200);
+      const base = await t11aReadStable(pf);
+      const rowH = base.rowH > 0 ? base.rowH : base.unitRowH;
+      await pf.probeTextForTest({ op: 'markTextNodes' });
+      const marked = await pf.probeTextForTest({ op: 'snapshot' });
+      await pf.probeTextForTest({ op: 'setScroll', scrollTop: 2 * rowH, render: true });
+      await sleep(180);
+      const after = await pf.probeTextForTest({ op: 'snapshot' });
+      console.log(
+        `T11a-MEASURE|fill-skip|marked=${marked.nodeStability.marked}|same=${after.nodeStability.same}|changed=${after.nodeStability.changed}|missing=${after.nodeStability.missing}|changedLines=${JSON.stringify(after.nodeStability.changedLines)}`,
+      );
+      if (after.nodeStability.marked === 0) skipFailures.push('fill-skip: no text nodes marked');
+      if (after.nodeStability.changed !== 0) {
+        skipFailures.push(
+          `unchanged rows rebuilt text nodes: changed=${after.nodeStability.changed}, lines=${JSON.stringify(after.nodeStability.changedLines)}`,
+        );
+      }
+      if (after.nodeStability.same === 0) skipFailures.push('fill-skip: no marked text node stayed stable');
+    } finally {
+      pf.dispose();
+      await sleep(150);
+    }
+    if (skipFailures.length === 0) {
+      console.log('fill-skip PASS: unchanged rows keep their text nodes across scroll frames');
+    } else {
+      failures.push(...skipFailures);
+      console.log(`T11a-FAIL|fill-skip|${skipFailures.slice(0, 12).join(' ; ')}`);
+    }
+  } finally {
+    rm(cpFile);
+    rm(utf8File);
+    rm(utf16File);
+  }
+  if (failures.length > 0) {
+    throw new Error(`T11a text checks failed: ${failures.slice(0, 20).join(' ; ')}`);
+  }
 }
 
 export async function main(): Promise<void> {

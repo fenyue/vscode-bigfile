@@ -79,6 +79,98 @@ export interface ViewerConfig {
 
 export type SaveResult = { ok: true } | { ok: false; error: string };
 
+/** T11a test-only text probe request (never sent in normal operation). */
+export interface TextProbeRequest {
+  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection';
+  scrollTop?: number;
+  scrollLeft?: number;
+  render?: boolean;
+  fromLine?: number;
+  fromChar?: number;
+  toLine?: number;
+  toChar?: number;
+}
+
+export interface TextProbeRow {
+  line: number;
+  top: number;
+  left: number;
+  height: number;
+  bottom: number;
+  textLen: number;
+  spanH: number;
+  renderedLines: number;
+  contentLines: number;
+  visAt: number;
+  baseVis: number;
+  overrideVis: number;
+  boxH: number;
+  ctWidth: number;
+  ctScrollWidth: number;
+  lineHeight: string;
+  fontSize: string;
+  inlineHeight: string;
+  rawBytes: number;
+  entryTotal: number;
+}
+
+export interface TextProbeSelectionPoint {
+  line: number | null;
+  char: number | null;
+  offset: number;
+  connected: boolean;
+  nodeType: number;
+  parentClass: string;
+}
+
+export interface TextProbeSelection {
+  rangeCount: number;
+  textLen: number;
+  collapsed: boolean;
+  anchor: TextProbeSelectionPoint;
+  focus: TextProbeSelectionPoint;
+  contained: number[];
+}
+
+export interface TextProbeStability {
+  marked: number;
+  same: number;
+  changed: number;
+  missing: number;
+  changedLines: number[];
+}
+
+export interface TextProbeSnapshot {
+  type: 'textProbeResult';
+  seq: number;
+  bodyClass: string;
+  wrapPerLine: boolean;
+  fullWrap: boolean;
+  wordWrap: boolean;
+  wrapLines: number;
+  encoding: string;
+  maxChars: number;
+  effectiveChars: number;
+  unitRowH: number;
+  rowH: number;
+  scrollTop: number;
+  scrollLeft: number;
+  scrollerTop: number;
+  scrollerClientHeight: number;
+  scrollerClientWidth: number;
+  scrollHeight: number;
+  scrollWidth: number;
+  spacerH: number;
+  contentWidth: number;
+  totalLines: number;
+  rows: TextProbeRow[];
+  domOrder: number[];
+  domOrderScrambled: boolean;
+  selection: TextProbeSelection;
+  nodeStability: TextProbeStability;
+  errors: string[];
+}
+
 interface SearchHit {
   offset: number;
   length: number;
@@ -445,6 +537,12 @@ export class BigFileViewerPanel {
   private resolveReady!: () => void;
   /** Integration-test webview probe waiters (resolved by webviewProbe). */
   private readonly probeResolvers: ((p: WebviewProbeMsg) => void)[] = [];
+  /** T11a text probe waiters, keyed by request seq. */
+  private readonly textProbePending = new Map<
+    number,
+    { resolve: (p: TextProbeSnapshot) => void; timer: NodeJS.Timeout }
+  >();
+  private textProbeSeq = 0;
 
   constructor(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig, binary = false) {
     this.uri = uri;
@@ -632,6 +730,17 @@ export class BigFileViewerPanel {
 
   private onMessage(e: unknown): void {
     if (this.disposed) return;
+    const rawType = (e as { type?: string } | null)?.type;
+    if (rawType === 'textProbeResult') {
+      const p = e as TextProbeSnapshot;
+      const waiter = this.textProbePending.get(p.seq);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.textProbePending.delete(p.seq);
+        waiter.resolve(p);
+      }
+      return;
+    }
     const m = e as WebviewToHostMsg | ReplaceOneMsg | ReplaceAllMsg | BinaryWebviewToHostMsg;
     switch (m.type) {
       case 'ready':
@@ -2060,6 +2169,19 @@ export class BigFileViewerPanel {
   /** Re-post the reload message (test-only reload-path probe). */
   reloadForTest(): void {
     this.post(this.reloadMsg());
+  }
+
+  /** T11a: drive the test-only text probe in the live webview. */
+  probeTextForTest(req: TextProbeRequest, timeoutMs = 4000): Promise<TextProbeSnapshot> {
+    const seq = ++this.textProbeSeq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.textProbePending.delete(seq);
+        reject(new Error(`text probe timed out: ${req.op}`));
+      }, timeoutMs);
+      this.textProbePending.set(seq, { resolve, timer });
+      this.post({ type: 'textProbe', seq, ...req });
+    });
   }
 
   /** Ask the live webview for its DOM state (T8a integration assertions). */

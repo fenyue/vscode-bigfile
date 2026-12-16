@@ -59,13 +59,105 @@ export function scrollToLine(scrollTop: number, total: number, spacerH: number, 
 // beyond it. Spacer height, scroll mapping and row positioning all read this
 // one table, so the three consumers can never disagree about a line's place.
 
-/** Visual lines a line of `lineBytes` content bytes needs when the wrap
- * column budget is `effectiveChars`. Bytes serve as a conservative column
- * count (the old auto formula): wide CJK glyphs wrap sooner, never later. */
-export function visLinesOf(lineBytes: number, effectiveChars: number): number {
-  const b = Number.isFinite(lineBytes) && lineBytes > 0 ? lineBytes : 0;
+/** Visual lines a line of `lineLength` display columns needs when the wrap
+ * column budget is `effectiveChars`. No unconditional extra line: the row box
+ * is sized to display content, and render's measured-height guard only ever
+ * raises a row when real glyph metrics need another visual line. The cap is
+ * derived from maxChars (not a fixed 100) so narrow viewports never truncate
+ * the allocation and overflow hidden. */
+export function visLinesOf(
+  lineLength: number,
+  effectiveChars: number,
+  maxChars: number = MAX_LINE_DISPLAY_CHARS_DEFAULT,
+): number {
+  const b = Number.isFinite(lineLength) && lineLength > 0 ? lineLength : 0;
   const e = Number.isFinite(effectiveChars) && effectiveChars > 0 ? effectiveChars : 1;
-  return Math.min(100, Math.ceil(b / e) + 1);
+  const mc = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : MAX_LINE_DISPLAY_CHARS_DEFAULT;
+  const cap = Math.max(100, Math.ceil(mc / e) + 2);
+  return Math.min(cap, Math.max(1, Math.ceil(b / e)));
+}
+
+/** Newline terminator width in bytes for an encoding id. */
+export function newlineBytesOf(encoding: string): number {
+  return encoding === 'utf16le' || encoding === 'utf16be' ? 2 : 1;
+}
+
+/** Content bytes for a raw line span (start offset to next line start minus
+ * the line terminator). The last line may not own a terminator; at worst this
+ * subtracts one code unit from its estimate. */
+export function contentBytesOf(spanBytes: number, encoding: string): number {
+  if (!Number.isFinite(spanBytes)) return 0;
+  return Math.max(0, Math.floor(spanBytes) - newlineBytesOf(encoding));
+}
+
+export type EncodingFamily = 'single' | 'utf16' | 'multibyte';
+
+/** Byte-width family used by the wrap estimator. */
+export function encodingFamilyOf(encoding: string): EncodingFamily {
+  if (encoding === 'windows-1252' || encoding === 'iso-8859-1' || encoding === 'ascii') {
+    return 'single';
+  }
+  if (encoding === 'utf16le' || encoding === 'utf16be') return 'utf16';
+  return 'multibyte';
+}
+
+/** Fallback byte-per-char ratio before any loaded line establishes one. */
+export const DEFAULT_BYTES_PER_CHAR = 2;
+/** Fallback display columns per code unit (wide capable) before samples land. */
+export const DEFAULT_COLS_PER_CHAR = 2;
+
+function clampRatio(v: number, lo: number, hi: number, fallback: number): number {
+  if (!Number.isFinite(v) || v < lo || v > hi) return fallback;
+  return v;
+}
+
+/** Max content bytes the host can display for one line at `maxChars` code
+ * units: single-byte encodings keep 1 byte/unit, UTF-16 keeps 2 bytes/unit,
+ * multibyte encodings scale by the sampled bytes/char ratio. */
+export function maxDisplayBytesFor(
+  maxChars: number,
+  encoding: string = 'utf8',
+  bytesPerChar: number = DEFAULT_BYTES_PER_CHAR,
+): number {
+  const mc =
+    Number.isFinite(maxChars) && maxChars > 0
+      ? Math.floor(maxChars)
+      : MAX_LINE_DISPLAY_CHARS_DEFAULT;
+  const chars = Math.max(1, mc);
+  const family = encodingFamilyOf(encoding);
+  if (family === 'single') return Math.min(WALK_BYTE_CAP, chars);
+  if (family === 'utf16') return Math.min(WALK_BYTE_CAP, chars * 2);
+  const bpc = clampRatio(bytesPerChar, 1, 4, DEFAULT_BYTES_PER_CHAR);
+  return Math.min(WALK_BYTE_CAP, Math.round(chars * bpc));
+}
+
+/** Estimated display columns of a raw line span, capped by the host's
+ * maxChars truncation in the same unit the renderer actually draws. */
+export function displayLengthOfLine(
+  spanBytes: number,
+  maxChars: number,
+  encoding: string,
+  bytesPerChar: number = DEFAULT_BYTES_PER_CHAR,
+  colsPerChar: number = DEFAULT_COLS_PER_CHAR,
+): number {
+  const content = contentBytesOf(spanBytes, encoding);
+  if (content <= 0) return 0;
+  const mc =
+    Number.isFinite(maxChars) && maxChars > 0
+      ? Math.floor(maxChars)
+      : MAX_LINE_DISPLAY_CHARS_DEFAULT;
+  const cp = clampRatio(colsPerChar, 0.5, 4, DEFAULT_COLS_PER_CHAR);
+  const family = encodingFamilyOf(encoding);
+  if (family === 'single') {
+    return Math.min(content, mc);
+  }
+  if (family === 'utf16') {
+    const units = Math.min(content / 2, mc);
+    return units * cp;
+  }
+  const bpc = clampRatio(bytesPerChar, 1, 4, DEFAULT_BYTES_PER_CHAR);
+  const chars = Math.min(content / bpc, mc);
+  return chars * cp;
 }
 
 /** Wrap layout inputs whose change requires a relayout + top-line re-anchor. */
@@ -144,11 +236,6 @@ export const MAX_DISPLAY_BYTES_DEFAULT = Math.min(
   Math.max(16, MAX_LINE_DISPLAY_CHARS_DEFAULT) * 2,
 );
 
-export function maxDisplayBytesFor(maxChars: number): number {
-  if (!Number.isFinite(maxChars) || maxChars <= 0) return MAX_DISPLAY_BYTES_DEFAULT;
-  return Math.min(WALK_BYTE_CAP, Math.max(16, Math.floor(maxChars)) * 2);
-}
-
 export function displayedLineBytes(
   lineBytes: number,
   maxDisplayBytes: number = MAX_DISPLAY_BYTES_DEFAULT,
@@ -160,6 +247,59 @@ export function displayedLineBytes(
       ? maxDisplayBytes
       : MAX_DISPLAY_BYTES_DEFAULT;
   return Math.min(bytes, cap);
+}
+
+/** Display columns of decoded text: East Asian wide glyphs take `wideCols`
+ * columns (measured from the live font), tabs advance to the next stop. */
+export function textColumns(text: string, wideCols = 2, tabWidth = 4): number {
+  const w = Number.isFinite(wideCols) && wideCols > 0 ? wideCols : 2;
+  const tw = Number.isFinite(tabWidth) && tabWidth > 0 ? Math.floor(tabWidth) : 4;
+  let cols = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp === 9) {
+      cols += tw - (cols % tw);
+    } else if (cp >= 0x20 && isWideCodePoint(cp)) {
+      cols += w;
+    } else {
+      cols += 1;
+    }
+  }
+  return cols;
+}
+
+function isWideCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3041 && cp <= 0x33ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xa000 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe4f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1f64f) ||
+    (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+/** Insertion index keeping lines ascending (lower_bound; duplicates stay in
+ * stable order). Used by all text render paths so DOM order = line order. */
+export function insertIndexOrdered(sortedLines: readonly number[], line: number): number {
+  let lo = 0;
+  let hi = sortedLines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedLines[mid] < line) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 /** Natural px top of `line`: exact from the materialized rowTops prefix, then

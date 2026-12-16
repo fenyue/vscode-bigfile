@@ -30,7 +30,10 @@ and data dumps.
   in rounds and never touches lines you edited by hand.
 - **Virtualized scrolling** — 40-million-line files scroll smoothly. Row
   positions map onto a capped spacer height, so the Chromium scroll clamp
-  (~33.5M px) is never a limit.
+  (~33.5M px) is never a limit. Rows are kept in line order across scroll
+  round-trips; unchanged rows are not rebuilt on scroll, and a non-empty
+  selection keeps its endpoint rows and is restored by (line, character
+  offset) across re-layouts and horizontal scroll.
 - **Background line index** — a one-pass streaming scan counts lines and
   samples line offsets; while it runs you already see content and an estimated
   line count.
@@ -71,7 +74,12 @@ and data dumps.
   height (each long line wraps, short lines stay compact — no blank gaps) and
   ignore `wrapLines`. Anything over either limit stays virtualized: rows get
   per-line wrap heights (`wrapLines` = `0`), or a fixed visual-line height
-  when `wrapLines` is set to `1`–`100`.
+  when `wrapLines` is set to `1`–`100`. Wrapped row heights come from
+  encoding-aware estimates (exact text width for rendered lines; sampled
+  bytes/characters for the rest) with a measured fallback, so short lines do
+  not leave a spare blank visual line and long lines are not clipped. While a
+  drag selection is in progress, content-width and horizontal-scroll changes
+  are deferred until pointer release.
 - **Line editing, opt-in** — the viewer is read-only until you explicitly
   enable editing (with a confirmation). Editing replaces whole lines; Save
   (Ctrl+S) patches same-length lines in place and rewrites the file when any
