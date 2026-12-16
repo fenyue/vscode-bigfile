@@ -83,7 +83,7 @@ export type SaveResult = { ok: true } | { ok: false; error: string };
 
 /** T11a test-only text probe request (never sent in normal operation). */
 export interface TextProbeRequest {
-  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort';
+  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort' | 'bodyKeyScroll' | 'hold';
   scrollTop?: number;
   scrollLeft?: number;
   render?: boolean;
@@ -92,6 +92,10 @@ export interface TextProbeRequest {
   toLine?: number;
   toChar?: number;
   rightInset?: number;
+  key?: string;
+  scrollDelta?: number;
+  targetY?: 'row' | 'belowRows';
+  targetX?: 'scrollbar' | 'contentEdge';
 }
 
 export interface TextProbeRow {
@@ -177,13 +181,15 @@ export interface TextProbeSnapshot {
   nodeStability: TextProbeStability;
   lineCacheSize: number;
   lineColumnsCacheSize: number;
+  statsRebuilds: number;
   dragActive: boolean;
   degraded?: Record<string, number>;
   errors: string[];
 }
 
-/** Test-only bridge method, installed on the prototype in dev/test builds. */
+/** Test-only bridge methods, installed on the prototype in dev/test builds. */
 export interface BigFileViewerPanel {
+  probeWebviewForTest(timeoutMs?: number, setScrollLeft?: number): Promise<WebviewProbeMsg>;
   probeTextForTest(req: TextProbeRequest, timeoutMs?: number): Promise<TextProbeSnapshot>;
 }
 
@@ -551,14 +557,8 @@ export class BigFileViewerPanel {
   private firstDataSent = false;
   private readonly readyPromise: Promise<void>;
   private resolveReady!: () => void;
-  /** Integration-test webview probe waiters (resolved by webviewProbe). */
-  private readonly probeResolvers: ((p: WebviewProbeMsg) => void)[] = [];
-  /** T11a text probe waiters (dev/test builds only), keyed by request seq. */
-  private readonly probePending = new Map<
-    number,
-    { resolve: (p: TextProbeSnapshot) => void; timer: NodeJS.Timeout }
-  >();
-  private probeSeq = 0;
+  /** T11a text probe waiters live on the dev-only prototype hook so production
+   * bundles keep no probe state fields at all. */
 
   constructor(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig, binary = false) {
     this.uri = uri;
@@ -640,8 +640,23 @@ export class BigFileViewerPanel {
       /* fd may already be gone after a rewrite */
     }
     for (const d of this.disposables.splice(0)) d.dispose();
-    for (const [, p] of this.probePending) clearTimeout(p.timer);
-    this.probePending.clear();
+    if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+      const state = (
+        this as unknown as {
+          __textProbePending?: Map<
+            number,
+            { resolve: (p: TextProbeSnapshot) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+          >;
+        }
+      ).__textProbePending;
+      if (state) {
+        for (const [, p] of state) {
+          clearTimeout(p.timer);
+          p.reject(new Error('text probe disposed'));
+        }
+        state.clear();
+      }
+    }
     this.resolveReady(); // never leave the test bridge hanging
   }
 
@@ -752,12 +767,27 @@ export class BigFileViewerPanel {
       const rawType = (e as { type?: string } | null)?.type;
       if (rawType === 'textProbeResult') {
         const p = e as TextProbeSnapshot;
-        const waiter = this.probePending.get(p.seq);
+        const state = (
+          this as unknown as {
+            __textProbePending?: Map<
+              number,
+              { resolve: (p: TextProbeSnapshot) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+            >;
+          }
+        ).__textProbePending;
+        const waiter = state?.get(p.seq);
         if (waiter) {
           clearTimeout(waiter.timer);
-          this.probePending.delete(p.seq);
+          state?.delete(p.seq);
           waiter.resolve(p);
         }
+        return;
+      }
+      if (rawType === 'webviewProbe') {
+        const resolvers = (
+          this as unknown as { __webviewProbeResolvers?: ((p: WebviewProbeMsg) => void)[] }
+        ).__webviewProbeResolvers;
+        if (resolvers) for (const resolve of resolvers.splice(0)) resolve(e as WebviewProbeMsg);
         return;
       }
     }
@@ -912,9 +942,6 @@ export class BigFileViewerPanel {
         });
         break;
       }
-      case 'webviewProbe':
-        for (const resolve of this.probeResolvers.splice(0)) resolve(m);
-        break;
     }
   }
 
@@ -2191,27 +2218,6 @@ export class BigFileViewerPanel {
     this.post(this.reloadMsg());
   }
 
-  /** Ask the live webview for its DOM state (T8a integration assertions). */
-  probeWebviewForTest(timeoutMs = 3000, setScrollLeft?: number): Promise<WebviewProbeMsg> {
-    return new Promise((resolve, reject) => {
-      const done = (p: WebviewProbeMsg): void => {
-        clearTimeout(timer);
-        resolve(p);
-      };
-      const timer = setTimeout(() => {
-        const i = this.probeResolvers.indexOf(done);
-        if (i >= 0) this.probeResolvers.splice(i, 1);
-        reject(new Error('webview probe timed out'));
-      }, timeoutMs);
-      this.probeResolvers.push(done);
-      const msg: ProbeWebviewMsg = { type: 'probeWebview' };
-      if (typeof setScrollLeft === 'number' && Number.isFinite(setScrollLeft)) {
-        msg.setScrollLeft = setScrollLeft;
-      }
-      this.post(msg);
-    });
-  }
-
   getRowsForTest(firstRow: number, count: number): Promise<RowsMsg> {
     return this.serveRows(firstRow, count);
   }
@@ -2260,23 +2266,57 @@ function readEditorTabSize(): number {
 // typeof guard keeps plain Node unit tests loadable where the compile-time
 // define is absent; esbuild folds the whole condition to false in production.
 if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+  BigFileViewerPanel.prototype.probeWebviewForTest = function (
+    this: BigFileViewerPanel,
+    timeoutMs = 3000,
+    setScrollLeft?: number,
+  ): Promise<WebviewProbeMsg> {
+    const self = this as unknown as {
+      __webviewProbeResolvers?: ((p: WebviewProbeMsg) => void)[];
+      post(msg: unknown): void;
+    };
+    if (!self.__webviewProbeResolvers) self.__webviewProbeResolvers = [];
+    const resolvers = self.__webviewProbeResolvers;
+    return new Promise((resolve, reject) => {
+      const done = (p: WebviewProbeMsg): void => {
+        clearTimeout(timer);
+        resolve(p);
+      };
+      const timer = setTimeout(() => {
+        const i = resolvers.indexOf(done);
+        if (i >= 0) resolvers.splice(i, 1);
+        reject(new Error('webview probe timed out'));
+      }, timeoutMs);
+      resolvers.push(done);
+      const msg: ProbeWebviewMsg = { type: 'probeWebview' };
+      if (typeof setScrollLeft === 'number' && Number.isFinite(setScrollLeft)) {
+        msg.setScrollLeft = setScrollLeft;
+      }
+      self.post(msg);
+    });
+  };
   BigFileViewerPanel.prototype.probeTextForTest = function (
     this: BigFileViewerPanel,
     req: TextProbeRequest,
     timeoutMs = 4000,
   ): Promise<TextProbeSnapshot> {
     const self = this as unknown as {
-      probeSeq: number;
-      probePending: Map<number, { resolve: (p: TextProbeSnapshot) => void; timer: NodeJS.Timeout }>;
+      __textProbeSeq?: number;
+      __textProbePending?: Map<
+        number,
+        { resolve: (p: TextProbeSnapshot) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+      >;
       post(msg: unknown): void;
     };
-    const seq = ++self.probeSeq;
+    if (!self.__textProbePending) self.__textProbePending = new Map();
+    const pending = self.__textProbePending;
+    const seq = (self.__textProbeSeq = (self.__textProbeSeq ?? 0) + 1);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        self.probePending.delete(seq);
+        pending.delete(seq);
         reject(new Error(`text probe timed out: ${req.op}`));
       }, timeoutMs);
-      self.probePending.set(seq, { resolve, timer });
+      pending.set(seq, { resolve, reject, timer });
       self.post({ type: 'textProbe', seq, ...req });
     });
   };

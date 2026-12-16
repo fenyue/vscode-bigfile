@@ -20,7 +20,6 @@ import {
   MAX_DISPLAY_COLS_PER_CHAR,
   WALK_BYTE_CAP,
   displayLengthOfLine,
-  insertIndexOrdered,
   lineToScroll,
   scrollToLine,
   shouldUseFullWrap,
@@ -29,6 +28,7 @@ import {
   topOfLine,
   visLinesOf,
   wrapLineToScroll,
+  wrapLineCount,
   wrapScrollToLine,
   wrapSpacerHeight,
   wrapStateChanged,
@@ -140,9 +140,9 @@ const WIDE_WIDTH_RATIO_MAX = 2.5;
 const WIDE_WIDTH_RATIO_FALLBACK = 2;
 const MIN_CHARS_PER_LINE = 10;
 const MIN_EFFECTIVE_CHARS = 8;
-const WRAP_COLS_EPSILON = 0.01;
 const WRAP_MEASURE_DEBOUNCE_MS = 100;
 const SAMPLE_CHAR_BUDGET = 4096;
+const SAMPLE_RATIO_REBUILD_THRESHOLD = 0.02;
 /** Degradation counters for formerly-empty catches (observable in probe). */
 const degradationCounts = {
   wrapMeasure: 0,
@@ -159,6 +159,8 @@ interface LineEntry {
   cols?: number;
   /** Measured rendered visual lines for this loaded line (valid for layout). */
   measuredLines?: number;
+  /** Pre-measure estimator result captured before DOM measurement. */
+  preMeasureVis?: number;
 }
 
 interface Mark {
@@ -255,6 +257,12 @@ let visCount = 0;
 let wrapSampleBytes = 0;
 let wrapSampleChars = 0;
 let wrapSampleCols = 0;
+/** Full rowTops rebuilds caused by a sample-statistics shift (probe metric). */
+let statsRebuilds = 0;
+/** Sample ratios baked into the materialized rowTops table (updated only
+ * when sampling moves materially >2%, so small window churn does not reflow). */
+let layoutSampleBytesPerChar = DEFAULT_BYTES_PER_CHAR;
+let layoutSampleColsPerChar = DEFAULT_COLS_PER_CHAR;
 const lineSamples = new Map<number, { bytes: number; chars: number; cols: number }>();
 /** Live ASCII cell width in px, measured with the font metrics. */
 let asciiCellPx = ASCII_WIDTH_FALLBACK_PX;
@@ -960,7 +968,7 @@ function maxWrapDisplayCols(): number {
   const factor = Math.max(
     MAX_DISPLAY_COLS_PER_CHAR,
     wideColsPerChar,
-    wrapSampleChars > 0 ? wrapSampleCols / wrapSampleChars : 0,
+    layoutSampleColsPerChar,
   );
   return maxChars * factor;
 }
@@ -995,11 +1003,11 @@ function maxDisplayLength(): number {
 }
 
 function sampleBytesPerChar(): number {
-  return wrapSampleChars > 0 ? wrapSampleBytes / wrapSampleChars : DEFAULT_BYTES_PER_CHAR;
+  return layoutSampleBytesPerChar;
 }
 
 function sampleColsPerChar(): number {
-  return wrapSampleChars > 0 ? wrapSampleCols / wrapSampleChars : DEFAULT_COLS_PER_CHAR;
+  return layoutSampleColsPerChar;
 }
 
 /** Suffix rendered after truncated lines (same text fillRow appends). */
@@ -1024,6 +1032,7 @@ function invalidateEntryColumns(): void {
   for (const entry of lineCache.values()) {
     delete entry.cols;
     delete entry.measuredLines;
+    delete entry.preMeasureVis;
   }
 }
 
@@ -1052,11 +1061,25 @@ function visWithOverride(i: number, base: number): number {
   return ov !== undefined && ov > base ? ov : base;
 }
 
+/** One-way pre-measure estimator for a loaded row (greedy word-wrap columns). */
+function estimatedVisForEntry(entry: LineEntry): number {
+  if (entry.preMeasureVis !== undefined) return entry.preMeasureVis;
+  const lines = Math.max(
+    1,
+    wrapLineCount(entry.text + entrySuffixText(entry), effectiveChars, wideColsPerChar, tabSize),
+  );
+  // Keep the pre-measure estimate conservative: real glyph metrics/font
+  // fallback can need one extra visual line for multi-line rows.
+  entry.preMeasureVis = lines > 1 ? lines + 1 : lines;
+  return entry.preMeasureVis;
+}
+
 /** Base visual lines for line i before the one-way override: measured rendered
  * lines when the line was rendered, otherwise the column/encoding estimator. */
 function baseVisForLine(i: number): number {
   const entry = lineCache.get(i);
   if (entry?.measuredLines !== undefined) return Math.max(1, entry.measuredLines);
+  if (entry) return estimatedVisForEntry(entry);
   const len = lineDisplayLengthAt(i);
   return len >= 0 ? visForDisplayCols(len) : unknownVisEstimate();
 }
@@ -1107,13 +1130,7 @@ function rebuildWrapTopsFromState(): void {
   for (let i = 0; i < lineOffsets.length; i++) {
     rowTops[i] = acc;
     const len = lineDisplayLengthAt(i);
-    const entry = lineCache.get(i);
-    const base =
-      entry?.measuredLines !== undefined
-        ? Math.max(1, entry.measuredLines)
-        : len >= 0
-          ? visForDisplayCols(len)
-          : unknownVisEstimate();
+    const base = baseVisForLine(i);
     const v = visWithOverride(i, base);
     acc += unitRowH * v;
     if (len >= 0) {
@@ -1255,16 +1272,25 @@ function ingestWrapOffsets(firstLine: number, offsets: number[]): void {
     const prev = lineOffsets[i];
     if (prev === undefined || prev < 0) lineOffsets[i] = off; // known offsets never regress
   }
-  const statsBefore = `${wrapSampleBytes}/${wrapSampleChars}/${wrapSampleCols}`;
   for (let i = from; i < end; i++) recomputeSampleForLine(i);
-  const statsChanged =
-    `${wrapSampleBytes}/${wrapSampleChars}/${wrapSampleCols}` !== statsBefore;
-  if (statsChanged) {
-    rebuildWrapTopsFromState();
-    updateSpacerHeight();
-    restoreScrollAnchor(anchor);
-    scheduleWrapMeasure();
-    return;
+  if (wrapSampleChars > 0) {
+    const liveBpc = wrapSampleBytes / wrapSampleChars;
+    const liveCpc = wrapSampleCols / wrapSampleChars;
+    const relDiff = (next: number, prev: number): number =>
+      Math.abs(next - prev) / Math.max(1e-9, Math.abs(prev));
+    const material =
+      relDiff(liveBpc, layoutSampleBytesPerChar) > SAMPLE_RATIO_REBUILD_THRESHOLD ||
+      relDiff(liveCpc, layoutSampleColsPerChar) > SAMPLE_RATIO_REBUILD_THRESHOLD;
+    if (material) {
+      layoutSampleBytesPerChar = liveBpc;
+      layoutSampleColsPerChar = liveCpc;
+      statsRebuilds++;
+      rebuildWrapTopsFromState();
+      updateSpacerHeight();
+      restoreScrollAnchor(anchor);
+      scheduleWrapMeasure();
+      return;
+    }
   }
   for (let i = from; i < end; i++) {
     const prev = oldVis.get(i);
@@ -1374,17 +1400,15 @@ function applyMeasuredWrapRows(candidates: Set<number>, all: boolean): void {
       const entry = lineCache.get(line);
       const m = measureRowLayout(r);
       if (m.lines <= 0 || !entry) continue;
-      const oldBase = baseVisForLine(line);
-      const oldCols = entry.cols;
-      const newCols = Math.max(0, m.cols);
-      const colsChanged = oldCols === undefined || Math.abs(oldCols - newCols) > WRAP_COLS_EPSILON;
-      const linesChanged = entry.measuredLines !== m.lines;
-      entry.cols = newCols;
+      if (entry.preMeasureVis === undefined) entry.preMeasureVis = baseVisForLine(line);
+      const oldVis = currentVisEstimate(line);
+      entry.cols = Math.max(0, m.cols);
       entry.measuredLines = m.lines;
       visOverrides.delete(line);
-      if (colsChanged || linesChanged) {
+      const newVis = currentVisEstimate(line);
+      if (newVis !== oldVis) {
         if (line < lineOffsets.length && lineOffsets[line] >= 0) {
-          visSum += m.lines - oldBase;
+          visSum += newVis - oldVis;
         }
         anyChanged = true;
         if (line < minChanged) minChanged = line;
@@ -1868,10 +1892,22 @@ scroller.addEventListener(
   },
   true,
 );
-scroller.addEventListener(
+function isEditableKeyTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el !== 'object') return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+// Window-level so PageUp/PageDown/arrows/Home/End still supersede a queued
+// goto/reload re-anchor when focus is on body or outside the scroller.
+window.addEventListener(
   'keydown',
   (e) => {
-    if (USER_SCROLL_KEYS.has(e.key)) invalidatePendingWrapNavigation();
+    if (!USER_SCROLL_KEYS.has(e.key)) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (isEditableKeyTarget(e.target)) return;
+    invalidatePendingWrapNavigation();
   },
   true,
 );
@@ -2019,6 +2055,25 @@ function insertTextRowOrdered(line: number, root: HTMLElement): void {
   rowsEl.insertBefore(root, children[lo] ?? null);
 }
 
+/** Row top relative to the first rendered line. Beyond rowTops (e.g. after
+ * WRAP_TRACK_MAX) accumulate the real per-line box heights so neighbouring
+ * rows never overlap or leave gaps; table rows keep their exact prefix diff. */
+function topRelativeToFirst(line: number, first: number, baseTop: number): number {
+  if (!wrapPerLine()) return (line - first) * rowH;
+  const n = rowTops.length;
+  if (line < n && first < n) return rowTops[line] - rowTops[first];
+  if (Math.abs(line - first) <= 4096) {
+    let top = 0;
+    if (line > first) {
+      for (let k = first; k < line; k++) top += rowBoxH(k);
+    } else {
+      for (let k = line; k < first; k++) top -= rowBoxH(k);
+    }
+    return top;
+  }
+  return topOfLine(line, rowTops, estRowH()) - baseTop;
+}
+
 /** Write the rowTops-derived box height/top for any rendered text row. */
 function positionTextRow(
   line: number,
@@ -2028,7 +2083,7 @@ function positionTextRow(
 ): void {
   if (wrapPerLine()) {
     r.root.style.height = `${rowBoxH(line)}px`;
-    r.root.style.top = `${topOfLine(line, rowTops, estRowH()) - baseTop}px`;
+    r.root.style.top = `${topRelativeToFirst(line, first, baseTop)}px`;
   } else {
     r.root.style.height = ''; // drop a stale per-line height after a mode switch
     r.root.style.top = `${(line - first) * rowH}px`;
@@ -2134,6 +2189,12 @@ function restoreTextSelectionIfNeeded(saved: SavedSel | null): void {
 const TEXT_DRAG_FLUSH_RETRY_MS = 16;
 
 function isPointInsideTextCell(x: number, y: number): boolean {
+  const sr = scroller.getBoundingClientRect();
+  // A horizontally scrolled .ct extends under the scrollbar; the scrollbar
+  // zone is outside the visible content client rect even when the element
+  // underneath hits the .ct box.
+  if (x < sr.left || x >= sr.left + scroller.clientWidth) return false;
+  if (y < sr.top || y >= sr.top + scroller.clientHeight) return false;
   const el = document.elementFromPoint(x, y) as HTMLElement | null;
   if (!el || typeof el.closest !== 'function') return false;
   const ct = el.closest('.ct') as HTMLElement | null;
@@ -2156,6 +2217,28 @@ function nearestRenderedTextRow(y: number): { line: number; r: { root: HTMLEleme
 }
 
 function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: number } | null {
+  let topCt: HTMLElement | null = null;
+  let bottomCt: HTMLElement | null = null;
+  let minTop = Infinity;
+  let maxBottom = -Infinity;
+  for (const [, r] of rowEls) {
+    const b = r.root.getBoundingClientRect();
+    if (b.top < minTop) {
+      minTop = b.top;
+      topCt = r.ct;
+    }
+    if (b.bottom > maxBottom) {
+      maxBottom = b.bottom;
+      bottomCt = r.ct;
+    }
+  }
+  // Pointer outside every rendered row (blank area below/above content):
+  // clamp to the last/first line boundary rather than the caret nearest x.
+  if (bottomCt && y >= maxBottom) {
+    const len = bottomCt.textContent?.length ?? 0;
+    return cellPositionAt(bottomCt, len);
+  }
+  if (topCt && y < minTop) return cellPositionAt(topCt, 0);
   const sr = scroller.getBoundingClientRect();
   const viewLeft = Math.max(0, sr.left);
   const viewRight = Math.max(viewLeft + 1, sr.left + scroller.clientWidth);
@@ -3153,6 +3236,8 @@ function resetCache(): void {
   wrapSampleBytes = 0;
   wrapSampleChars = 0;
   wrapSampleCols = 0;
+  layoutSampleBytesPerChar = DEFAULT_BYTES_PER_CHAR;
+  layoutSampleColsPerChar = DEFAULT_COLS_PER_CHAR;
   rowCache.clear(); // binary rows re-fetch with pending edits overlaid
   for (const [, r] of rowEls) r.root.remove();
   rowEls.clear();
@@ -3214,7 +3299,7 @@ if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
 interface TextProbeReq {
   type: 'textProbe';
   seq: number;
-  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort';
+  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort' | 'bodyKeyScroll' | 'hold';
   scrollTop?: number;
   scrollLeft?: number;
   render?: boolean;
@@ -3223,6 +3308,10 @@ interface TextProbeReq {
   toLine?: number;
   toChar?: number;
   rightInset?: number;
+  key?: string;
+  scrollDelta?: number;
+  targetY?: 'row' | 'belowRows';
+  targetX?: 'scrollbar' | 'contentEdge';
 }
 
 let probeMarks: Map<number, ChildNode> | null = null;
@@ -3310,12 +3399,15 @@ function buildTextProbeSnapshot(seq: number, errors: string[]): Record<string, u
     const entry = lineCache.get(line);
     const cs = getComputedStyle(r.ct);
     const baseLen = lineDisplayLengthAt(line);
-    const baseVis =
-      entry?.measuredLines !== undefined
-        ? Math.max(1, entry.measuredLines)
-        : baseLen >= 0
-          ? visForDisplayCols(baseLen)
-          : -1;
+    // baseVis is the estimator value recorded BEFORE DOM measurement
+    // (independent from contentLines, which is derived from rendered rects).
+    const baseVis = entry
+      ? entry.preMeasureVis !== undefined
+        ? entry.preMeasureVis
+        : estimatedVisForEntry(entry)
+      : baseLen >= 0
+        ? visForDisplayCols(baseLen)
+        : -1;
     rows.push({
       line,
       top: probeRound1(rect.top),
@@ -3399,6 +3491,10 @@ function buildTextProbeSnapshot(seq: number, errors: string[]): Record<string, u
     }
   }
   const sr = scroller.getBoundingClientRect();
+  let lineColumnsCacheSize = 0;
+  for (const entry of lineCache.values()) {
+    if (entry.cols !== undefined) lineColumnsCacheSize++;
+  }
   return {
     type: 'textProbeResult',
     seq,
@@ -3428,7 +3524,8 @@ function buildTextProbeSnapshot(seq: number, errors: string[]): Record<string, u
     selection,
     nodeStability,
     lineCacheSize: lineCache.size,
-    lineColumnsCacheSize: 0, // columns now live on lineCache entries
+    lineColumnsCacheSize,
+    statsRebuilds,
     dragActive: textDragActive,
     degraded: { ...degradationCounts },
     errors,
@@ -3496,11 +3593,22 @@ function handleTextProbe(req: TextProbeReq): void {
         sel.setBaseAndExtent(start.node, start.offset, start.node, start.offset);
         const sr = scroller.getBoundingClientRect();
         const rr = r.root.getBoundingClientRect();
-        const x = sr.right - (req.rightInset ?? 4);
-        const y = rr.top + Math.min(unitRowH / 2, Math.max(1, rr.height / 2));
+        const x =
+          req.targetX === 'contentEdge'
+            ? sr.left + scroller.clientWidth - (req.rightInset ?? 1)
+            : sr.right - (req.rightInset ?? 4);
+        let y = rr.top + Math.min(unitRowH / 2, Math.max(1, rr.height / 2));
+        if (req.targetY === 'belowRows') {
+          let maxBottom = -Infinity;
+          for (const r2 of rowEls.values()) {
+            const b = r2.root.getBoundingClientRect().bottom;
+            if (b > maxBottom) maxBottom = b;
+          }
+          y = (Number.isFinite(maxBottom) ? maxBottom : sr.top) + 12;
+        }
         const hit = document.elementFromPoint(x, y) as HTMLElement | null;
         const hitCt = hit && typeof hit.closest === 'function' ? (hit.closest('.ct') as HTMLElement | null) : null;
-        if (hitCt && rowsEl.contains(hitCt)) {
+        if (req.targetX !== 'scrollbar' && !req.targetY && hitCt && rowsEl.contains(hitCt)) {
           const cr = document.caretRangeFromPoint(x, y);
           if (cr && (cr.startContainer === r.ct || r.ct.contains(cr.startContainer))) {
             sel.setBaseAndExtent(start.node, start.offset, cr.startContainer, cr.startOffset);
@@ -3574,6 +3682,25 @@ function handleTextProbe(req: TextProbeReq): void {
         );
         break;
       }
+      case 'bodyKeyScroll': {
+        const active = document.activeElement;
+        if (active instanceof HTMLElement) active.blur();
+        const key = req.key ?? 'PageDown';
+        document.body.dispatchEvent(
+          new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+        );
+        const delta =
+          typeof req.scrollDelta === 'number' && Number.isFinite(req.scrollDelta)
+            ? req.scrollDelta
+            : Math.max(40, Math.round(scroller.clientHeight * 0.9));
+        const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        scroller.scrollTop = Math.min(maxTop, Math.max(0, scroller.scrollTop + delta));
+        render();
+        break;
+      }
+      case 'hold':
+        // Deliberately never reply: exercises host-side dispose rejection.
+        return;
       case 'snapshot':
         break;
       default:
@@ -3585,10 +3712,69 @@ function handleTextProbe(req: TextProbeReq): void {
   vscode.postMessage(buildTextProbeSnapshot(req.seq, errors));
 }
 
+function handleWebviewProbe(req: ProbeWebviewMsg): void {
+  if (typeof req.setScrollLeft === 'number' && Number.isFinite(req.setScrollLeft)) {
+    scroller.scrollLeft = Math.max(0, req.setScrollLeft);
+  }
+  const firstRowIdx = firstVisible();
+  const topRow = rowEls.get(firstRowIdx);
+  let rowContentWidth = 0;
+  if (binaryMode && topRow) {
+    const hex = topRow.ct.querySelector('.hex') as HTMLElement | null;
+    const ascii = topRow.ct.querySelector('.ascii') as HTMLElement | null;
+    if (hex && ascii) {
+      const asciiMargin = parseFloat(getComputedStyle(ascii).marginLeft) || 0;
+      rowContentWidth = topRow.ln.offsetWidth + hex.offsetWidth + asciiMargin + ascii.offsetWidth;
+    }
+  }
+  const visible = binaryMode ? visibleRange() : { lo: 0, hi: 0 };
+  let visibleMissingRows = 0;
+  if (binaryMode) {
+    for (let row = visible.lo; row < visible.hi && row < totalLines; row++) {
+      if (!hasBinaryRow(row)) visibleMissingRows++;
+    }
+  }
+  const snap: WebviewProbeMsg = {
+    type: 'webviewProbe',
+    bodyClass: document.body.className,
+    statusText: statusBar.textContent ?? '',
+    binary: binaryMode,
+    topByte: binaryMode && totalRows > 0 ? (rowCache.get(firstRowIdx)?.offset ?? firstRowIdx * bytesPerRow) : -1,
+    firstRowGapCount: binaryMode && topRow ? topRow.ct.querySelectorAll('.cell.gap').length : 0,
+    rowContentWidth,
+    scrollWidth: scroller.scrollWidth,
+    clientWidth: scroller.clientWidth,
+    clientHeight: scroller.clientHeight,
+    scrollTop: scroller.scrollTop,
+    scrollLeft: scroller.scrollLeft,
+    firstLine: firstRowIdx,
+    firstRowTop: topRow ? topRow.root.getBoundingClientRect().top : 0,
+    scrollerTop: scroller.getBoundingClientRect().top,
+    rowHeight: topRow ? topRow.root.getBoundingClientRect().height : 0,
+    toolbarText: toolbar.textContent ?? '',
+    visibleLo: visible.lo,
+    visibleHi: visible.hi,
+    visibleMissingRows,
+    reloadCount,
+    lastReqRowsFirstRow: lastBinaryReqRows ? lastBinaryReqRows.firstRow : -1,
+    lastReqRowsCount: lastBinaryReqRows ? lastBinaryReqRows.count : 0,
+    reqRowsSent: binaryReqRowsSent,
+  };
+  vscode.postMessage(snap);
+}
+
 window.addEventListener('message', (ev: MessageEvent) => {
-  if ((ev.data as { type?: string } | null)?.type !== 'textProbe') return;
-  ev.stopImmediatePropagation();
-  handleTextProbe(ev.data as TextProbeReq);
+  const data = ev.data as { type?: string } | null;
+  if (!data) return;
+  if (data.type === 'textProbe') {
+    ev.stopImmediatePropagation();
+    handleTextProbe(data as TextProbeReq);
+    return;
+  }
+  if (data.type === 'probeWebview') {
+    ev.stopImmediatePropagation();
+    handleWebviewProbe(data as ProbeWebviewMsg);
+  }
 });
 }
 
@@ -3931,7 +4117,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'lineUpdated': {
       const anchor = wrapPerLine() ? captureScrollAnchor() : null;
       const oldLen = lineDisplayLengthAt(m.line);
-      const oldVisBase = oldLen >= 0 ? visWithOverride(m.line, visForDisplayCols(oldLen)) : -1;
+      const wasKnown = oldLen >= 0;
+      const oldVis = wasKnown ? currentVisEstimate(m.line) : -1;
       const prev = lineCache.get(m.line);
       lineCache.set(m.line, { text: m.text, total: m.total, offset: prev?.offset ?? 0 });
       tokenCache.delete(m.line);
@@ -3950,8 +4137,17 @@ window.addEventListener('message', (ev: MessageEvent) => {
         visOverrides.delete(m.line);
         recomputeSampleForLine(m.line);
         const newLen = lineDisplayLengthAt(m.line);
-        const newVisBase = newLen >= 0 ? visWithOverride(m.line, visForDisplayCols(newLen)) : -1;
-        if (oldVisBase >= 0 && newVisBase >= 0) visSum += newVisBase - oldVisBase;
+        const nowKnown = newLen >= 0;
+        const newVis = nowKnown ? currentVisEstimate(m.line) : -1;
+        if (wasKnown && nowKnown && oldVis >= 0 && newVis >= 0) {
+          visSum += newVis - oldVis;
+        } else if (!wasKnown && nowKnown && newVis >= 0) {
+          visSum += newVis;
+          visCount++;
+        } else if (wasKnown && !nowKnown && oldVis >= 0) {
+          visSum -= oldVis;
+          visCount--;
+        }
         rewriteWrapTopsSuffix(m.line);
         updateSpacerHeight();
         restoreScrollAnchor(anchor);
@@ -4022,6 +4218,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       wrapSampleBytes = 0;
       wrapSampleChars = 0;
       wrapSampleCols = 0;
+      layoutSampleBytesPerChar = DEFAULT_BYTES_PER_CHAR;
+      layoutSampleColsPerChar = DEFAULT_COLS_PER_CHAR;
       lineSamples.clear();
       visOverrides.clear();
       invalidatePendingWrapNavigation();
@@ -4070,58 +4268,6 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'doSearchPrev':
       vscode.postMessage({ type: 'searchPrev', fromOffset: topOffset() });
       break;
-    case 'probeWebview': {
-      const req = m as ProbeWebviewMsg;
-      if (typeof req.setScrollLeft === 'number' && Number.isFinite(req.setScrollLeft)) {
-        scroller.scrollLeft = Math.max(0, req.setScrollLeft);
-      }
-      const firstRowIdx = firstVisible();
-      const topRow = rowEls.get(firstRowIdx);
-      let rowContentWidth = 0;
-      if (binaryMode && topRow) {
-        const hex = topRow.ct.querySelector('.hex') as HTMLElement | null;
-        const ascii = topRow.ct.querySelector('.ascii') as HTMLElement | null;
-        if (hex && ascii) {
-          const asciiMargin = parseFloat(getComputedStyle(ascii).marginLeft) || 0;
-          rowContentWidth = topRow.ln.offsetWidth + hex.offsetWidth + asciiMargin + ascii.offsetWidth;
-        }
-      }
-      const visible = binaryMode ? visibleRange() : { lo: 0, hi: 0 };
-      let visibleMissingRows = 0;
-      if (binaryMode) {
-        for (let row = visible.lo; row < visible.hi && row < totalLines; row++) {
-          if (!hasBinaryRow(row)) visibleMissingRows++;
-        }
-      }
-      const probe: WebviewProbeMsg = {
-        type: 'webviewProbe',
-        bodyClass: document.body.className,
-        statusText: statusBar.textContent ?? '',
-        binary: binaryMode,
-        topByte: binaryMode && totalRows > 0 ? (rowCache.get(firstRowIdx)?.offset ?? firstRowIdx * bytesPerRow) : -1,
-        firstRowGapCount: binaryMode && topRow ? topRow.ct.querySelectorAll('.cell.gap').length : 0,
-        rowContentWidth,
-        scrollWidth: scroller.scrollWidth,
-        clientWidth: scroller.clientWidth,
-        clientHeight: scroller.clientHeight,
-        scrollTop: scroller.scrollTop,
-        scrollLeft: scroller.scrollLeft,
-        firstLine: firstRowIdx,
-        firstRowTop: topRow ? topRow.root.getBoundingClientRect().top : 0,
-        scrollerTop: scroller.getBoundingClientRect().top,
-        rowHeight: topRow ? topRow.root.getBoundingClientRect().height : 0,
-        toolbarText: toolbar.textContent ?? '',
-        visibleLo: visible.lo,
-        visibleHi: visible.hi,
-        visibleMissingRows,
-        reloadCount,
-        lastReqRowsFirstRow: lastBinaryReqRows ? lastBinaryReqRows.firstRow : -1,
-        lastReqRowsCount: lastBinaryReqRows ? lastBinaryReqRows.count : 0,
-        reqRowsSent: binaryReqRowsSent,
-      };
-      vscode.postMessage(probe);
-      break;
-    }
   }
 });
 

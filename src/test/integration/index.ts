@@ -1162,6 +1162,242 @@ async function t11aWrapFixture(
   return { failures, measured, baseShort, overrides };
 }
 
+async function runT11aRebuildCheck(): Promise<string[]> {
+  const failures: string[] = [];
+  const lines: string[] = [];
+  for (let i = 0; i < 100000; i++) lines.push(`${String(i).padStart(6, '0')}:` + 'abcdefghij'.repeat(6));
+  const file = makeFile('t11a-rebuild-100k.log', lines.join('\n') + '\n');
+  const p = await openPanel(file);
+  try {
+    p.reveal();
+    p.setWordWrap(true);
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      const st = p.getState();
+      if (st.scanDone && st.totalLines === 100000) break;
+      await sleep(40);
+    }
+    await sleep(220);
+    await p.probeTextForTest({ op: 'setScroll', scrollTop: 0, scrollLeft: 0, render: true });
+    await sleep(260);
+    const before = await p.probeTextForTest({ op: 'snapshot' });
+    const frames = 60;
+    const spacers: number[] = [];
+    for (let i = 0; i < frames; i++) {
+      const s = await p.probeTextForTest({ op: 'setScroll', scrollTop: (i + 1) * 120, scrollLeft: 0, render: true });
+      spacers.push(s.spacerH);
+      await sleep(16);
+    }
+    await sleep(260);
+    const after = await p.probeTextForTest({ op: 'snapshot' });
+    const rebuilds = after.statsRebuilds - before.statsRebuilds;
+    const spacerMin = Math.min(...spacers);
+    const spacerMax = Math.max(...spacers);
+    console.log(
+      `T11a-MEASURE|rebuild|frames=${frames}|rebuilds=${rebuilds}|spacerBefore=${before.spacerH}|spacerMin=${spacerMin}|spacerMax=${spacerMax}|spacerAfter=${after.spacerH}|lineCache=${after.lineCacheSize}`,
+    );
+    if (rebuilds > 3) {
+      failures.push(`full rowTops rebuilds during ${frames} scroll frames = ${rebuilds} (limit 3)`);
+    }
+  } finally {
+    p.dispose();
+    await sleep(150);
+    rm(file);
+  }
+  return failures;
+}
+
+async function runT11aKeyNavCheck(): Promise<string[]> {
+  const failures: string[] = [];
+  const lines: string[] = [];
+  for (let i = 0; i < 7000; i++) lines.push(`${i}:` + 'k'.repeat(60));
+  const file = makeFile('t11a-keynav.txt', lines.join('\n') + '\n');
+  const p = await openPanel(file);
+  try {
+    p.reveal();
+    p.setWordWrap(true);
+    const deadline = Date.now() + 9000;
+    while (Date.now() < deadline) {
+      const st = p.getState();
+      if (st.scanDone && st.totalLines === 7000) break;
+      await sleep(30);
+    }
+    await t11aReadStable(p);
+    const before = await p.probeTextForTest({ op: 'snapshot' });
+    p.gotoLine(5000);
+    // Queued after gotoLine and handled before the async lines reply lands.
+    const atKey = await p.probeTextForTest({ op: 'bodyKeyScroll', key: 'PageDown', scrollDelta: 600 });
+    const wanted = atKey.scrollTop;
+    await sleep(480);
+    const settled = await p.probeTextForTest({ op: 'snapshot' });
+    console.log(
+      `T11a-MEASURE|keynav|before=${before.scrollTop}|afterKey=${atKey.scrollTop}|settled=${settled.scrollTop}|diff=${Math.round((settled.scrollTop - wanted) * 10) / 10}`,
+    );
+    if (!(wanted > before.scrollTop + 100)) {
+      failures.push(`body PageDown did not move scroll (before=${before.scrollTop}, wanted=${wanted})`);
+    }
+    if (Math.abs(settled.scrollTop - wanted) > 2) {
+      failures.push(`goto pending jump pulled scroll back after body PageDown: wanted=${wanted}, settled=${settled.scrollTop}`);
+    }
+  } finally {
+    p.dispose();
+    await sleep(150);
+    rm(file);
+  }
+  return failures;
+}
+
+async function runT11aExtraDragChecks(cpFile: string): Promise<string[]> {
+  const failures: string[] = [];
+  let effectiveChars = 99;
+  // Long line after horizontal scroll: dragging into the scrollbar zone must
+  // clamp to the visible content edge (same caret as dragging inside content).
+  const ph = await openPanel(cpFile);
+  try {
+    ph.reveal();
+    ph.setWordWrap(false);
+    await t11aReadStable(ph);
+    ph.gotoLine(5);
+    await sleep(240);
+    await ph.probeTextForTest({ op: 'setScroll', scrollTop: 0, scrollLeft: 0, render: true });
+    await ph.probeTextForTest({ op: 'setScroll', scrollTop: 0, scrollLeft: 320, render: true });
+    await sleep(160);
+    const before = await ph.probeTextForTest({ op: 'snapshot' });
+    effectiveChars = before.effectiveChars > 0 ? before.effectiveChars : 99;
+    const row5 = before.rows.find((r) => r.line === 5);
+    if (!row5 || row5.textLen <= 0) {
+      failures.push('hscroll drag: line 5 is not rendered');
+    }
+    const control = await ph.probeTextForTest({
+      op: 'dragSelect',
+      fromLine: 5,
+      fromChar: 10,
+      targetX: 'contentEdge',
+      rightInset: 1,
+    });
+    const edge = await ph.probeTextForTest({
+      op: 'dragSelect',
+      fromLine: 5,
+      fromChar: 10,
+      targetX: 'scrollbar',
+      rightInset: 4,
+    });
+    console.log(
+      `T11a-MEASURE|drag-hscroll|scrollLeft=${before.scrollLeft}|control|textLen=${control.selection.textLen}|focus=${JSON.stringify(control.selection.focus)}|rects=${control.selection.rectCount}|errors=${JSON.stringify(control.errors)}`,
+    );
+    console.log(
+      `T11a-MEASURE|drag-hscroll|scrollLeft=${before.scrollLeft}|edge|textLen=${edge.selection.textLen}|focus=${JSON.stringify(edge.selection.focus)}|rects=${edge.selection.rectCount}|errors=${JSON.stringify(edge.errors)}`,
+    );
+    if (control.selection.textLen <= 0) failures.push('hscroll control selection empty');
+    if (edge.selection.textLen !== control.selection.textLen) {
+      failures.push(`hscroll textLen edge=${edge.selection.textLen} != control=${control.selection.textLen}`);
+    }
+    if (
+      edge.selection.focus.line !== control.selection.focus.line ||
+      edge.selection.focus.char !== control.selection.focus.char
+    ) {
+      failures.push(
+        `hscroll focus edge=${edge.selection.focus.line}:${edge.selection.focus.char} != control=${control.selection.focus.line}:${control.selection.focus.char}`,
+      );
+    }
+  } finally {
+    ph.dispose();
+    await sleep(150);
+  }
+
+  // Pointer below all rendered rows (blank area under content): must clamp to
+  // the last line's end. Small file takes the natural fullWrap path.
+  const lastLineLen = Math.max(220, Math.floor(effectiveChars * 4 + effectiveChars * 0.9));
+  const lastLine = 'z'.repeat(lastLineLen);
+  const belowFile = makeFile('t11a-drag-below.txt', `start-line-for-selection\n${lastLine}\n`);
+  try {
+    const p = await openPanel(belowFile);
+    try {
+      p.reveal();
+      p.setWordWrap(true);
+      let snap = await p.probeTextForTest({ op: 'snapshot' });
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (snap.fullWrap && snap.rows.some((r) => r.line === 1 && r.textLen === lastLineLen)) break;
+        await sleep(60);
+        snap = await p.probeTextForTest({ op: 'snapshot' });
+      }
+      console.log(
+        `T11a-MEASURE|drag-below|fullWrap=${snap.fullWrap}|rows=${snap.rows.length}|lastLen=${lastLineLen}`,
+      );
+      const control = await p.probeTextForTest({
+        op: 'dragSelect',
+        fromLine: 0,
+        fromChar: 2,
+        targetY: 'belowRows',
+        rightInset: 164,
+      });
+      const edge = await p.probeTextForTest({
+        op: 'dragSelect',
+        fromLine: 0,
+        fromChar: 2,
+        targetY: 'belowRows',
+        rightInset: 4,
+      });
+      console.log(
+        `T11a-MEASURE|drag-below|control|textLen=${control.selection.textLen}|focus=${JSON.stringify(control.selection.focus)}|rects=${control.selection.rectCount}|errors=${JSON.stringify(control.errors)}`,
+      );
+      console.log(
+        `T11a-MEASURE|drag-below|edge|textLen=${edge.selection.textLen}|focus=${JSON.stringify(edge.selection.focus)}|rects=${edge.selection.rectCount}|errors=${JSON.stringify(edge.errors)}`,
+      );
+      for (const [name, s] of [
+        ['control', control],
+        ['edge', edge],
+      ] as const) {
+        if (s.selection.focus.line !== 1 || s.selection.focus.char !== lastLineLen) {
+          failures.push(
+            `belowRows ${name} focus=${s.selection.focus.line}:${s.selection.focus.char} expected=1:${lastLineLen}`,
+          );
+        }
+      }
+      if (edge.selection.textLen !== control.selection.textLen) {
+        failures.push(`belowRows textLen edge=${edge.selection.textLen} != control=${control.selection.textLen}`);
+      }
+    } finally {
+      p.dispose();
+      await sleep(150);
+    }
+  } finally {
+    rm(belowFile);
+  }
+  return failures;
+}
+
+async function runT11aDisposeProbeCheck(file: string): Promise<string[]> {
+  const failures: string[] = [];
+  const p = await openPanel(file);
+  try {
+    p.reveal();
+    await sleep(120);
+    let rejected = false;
+    let message = '';
+    void p.probeTextForTest({ op: 'hold' }, 5000).catch((e) => {
+      rejected = true;
+      message = String(e);
+      return null;
+    });
+    await sleep(40);
+    p.dispose();
+    await sleep(220);
+    console.log(`T11a-MEASURE|dispose-probe|rejected=${rejected}|message=${message}`);
+    if (!rejected) failures.push('pending text probe promise did not reject on panel dispose');
+    else if (!message.includes('disposed')) failures.push(`unexpected dispose error: ${message}`);
+  } finally {
+    try {
+      p.dispose();
+    } catch {
+      /* already disposed */
+    }
+    await sleep(100);
+  }
+  return failures;
+}
+
 async function runT11aTextChecks(): Promise<void> {
   const failures: string[] = [];
   const cpFile = makeCp1252Fixture();
@@ -1184,6 +1420,9 @@ async function runT11aTextChecks(): Promise<void> {
     }
     if (totalBaseShort > 0) {
       failures.push(`wrap-blank: baseVis underestimated actual on ${totalBaseShort} rows (overrides=${totalOverrides})`);
+    }
+    if (totalOverrides > 0) {
+      failures.push(`wrap-blank: ${totalOverrides} rendered rows still rely on height overrides`);
     }
     if (failures.length === 0) {
       console.log(
@@ -1333,6 +1572,42 @@ async function runT11aTextChecks(): Promise<void> {
         console.log(`drag-${wrap ? 'wrap' : 'nowrap'} PASS: scrollbar-zone drag clamps to visible content edge; buttons=0 resets drag`);
       }
     }
+
+    // 6. scrollbar-zone coverage: horizontal-scroll long line + blank area below rows
+    const extraDragFailures = await runT11aExtraDragChecks(cpFile);
+    if (extraDragFailures.length > 0) {
+      failures.push(...extraDragFailures);
+      console.log(`T11a-FAIL|drag-extra|${extraDragFailures.slice(0, 12).join(' ; ')}`);
+    } else {
+      console.log('drag-extra PASS: hscroll text edge and below-rows clamp to line end');
+    }
+
+    // 7. sample rebuild budget: 100k lines, 60 continuous scroll frames
+    const rebuildFailures = await runT11aRebuildCheck();
+    if (rebuildFailures.length > 0) {
+      failures.push(...rebuildFailures);
+      console.log(`T11a-FAIL|rebuild|${rebuildFailures.slice(0, 12).join(' ; ')}`);
+    } else {
+      console.log('rebuild PASS: continuous scroll does not trigger per-batch full table rebuilds');
+    }
+
+    // 8. body-focused PageDown invalidates pending goto re-anchor
+    const keyNavFailures = await runT11aKeyNavCheck();
+    if (keyNavFailures.length > 0) {
+      failures.push(...keyNavFailures);
+      console.log(`T11a-FAIL|keynav|${keyNavFailures.slice(0, 12).join(' ; ')}`);
+    } else {
+      console.log('keynav PASS: body PageDown invalidates pending goto re-anchor');
+    }
+
+    // 9. disposing a panel rejects an in-flight text probe promise
+    const disposeProbeFailures = await runT11aDisposeProbeCheck(cpFile);
+    if (disposeProbeFailures.length > 0) {
+      failures.push(...disposeProbeFailures);
+      console.log(`T11a-FAIL|dispose-probe|${disposeProbeFailures.slice(0, 12).join(' ; ')}`);
+    } else {
+      console.log('dispose-probe PASS: panel dispose rejects pending text probe');
+    }
   } finally {
     rm(cpFile);
     rm(utf8File);
@@ -1345,28 +1620,63 @@ async function runT11aTextChecks(): Promise<void> {
 
 async function runT11aCacheCheck(): Promise<string[]> {
   const failures: string[] = [];
+  const totalLines = 5000; // below eviction threshold: repeated pass must hit cache
   const lines: string[] = [];
-  for (let i = 0; i < 7000; i++) lines.push(`${i}:${'y'.repeat(57)}`);
+  for (let i = 0; i < totalLines; i++) lines.push(`${i}:${'y'.repeat(57)}`);
   const file = makeFile('t11a-cache.txt', lines.join('\n') + '\n');
   const p = await openPanel(file);
   try {
     p.reveal();
     p.setWordWrap(true);
+    const scanDeadline = Date.now() + 9000;
+    while (Date.now() < scanDeadline) {
+      const st = p.getState();
+      if (st.scanDone && st.totalLines === totalLines) break;
+      await sleep(25);
+    }
     await sleep(220);
-    for (let k = 0; k < 110; k++) {
-      p.gotoLine(Math.min(6990, k * 62));
-      await sleep(24);
-    }
-    await sleep(500);
-    const snap = await p.probeTextForTest({ op: 'snapshot' });
+    const jumps = (delayMs: number) => {
+      let chain: Promise<void> = Promise.resolve();
+      for (let k = 0; k < 110; k++) {
+        chain = chain.then(async () => {
+          p.gotoLine(Math.min(totalLines - 10, k * 45));
+          await sleep(delayMs);
+        });
+      }
+      return chain;
+    };
+    await jumps(30);
+    await sleep(400);
+    const snap1 = await p.probeTextForTest({ op: 'snapshot' });
+    // Re-run the same 110 jumps after the window is warm: cache total entries
+    // and the merged cols metadata must not grow on repeated scrolling.
+    await jumps(20);
+    await sleep(400);
+    const snap2 = await p.probeTextForTest({ op: 'snapshot' });
     console.log(
-      `T11a-MEASURE|cache|lineCache=${snap.lineCacheSize}|colCache=${snap.lineColumnsCacheSize}|totalLines=${snap.totalLines}`,
+      `T11a-MEASURE|cache|phase=110|lineCache=${snap1.lineCacheSize}|colCache=${snap1.lineColumnsCacheSize}|totalLines=${snap1.totalLines}`,
     );
-    if (snap.lineCacheSize === 0) failures.push('lineCache is empty after scroll');
-    if (snap.lineColumnsCacheSize > snap.lineCacheSize) {
-      failures.push(`lineColumnsCache=${snap.lineColumnsCacheSize} exceeds lineCache=${snap.lineCacheSize}`);
+    console.log(
+      `T11a-MEASURE|cache|phase=220|lineCache=${snap2.lineCacheSize}|colCache=${snap2.lineColumnsCacheSize}|growth=${snap2.lineCacheSize - snap1.lineCacheSize}`,
+    );
+    if (snap1.lineCacheSize === 0) failures.push('lineCache is empty after scroll');
+    if (snap1.lineCacheSize >= totalLines) {
+      failures.push(`lineCache=${snap1.lineCacheSize} unexpectedly loaded all ${totalLines} lines`);
     }
-    if (snap.lineCacheSize > 8000) failures.push(`lineCache=${snap.lineCacheSize} exceeds bound 8000`);
+    if (snap1.lineColumnsCacheSize > snap1.lineCacheSize) {
+      failures.push(`lineColumnsCache=${snap1.lineColumnsCacheSize} exceeds lineCache=${snap1.lineCacheSize}`);
+    }
+    if (snap1.lineColumnsCacheSize === 0) {
+      failures.push('rendered rows did not cache any cols metadata (real-col probe check)');
+    }
+    if (snap2.lineColumnsCacheSize > snap2.lineCacheSize) {
+      failures.push(`lineColumnsCache=${snap2.lineColumnsCacheSize} exceeds lineCache=${snap2.lineCacheSize}`);
+    }
+    if (snap2.lineCacheSize > snap1.lineCacheSize) {
+      failures.push(
+        `lineCache grew after repeated 110 jumps: ${snap1.lineCacheSize} -> ${snap2.lineCacheSize}`,
+      );
+    }
   } finally {
     p.dispose();
     await sleep(150);

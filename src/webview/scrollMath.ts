@@ -261,6 +261,21 @@ export function displayedLineBytes(
 }
 
 const COMBINING_MARK_RE = /\p{M}/u;
+const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
+/** BMP combining-mark cache: 0 unknown, 1 not a mark, 2 mark. */
+const combiningMarkCache = new Uint8Array(0x10000);
+
+/** Fast reject ranges that never contain Unicode combining marks (\p{M}),
+ * notably CJK ideographs: pure Chinese lines must not build a string and run
+ * a regex for every code point. */
+function mayBeCombiningMark(cp: number): boolean {
+  if (cp >= 0x3400 && cp <= 0x4dbf) return false;
+  if (cp >= 0x4e00 && cp <= 0x9fff) return false;
+  if (cp >= 0xac00 && cp <= 0xd7a3) return false;
+  if (cp >= 0xf900 && cp <= 0xfaff) return false;
+  if (cp >= 0x20000 && cp <= 0x3fffd) return false;
+  return true;
+}
 
 /** Zero-width code points: combining marks, ZWJ/VS16/variation selectors,
  * skin-tone modifiers, zero-width format characters and emoji tag chars. */
@@ -272,7 +287,17 @@ function isZeroWidthCodePoint(cp: number): boolean {
   if (cp >= 0xe0100 && cp <= 0xe01ef) return true; // variation selectors supplement
   if (cp >= 0x1f3fb && cp <= 0x1f3ff) return true; // emoji skin-tone modifiers
   if (cp >= 0xe0020 && cp <= 0xe007f) return true; // emoji tag sequence
-  if (cp >= 0x0300) return COMBINING_MARK_RE.test(String.fromCodePoint(cp));
+  if (cp >= 0x0300) {
+    if (!mayBeCombiningMark(cp)) return false;
+    if (cp < 0x10000) {
+      const cached = combiningMarkCache[cp];
+      if (cached !== 0) return cached === 2;
+      const yes = COMBINING_MARK_RE.test(String.fromCodePoint(cp));
+      combiningMarkCache[cp] = yes ? 2 : 1;
+      return yes;
+    }
+    return COMBINING_MARK_RE.test(String.fromCodePoint(cp));
+  }
   return false;
 }
 
@@ -333,7 +358,9 @@ function isWideCodePoint(cp: number): boolean {
     (cp >= 0x1100 && cp <= 0x115f) ||
     cp === 0x2329 ||
     cp === 0x232a ||
-    (cp >= 0x2600 && cp <= 0x27bf) || // misc symbols / dingbats (emoji wide)
+    // Only truly emoji-presentation symbols in misc/dingbats are wide;
+    // U+2713 ✓ / U+2717 ✗ and other text-style symbols stay one column.
+    (cp >= 0x2600 && cp <= 0x27bf && EMOJI_PRESENTATION_RE.test(String.fromCodePoint(cp))) ||
     (cp >= 0x2e80 && cp <= 0x303e) ||
     (cp >= 0x3041 && cp <= 0x33ff) ||
     (cp >= 0x3400 && cp <= 0x4dbf) ||
@@ -352,8 +379,70 @@ function isWideCodePoint(cp: number): boolean {
   );
 }
 
-/** Insertion index keeping lines ascending (lower_bound; duplicates stay in
- * stable order). Used by all text render paths so DOM order = line order. */
+/** Conservative pre-measure visual-line estimate: greedy word wrapping in
+ * display-column units plus whitespace break slack. Measurement replaces it
+ * for rendered rows; it exists so probe baseVis checks stay independent from
+ * DOM contentLines. */
+export function wrapLineCount(text: string, effectiveChars: number, wideCols = 2, tabWidth = 4): number {
+  const limit = Math.max(1, Math.floor(Number.isFinite(effectiveChars) && effectiveChars > 0 ? effectiveChars : 1));
+  const w = Number.isFinite(wideCols) && wideCols > 0 ? wideCols : 2;
+  const tw = Number.isFinite(tabWidth) && tabWidth > 0 ? Math.floor(tabWidth) : 4;
+  let lines = 1;
+  let line = 0;
+  let word = 0;
+  const placeWord = (): void => {
+    if (word <= 0) return;
+    if (line > 0 && line + word <= limit) {
+      line += word;
+    } else if (word <= limit) {
+      if (line > 0) lines++;
+      line = word;
+    } else {
+      const needed = Math.ceil(word / limit);
+      if (line > 0) lines += needed;
+      else lines += needed - 1;
+      line = word - (needed - 1) * limit;
+      if (line === 0) line = limit;
+    }
+    word = 0;
+  };
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp === 9) {
+      placeWord();
+      const adv = tw - (line % tw);
+      if (line + adv > limit) {
+        lines++;
+        line = adv;
+      } else {
+        line += adv;
+      }
+      continue;
+    }
+    if (cp === 0x20 || cp === 0xa0) {
+      placeWord();
+      if (line + 1 > limit) {
+        lines++;
+        line = 0;
+      } else {
+        line += 1;
+      }
+      continue;
+    }
+    if (cp === 0x200d || isZeroWidthCodePoint(cp)) continue;
+    const cw = isRegionalIndicatorCodePoint(cp)
+      ? 1
+      : cp >= 0x20 && isWideCodePoint(cp)
+        ? w
+        : 1;
+    word += cw;
+  }
+  placeWord();
+  return Math.max(1, lines);
+}
+
+/** @deprecated Test-only compatibility helper; production DOM insertion binary-searches
+ * the live children collection directly and no longer imports this. */
 export function insertIndexOrdered(sortedLines: readonly number[], line: number): number {
   let lo = 0;
   let hi = sortedLines.length;

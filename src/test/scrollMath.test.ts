@@ -21,6 +21,7 @@ import {
   textColumns,
   topOfLine,
   visLinesOf,
+  wrapLineCount,
   wrapLineToScroll,
   wrapNaturalHeight,
   wrapScrollToLine,
@@ -425,7 +426,12 @@ test('textColumns: emoji wide ranges, regional indicators, zero-width modifiers 
   // Emoji blocks absent from the old table render two columns.
   assert.equal(textColumns('🚀'), 2); // U+1F680 (U+1F680..1F6FF)
   assert.equal(textColumns('🩷'), 2); // U+1FA77 (U+1FA70..1FAFF)
-  assert.equal(textColumns('☀'), 2); // U+2600 (U+2600..27BF)
+  assert.equal(textColumns('☀'), 1); // U+2600 is text-presentation (narrow)
+  assert.equal(textColumns('✓'), 1); // U+2713 text-presentation dingbat
+  assert.equal(textColumns('✗'), 1); // U+2717 text-presentation dingbat
+  assert.equal(textColumns('✅'), 2); // U+2705 Emoji_Presentation
+  assert.equal(textColumns('✨'), 2); // U+2728 Emoji_Presentation
+  assert.equal(textColumns('되어'), 4); // Hangul syllables fast-path still wide (2 each)
   // Regional-indicator pairs form one 2-column flag; a lone RI is wide too.
   assert.equal(textColumns('🇨🇳'), 2);
   assert.equal(textColumns('🇨'), 2);
@@ -447,6 +453,17 @@ test('textColumns: emoji wide ranges, regional indicators, zero-width modifiers 
   assert.equal(encodingFamilyOf('big5'), 'multibyte');
   assert.equal(displayLengthOfLine(4001, 2000, 'gbk', 2, 2), 4000);
   assert.equal(displayLengthOfLine(4001, 2000, 'big5', 2, 2), 4000);
+});
+
+test('wrapLineCount: greedy word-wrap pre-measure estimate includes break slack', () => {
+  assert.equal(wrapLineCount('a'.repeat(40), 40), 1);
+  assert.equal(wrapLineCount('a'.repeat(41), 40), 2);
+  assert.equal(wrapLineCount('a'.repeat(39) + ' b', 40), 2);
+  assert.equal(wrapLineCount('a'.repeat(39) + '  b', 40), 2);
+  assert.equal(wrapLineCount('中'.repeat(20), 40, 2), 1);
+  assert.equal(wrapLineCount('中'.repeat(21), 40, 2), 2);
+  assert.equal(wrapLineCount('e\u0301'.repeat(40), 40), 1); // combining mark zero width
+  assert.equal(wrapLineCount('', 40), 1);
 });
 
 test('insertIndexOrdered: lower_bound insertion keeps line numbers ascending', () => {
