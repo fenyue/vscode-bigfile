@@ -68,6 +68,59 @@ export function visLinesOf(lineBytes: number, effectiveChars: number): number {
   return Math.min(100, Math.ceil(b / e) + 1);
 }
 
+/**
+ * Full-wrap (natural DOM flow) gate: small text files keep the muscle-memory
+ * whole-file flow, while anything over the byte budget stays on the virtual
+ * wrap path. Line count alone fails for sparse-newline binary files: 1 MB of
+ * random bytes lands near 4k lines and used to build every row synchronously.
+ */
+export const WRAP_FULL_LIMIT = 10000;
+export const FULLWRAP_MAX_BYTES = 256 * 1024;
+
+export function shouldUseFullWrap(
+  wordWrap: boolean,
+  scanDone: boolean,
+  totalLines: number,
+  fileSize: number,
+): boolean {
+  return (
+    wordWrap &&
+    scanDone &&
+    totalLines > 0 &&
+    totalLines <= WRAP_FULL_LIMIT &&
+    Number.isFinite(fileSize) &&
+    fileSize >= 0 &&
+    fileSize <= FULLWRAP_MAX_BYTES
+  );
+}
+
+/**
+ * Host pushLine reads at most `maxLineDisplayChars * 4 + 64` bytes per line
+ * (UTF-8 worst case + slack). The webview mirrors that cap before sizing a
+ * wrapped row, so a multi-megabyte line no longer reserves the 100-visual-line
+ * ceiling of blank space; ordinary lines below the cap keep the exact formula.
+ */
+export const MAX_LINE_DISPLAY_CHARS_DEFAULT = 2000;
+export const MAX_DISPLAY_BYTES_DEFAULT = MAX_LINE_DISPLAY_CHARS_DEFAULT * 4 + 64;
+
+export function maxDisplayBytesFor(maxChars: number): number {
+  if (!Number.isFinite(maxChars) || maxChars <= 0) return MAX_DISPLAY_BYTES_DEFAULT;
+  return Math.max(16, Math.floor(maxChars)) * 4 + 64;
+}
+
+export function displayedLineBytes(
+  lineBytes: number,
+  maxDisplayBytes: number = MAX_DISPLAY_BYTES_DEFAULT,
+): number {
+  if (!Number.isFinite(lineBytes)) return 0;
+  const bytes = Math.max(0, lineBytes);
+  const cap =
+    Number.isFinite(maxDisplayBytes) && maxDisplayBytes > 0
+      ? maxDisplayBytes
+      : MAX_DISPLAY_BYTES_DEFAULT;
+  return Math.min(bytes, cap);
+}
+
 /** Natural px top of `line`: exact from the materialized rowTops prefix, then
  * `estRowH` per line for the estimated tail (also covers a table that has not
  * started yet — an empty rowTops is all-estimate). */

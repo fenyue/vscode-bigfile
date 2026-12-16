@@ -340,3 +340,92 @@ test('maxLineBytes counts UTF-16 content bytes (2 per code unit)', async () => {
     fs.rmSync(path.dirname(file), { recursive: true, force: true });
   }
 });
+
+class CountingReader implements RandomReadFile {
+  reads = 0;
+  bytes = 0;
+  constructor(private readonly inner: RandomReadFile) {}
+  get size(): number {
+    return this.inner.size;
+  }
+  async read(offset: number, length: number): Promise<Buffer> {
+    this.reads++;
+    const buf = await this.inner.read(offset, length);
+    this.bytes += buf.length;
+    return buf;
+  }
+  async readDirect(offset: number, length: number): Promise<Buffer> {
+    return this.inner.readDirect(offset, length);
+  }
+  close(): void {
+    this.inner.close();
+  }
+}
+
+test('span cache: repeated getLines on a giant single line does not re-walk the file', async () => {
+  const size = 4 * 1024 * 1024; // 4MB with no newline
+  const inner = new MockReader(size, [{ offset: 0, data: Buffer.alloc(size, 0x78) }]);
+  const reader = new CountingReader(inner);
+  const indexer = new LineIndexer(reader, 'utf8', { sampleEvery: 1024 });
+  await indexer.startScan();
+  assert.equal(indexer.totalLines, 1);
+
+  reader.reads = 0;
+  reader.bytes = 0;
+  const first = await indexer.getLines(0, 1, 2000);
+  assert.equal(first.lines[0].length, 2000);
+  assert.equal(first.totals[0], -1);
+  assert.equal(first.offsets[0], 0);
+  assert.ok(reader.bytes >= size, `first fetch walks the whole line (read ${reader.bytes} bytes)`);
+
+  reader.reads = 0;
+  reader.bytes = 0;
+  const second = await indexer.getLines(0, 1, 2000);
+  assert.equal(second.lines[0], first.lines[0]);
+  assert.equal(second.totals[0], first.totals[0]);
+  assert.equal(second.offsets[0], 0);
+  assert.equal(reader.reads, 1, 'cache hit: only the pushed line content is read');
+  assert.ok(reader.bytes <= 2000 * 4 + 64, `second fetch must not re-walk (read ${reader.bytes} bytes)`);
+});
+
+test('span cache: repeated and mid-bracket fetches stay exact across samples', async () => {
+  const names = Array.from({ length: 3000 }, (_, i) => `row-${i}`);
+  const content = Buffer.from(names.join('\n') + '\n');
+  const { indexer, reader, file } = await makeIndex(content, { sampleEvery: 1024 });
+  try {
+    assert.equal(indexer.totalLines, 3000);
+    const a = await indexer.getLines(0, 60, 2000);
+    const b = await indexer.getLines(0, 60, 2000);
+    assert.deepEqual(b, a, 'cached repeat returns identical batch');
+    const mid = await indexer.getLines(500, 60, 2000);
+    assert.deepEqual(mid.lines, names.slice(500, 560));
+    const mid2 = await indexer.getLines(500, 60, 2000);
+    assert.deepEqual(mid2, mid, 'cached mid-bracket repeat identical');
+    const at = await indexer.getLinesAtOffset(content.indexOf('\n') + 1, 3);
+    assert.equal(at.firstLine, 1);
+    assert.deepEqual(at.lines, names.slice(1, 4));
+    const span = await indexer.lineSpan(2);
+    assert.deepEqual(span, { offset: Buffer.byteLength(`${names[0]}\n${names[1]}\n`), contentBytes: 5, terminatorBytes: 1 });
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('scan: CRLF spanning the 8MB chunk boundary stays one terminator', async () => {
+  const chunk = 8 * 1024 * 1024;
+  const buf = Buffer.alloc(chunk + 2, 0x61); // 'a' fill
+  buf[chunk - 1] = 0x0d; // \r = last byte of chunk 0
+  buf[chunk] = 0x0a; // \n = first byte of chunk 1
+  buf[chunk + 1] = 0x62; // 'b'
+  const inner = new MockReader(buf.length, [{ offset: 0, data: buf }]);
+  const reader = new CountingReader(inner);
+  const indexer = new LineIndexer(reader, 'utf8', { sampleEvery: 1 });
+  await indexer.startScan();
+  assert.equal(indexer.totalLines, 2);
+  assert.equal(indexer.offsetOfLine(1), chunk + 1);
+  const res = await indexer.getLines(1, 1);
+  assert.deepEqual(res.lines, ['b']);
+  const span = await indexer.lineSpan(0);
+  assert.deepEqual(span, { offset: 0, contentBytes: chunk - 1, terminatorBytes: 2 });
+});

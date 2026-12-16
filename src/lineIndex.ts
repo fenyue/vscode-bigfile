@@ -76,6 +76,9 @@ const SCAN_CHUNK = 8 * 1024 * 1024;
 const WALK_CHUNK = 256 * 1024;
 /** Per-line byte cap while fetching content when maxChars is unlimited. */
 const WALK_BYTE_CAP = 8 * 1024 * 1024;
+/** Bounded line → span cache; repeated getLines() over long lines answer
+ * from here instead of re-walking from the nearest sample each time. */
+const SPAN_CACHE_LIMIT = 8192;
 
 export class LineIndexer {
   readonly sampleEvery: number;
@@ -89,6 +92,8 @@ export class LineIndexer {
   encoding: TextEncoding;
   private samples = new Float64Array(1024);
   private sampleCount = 0;
+  /** Recently walked complete spans (bounded, FIFO eviction via Map order). */
+  private spanCache = new Map<number, LineSpan>();
   private scanPromise: Promise<void> | undefined;
   private scanDoneFlag = false;
   private totalExact = 0;
@@ -272,16 +277,133 @@ export class LineIndexer {
     out.push(maxChars === Infinity ? text : text.length > maxChars ? text.slice(0, maxChars) : text);
   }
 
-  /** Walks line spans starting at the nearest sample ≤ startLine. */
+  /** Walks line spans starting at the nearest sample ≤ startLine. Cached spans
+   * (inside the sample bracket and any contiguous cached run after it) are
+   * replayed without reading; every yielded span is remembered in the bounded
+   * cache. Single-byte encodings use native Buffer.indexOf for the walk. */
   private async *spansFrom(startLine: number): AsyncGenerator<{ line: number; span: LineSpan }> {
     const size = this.reader.size;
     const step = newlineStep(this.encoding);
     let k = Math.floor(startLine / this.sampleEvery);
     if (k >= this.sampleCount) k = this.sampleCount - 1;
     if (k < 0) k = 0;
+    const sampleLine = k * this.sampleEvery;
     let pos = this.samples[k];
-    let nextLine = k * this.sampleEvery;
+    let nextLine = sampleLine;
     let contentStart = pos;
+    const cached = this.cachedSpanInBracket(sampleLine, startLine);
+    if (cached) {
+      // Replay through the same yield contract, then resume after its
+      // complete terminator (the cache only stores finished spans).
+      yield { line: cached.line, span: cached.span };
+      const end = cached.span.offset + cached.span.contentBytes + cached.span.terminatorBytes;
+      nextLine = cached.line + 1;
+      pos = end;
+      contentStart = end;
+    }
+    // Replay contiguous cached spans (a repeated getLines over a scanned prefix
+    // costs zero reads). A span is only reused when it starts at `pos`.
+    while (pos < size) {
+      const next = this.spanCache.get(nextLine);
+      if (!next || next.offset !== pos) break;
+      const end = next.offset + next.contentBytes + next.terminatorBytes;
+      yield { line: nextLine++, span: next };
+      pos = end;
+      contentStart = end;
+    }
+    if (pos >= size) return;
+
+    if (step === 1) {
+      let pendingCR: number | undefined; // CR at the last byte of a chunk
+      while (pos < size) {
+        const buf = await this.reader.read(pos, Math.min(WALK_CHUNK, size - pos));
+        let cursor = 0;
+        if (pendingCR !== undefined) {
+          const crAbs = pendingCR;
+          pendingCR = undefined;
+          if (buf.length > 0 && buf[0] === 0x0a) {
+            // CRLF spanning the chunk boundary
+            const span: LineSpan = {
+              offset: contentStart,
+              contentBytes: crAbs - contentStart,
+              terminatorBytes: pos + 1 - crAbs,
+            };
+            this.rememberSpan(nextLine, span);
+            yield { line: nextLine++, span };
+            contentStart = pos + 1;
+            cursor = 1;
+          } else {
+            // lone \r: the line ended right after the CR
+            const span: LineSpan = { offset: contentStart, contentBytes: crAbs - contentStart, terminatorBytes: 1 };
+            this.rememberSpan(nextLine, span);
+            yield { line: nextLine++, span };
+            contentStart = crAbs + 1; // == pos
+          }
+        }
+        let nextLf = -2; // -2 = not searched yet, -1 = none left in chunk
+        let nextCr = -2;
+        while (cursor < buf.length) {
+          if (nextLf !== -1 && nextLf < cursor) nextLf = buf.indexOf(0x0a, cursor);
+          if (nextCr !== -1 && nextCr < cursor) nextCr = buf.indexOf(0x0d, cursor);
+          if (nextLf < 0 && nextCr < 0) break;
+          let idx: number;
+          let isLf: boolean;
+          if (nextLf >= 0 && (nextCr < 0 || nextLf < nextCr)) {
+            idx = nextLf;
+            isLf = true;
+            nextLf = -2;
+          } else {
+            idx = nextCr;
+            isLf = false;
+            nextCr = -2;
+          }
+          const abs = pos + idx;
+          if (isLf) {
+            const span: LineSpan = { offset: contentStart, contentBytes: abs - contentStart, terminatorBytes: 1 };
+            this.rememberSpan(nextLine, span);
+            yield { line: nextLine++, span };
+            contentStart = abs + 1;
+            cursor = idx + 1;
+            continue;
+          }
+          if (idx + 1 < buf.length) {
+            if (buf[idx + 1] === 0x0a) {
+              // CRLF: one terminator spanning both bytes
+              const span: LineSpan = { offset: contentStart, contentBytes: abs - contentStart, terminatorBytes: 2 };
+              this.rememberSpan(nextLine, span);
+              yield { line: nextLine++, span };
+              contentStart = abs + 2;
+              cursor = idx + 2;
+            } else {
+              // lone \r ended the line right after the CR
+              const span: LineSpan = { offset: contentStart, contentBytes: abs - contentStart, terminatorBytes: 1 };
+              this.rememberSpan(nextLine, span);
+              yield { line: nextLine++, span };
+              contentStart = abs + 1;
+              cursor = idx + 1;
+            }
+          } else {
+            pendingCR = abs; // next chunk decides CRLF vs lone
+            cursor = idx + 1;
+          }
+        }
+        pos += buf.length;
+      }
+      if (pendingCR !== undefined) {
+        const span: LineSpan = { offset: contentStart, contentBytes: pendingCR - contentStart, terminatorBytes: 1 };
+        this.rememberSpan(nextLine, span);
+        yield { line: nextLine++, span };
+        contentStart = pendingCR + 1;
+      }
+      if (contentStart < size) {
+        const span: LineSpan = { offset: contentStart, contentBytes: size - contentStart, terminatorBytes: 0 };
+        this.rememberSpan(nextLine, span);
+        yield { line: nextLine++, span };
+      }
+      return;
+    }
+
+    // UTF-16LE/BE keep the code-unit walk (2-byte grid, same semantics).
     let pendingCR: number | undefined; // absolute offset of an unpaired \r
     let buf = await this.reader.read(pos, Math.min(WALK_CHUNK, Math.max(0, size - pos)));
     let bi = 0;
@@ -300,27 +422,28 @@ export class LineIndexer {
         pendingCR = undefined;
         if (cu === 0x0a) {
           // CRLF: one terminator spanning both code units
-          yield {
-            line: nextLine++,
-            span: { offset: contentStart, contentBytes: crAbs - contentStart, terminatorBytes: abs + step - crAbs },
+          const span: LineSpan = {
+            offset: contentStart,
+            contentBytes: crAbs - contentStart,
+            terminatorBytes: abs + step - crAbs,
           };
+          this.rememberSpan(nextLine, span);
+          yield { line: nextLine++, span };
           contentStart = abs + step;
           bi += step;
           continue;
         }
         // lone \r ended the line right after the CR
-        yield {
-          line: nextLine++,
-          span: { offset: contentStart, contentBytes: crAbs - contentStart, terminatorBytes: step },
-        };
+        const span: LineSpan = { offset: contentStart, contentBytes: crAbs - contentStart, terminatorBytes: step };
+        this.rememberSpan(nextLine, span);
+        yield { line: nextLine++, span };
         contentStart = crAbs + step;
         // fall through: the current code unit starts the next line
       }
       if (cu === 0x0a) {
-        yield {
-          line: nextLine++,
-          span: { offset: contentStart, contentBytes: abs - contentStart, terminatorBytes: step },
-        };
+        const span: LineSpan = { offset: contentStart, contentBytes: abs - contentStart, terminatorBytes: step };
+        this.rememberSpan(nextLine, span);
+        yield { line: nextLine++, span };
         contentStart = abs + step;
       } else if (cu === 0x0d) {
         pendingCR = abs;
@@ -328,16 +451,45 @@ export class LineIndexer {
       bi += step;
     }
     if (pendingCR !== undefined) {
-      yield {
-        line: nextLine++,
-        span: { offset: contentStart, contentBytes: pendingCR - contentStart, terminatorBytes: step },
-      };
+      const span: LineSpan = { offset: contentStart, contentBytes: pendingCR - contentStart, terminatorBytes: step };
+      this.rememberSpan(nextLine, span);
+      yield { line: nextLine++, span };
       contentStart = pendingCR + step;
     }
     if (contentStart < size) {
       // final line without a terminator
-      yield { line: nextLine++, span: { offset: contentStart, contentBytes: size - contentStart, terminatorBytes: 0 } };
+      const span: LineSpan = { offset: contentStart, contentBytes: size - contentStart, terminatorBytes: 0 };
+      this.rememberSpan(nextLine, span);
+      yield { line: nextLine++, span };
     }
+  }
+
+  /** Caches a walked span; oldest entries leave first once full. */
+  private rememberSpan(line: number, span: LineSpan): void {
+    if (this.spanCache.has(line)) return;
+    if (this.spanCache.size >= SPAN_CACHE_LIMIT) {
+      const oldest = this.spanCache.keys().next().value;
+      if (oldest !== undefined) this.spanCache.delete(oldest);
+    }
+    this.spanCache.set(line, span);
+  }
+
+  /** Latest cached span inside the sample bracket [sampleLine, startLine].
+   * The search is bounded (≤ SPAN_CACHE_LIMIT entries) and the fast path
+   * checks the requested line first. */
+  private cachedSpanInBracket(
+    sampleLine: number,
+    startLine: number,
+  ): { line: number; span: LineSpan } | undefined {
+    if (this.spanCache.size === 0) return undefined;
+    const exact = this.spanCache.get(startLine);
+    if (exact) return { line: startLine, span: exact };
+    const floor = Math.max(sampleLine, startLine - SPAN_CACHE_LIMIT);
+    for (let line = startLine - 1; line >= floor; line--) {
+      const hit = this.spanCache.get(line);
+      if (hit) return { line, span: hit };
+    }
+    return undefined;
   }
 
   private codeAt(buf: Buffer, i: number): number {
@@ -380,6 +532,7 @@ export class LineIndexer {
     const step = newlineStep(this.encoding);
     let pos = this.dataStart;
     let pendingCR = false;
+    let expectedLF = -1; // absolute offset expected for a CRLF's \n (single-byte path)
     let lineNo = 0;
     let lineStart = this.dataStart;
     let contentStart = this.dataStart;
@@ -389,35 +542,88 @@ export class LineIndexer {
       if (step === 2) len = Math.floor(len / 2) * 2;
       if (len <= 0) break;
       const buf = await this.reader.readDirect(pos, len);
-      for (let i = 0; i + step <= buf.length; i += step) {
-        const cu = this.codeAt(buf, i);
-        const abs = pos + i;
-        if (pendingCR) {
-          pendingCR = false;
-          if (cu === 0x0a) {
-            // CRLF: the \n completes the terminator — the next line starts
-            // AFTER it, and a deferred sample must use that corrected start
-            lineStart = abs + step;
-            contentStart = abs + step;
-            this.maybeSample(lineNo, lineStart);
-            continue;
+      if (step === 1) {
+        // ASCII-compatible grid: locate terminators with native Buffer.indexOf
+        // instead of touching every byte in JS. CR/LF ordering and the
+        // deferred-sample CRLF rule match the code-unit loop below exactly.
+        let cursor = 0;
+        let nextLf = -2; // cached next terminator positions (-2 = unsearched, -1 = none)
+        let nextCr = -2;
+        while (cursor < buf.length) {
+          if (nextLf !== -1 && nextLf < cursor) nextLf = buf.indexOf(0x0a, cursor);
+          if (nextCr !== -1 && nextCr < cursor) nextCr = buf.indexOf(0x0d, cursor);
+          if (nextLf < 0 && nextCr < 0) break;
+          let idx: number;
+          let cu: number;
+          if (nextLf >= 0 && (nextCr < 0 || nextLf < nextCr)) {
+            idx = nextLf;
+            cu = 0x0a;
+            nextLf = -2;
+          } else {
+            idx = nextCr;
+            cu = 0x0d;
+            nextCr = -2;
           }
-          // lone \r: the provisional start after the \r is now final
-          this.maybeSample(lineNo, lineStart);
-          // fall through: cu starts the next line and is processed below
-        }
-        if (cu === 0x0a) {
+          const abs = pos + idx;
+          cursor = idx + 1;
+          if (pendingCR) {
+            pendingCR = false;
+            if (cu === 0x0a && abs === expectedLF) {
+              // CRLF: the \n completes the terminator — the next line starts
+              // AFTER it, and a deferred sample must use that corrected start
+              lineStart = abs + step;
+              contentStart = abs + step;
+              this.maybeSample(lineNo, lineStart);
+              continue;
+            }
+            // lone \r: the provisional start after the \r is now final
+            this.maybeSample(lineNo, lineStart);
+            // fall through: cu starts the next line and is processed below
+          }
           this.noteLineLength(abs - contentStart);
           lineNo++;
           lineStart = abs + step;
           contentStart = abs + step;
-          this.maybeSample(lineNo, lineStart);
-        } else if (cu === 0x0d) {
-          this.noteLineLength(abs - contentStart);
-          lineNo++;
-          lineStart = abs + step; // provisional — corrected when a \n follows
-          contentStart = abs + step;
-          pendingCR = true; // sample deferred until the terminator resolves
+          if (cu === 0x0a) {
+            this.maybeSample(lineNo, lineStart);
+          } else {
+            // provisional — corrected when a \n follows; sample deferred
+            pendingCR = true;
+            expectedLF = abs + step;
+          }
+        }
+      } else {
+        // UTF-16LE/BE keep the code-unit loop (2-byte grid, same semantics).
+        for (let i = 0; i + step <= buf.length; i += step) {
+          const cu = this.codeAt(buf, i);
+          const abs = pos + i;
+          if (pendingCR) {
+            pendingCR = false;
+            if (cu === 0x0a) {
+              // CRLF: the \n completes the terminator — the next line starts
+              // AFTER it, and a deferred sample must use that corrected start
+              lineStart = abs + step;
+              contentStart = abs + step;
+              this.maybeSample(lineNo, lineStart);
+              continue;
+            }
+            // lone \r: the provisional start after the \r is now final
+            this.maybeSample(lineNo, lineStart);
+            // fall through: cu starts the next line and is processed below
+          }
+          if (cu === 0x0a) {
+            this.noteLineLength(abs - contentStart);
+            lineNo++;
+            lineStart = abs + step;
+            contentStart = abs + step;
+            this.maybeSample(lineNo, lineStart);
+          } else if (cu === 0x0d) {
+            this.noteLineLength(abs - contentStart);
+            lineNo++;
+            lineStart = abs + step; // provisional — corrected when a \n follows
+            contentStart = abs + step;
+            pendingCR = true; // sample deferred until the terminator resolves
+          }
         }
       }
       pos += buf.length;

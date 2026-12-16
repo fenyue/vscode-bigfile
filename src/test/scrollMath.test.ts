@@ -1,9 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  FULLWRAP_MAX_BYTES,
+  MAX_DISPLAY_BYTES_DEFAULT,
+  WRAP_FULL_LIMIT,
+  displayedLineBytes,
   lineToScroll,
+  maxDisplayBytesFor,
   scrollToLine,
   seedWrapTops,
+  shouldUseFullWrap,
   spacerHeight,
   maxScrollOf,
   topOfLine,
@@ -296,4 +302,40 @@ test('seedWrapTops: dense table and degenerate inputs behave like the plain read
   assert.equal(seedWrapTops([], 3, 18), 2 * 18, 'empty table is all-estimate: top(i) = (i-1+1) × est');
   assert.equal(seedWrapTops(tops, Number.NaN, 18), 0, 'non-finite from fails closed to 0');
   assert.equal(seedWrapTops(tops, 2, 0), tops[1], 'non-positive estimate still reads the dense table');
+});
+
+// ---- fullWrap byte budget + display-byte cap (T9a) ----
+
+test('shouldUseFullWrap: byte budget keeps binary-like files off full DOM wrap', () => {
+  assert.equal(shouldUseFullWrap(true, true, 4000, 1024 * 1024), false, '1MB / 4k-line binary must stay virtual');
+  assert.equal(shouldUseFullWrap(true, true, 5000, 100 * 1024), true, '100KB / 5k-line text still full-wraps');
+  assert.equal(shouldUseFullWrap(true, true, WRAP_FULL_LIMIT, 100 * 1024), true, 'line limit is inclusive');
+  assert.equal(shouldUseFullWrap(true, true, WRAP_FULL_LIMIT + 1, 100 * 1024), false, 'over line limit');
+  assert.equal(shouldUseFullWrap(true, true, 100, FULLWRAP_MAX_BYTES), true, 'byte limit is inclusive');
+  assert.equal(shouldUseFullWrap(true, true, 100, FULLWRAP_MAX_BYTES + 1), false, 'one byte over budget');
+  assert.equal(shouldUseFullWrap(false, true, 100, 100), false, 'wordWrap off');
+  assert.equal(shouldUseFullWrap(true, false, 100, 100), false, 'scan not done');
+  assert.equal(shouldUseFullWrap(true, true, 0, 100), false, 'zero lines');
+  assert.equal(shouldUseFullWrap(true, true, 100, Number.NaN), false, 'unknown size fails closed');
+  assert.equal(shouldUseFullWrap(true, true, 100, -1), false, 'negative size fails closed');
+});
+
+test('displayedLineBytes: giant lines cap at host pushLine budget; short lines unchanged', () => {
+  assert.equal(MAX_DISPLAY_BYTES_DEFAULT, 2000 * 4 + 64); // default maxLineDisplayChars 2000
+  assert.equal(displayedLineBytes(10 * 1024 * 1024), MAX_DISPLAY_BYTES_DEFAULT);
+  assert.equal(displayedLineBytes(MAX_DISPLAY_BYTES_DEFAULT + 1), MAX_DISPLAY_BYTES_DEFAULT);
+  assert.equal(displayedLineBytes(MAX_DISPLAY_BYTES_DEFAULT), MAX_DISPLAY_BYTES_DEFAULT);
+  assert.equal(displayedLineBytes(500), 500, 'short line byte count untouched');
+  assert.equal(displayedLineBytes(0), 0);
+  assert.equal(displayedLineBytes(-5), 0);
+  assert.equal(maxDisplayBytesFor(2000), MAX_DISPLAY_BYTES_DEFAULT);
+  assert.equal(maxDisplayBytesFor(500), 500 * 4 + 64);
+  assert.equal(maxDisplayBytesFor(Number.NaN), MAX_DISPLAY_BYTES_DEFAULT);
+  // A 10MB line no longer hits the 100-visual-line ceiling at a 100-col budget.
+  const capVis = visLinesOf(displayedLineBytes(10 * 1024 * 1024), 100);
+  assert.equal(capVis, Math.ceil(MAX_DISPLAY_BYTES_DEFAULT / 100) + 1);
+  assert.ok(capVis < 100, `capped visual lines must stay below the ceiling (got ${capVis})`);
+  // Ordinary lines keep the old formula exactly (T4 uniform degeneration).
+  assert.equal(visLinesOf(displayedLineBytes(500), 100), visLinesOf(500, 100));
+  assert.equal(visLinesOf(displayedLineBytes(4000), 40), visLinesOf(4000, 40));
 });

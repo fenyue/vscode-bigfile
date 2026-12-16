@@ -14,9 +14,12 @@
  * toolbar only carries mode buttons, the encoding dropdown and the status).
  */
 import {
+  displayedLineBytes,
   lineToScroll,
+  maxDisplayBytesFor,
   scrollToLine,
   seedWrapTops,
+  shouldUseFullWrap,
   spacerHeight,
   topOfLine,
   visLinesOf,
@@ -112,8 +115,6 @@ const CACHE_LIMIT = 8000;
 /** Progressive-eviction hysteresis: evict above 3/4 of CACHE_LIMIT, stop at 1/2. */
 const CACHE_EVICT_HI = Math.floor((CACHE_LIMIT * 3) / 4);
 const CACHE_EVICT_LO = Math.floor(CACHE_LIMIT / 2);
-/** Wrap mode renders every line with natural heights up to this line count. */
-const WRAP_FULL_LIMIT = 10000;
 const TOKEN_CACHE_LIMIT = 4000;
 const TOAST_MS = 3000;
 
@@ -817,14 +818,25 @@ function estRowH(): number {
   return unitRowH * estVisLines();
 }
 
+/** Host pushLine truncates each line's decode buffer at maxChars * 4 + 64. */
+function maxDisplayBytes(): number {
+  return maxDisplayBytesFor(maxChars);
+}
+
 /** Content bytes of line i from chained line-start offsets (-1 = unknown).
- * The file's final line measures against `size` instead of a next offset. */
+ * The file's final line measures against `size` instead of a next offset.
+ * Bytes are capped at the host display budget so a giant line's visual row
+ * height is bounded instead of hitting the 100-line ceiling. */
 function lineBytesAt(i: number): number {
   const o = lineOffsets[i];
   if (o === undefined || o < 0) return -1;
   const next = lineOffsets[i + 1];
-  if (next !== undefined && next >= 0 && next > o) return next - o;
-  if (i === totalLines - 1 && size > o) return size - o;
+  if (next !== undefined && next >= 0 && next > o) {
+    return displayedLineBytes(next - o, maxDisplayBytes());
+  }
+  if (i === totalLines - 1 && size > o) {
+    return displayedLineBytes(size - o, maxDisplayBytes());
+  }
   return -1;
 }
 
@@ -1058,7 +1070,7 @@ function applyContentWidth(): void {
 
 // ---- natural-height wrap for small files ----
 function updateFullWrapMode(): void {
-  const next = wordWrap && scanDone && totalLines > 0 && totalLines <= WRAP_FULL_LIMIT;
+  const next = shouldUseFullWrap(wordWrap, scanDone, totalLines, size);
   if (next !== fullWrap) {
     if (next) fullPendingTop = firstVisible();
     fullWrap = next;
