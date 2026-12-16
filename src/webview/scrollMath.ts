@@ -95,17 +95,27 @@ export function shouldUseFullWrap(
 }
 
 /**
- * Host pushLine reads at most `maxLineDisplayChars * 4 + 64` bytes per line
- * (UTF-8 worst case + slack). The webview mirrors that cap before sizing a
- * wrapped row, so a multi-megabyte line no longer reserves the 100-visual-line
- * ceiling of blank space; ordinary lines below the cap keep the exact formula.
+ * Display budget mirror of the host's per-line truncation (T9c). The host
+ * pushLine reads at most `maxLineDisplayChars * 4 + 64` bytes (bounded by
+ * WALK_BYTE_CAP = 8 MB), decodes, then slices to `maxLineDisplayChars`
+ * UTF-16 code units. The widest visible text is therefore ≤ 2 display columns
+ * per code unit (CJK) → `2 × maxChars` columns. Since a line's UTF-8 byte
+ * length is always ≥ its display-column count, capping the byte figure at
+ * that column budget never under-reserves vertical space and stops a giant
+ * line from hitting the 100-visual-line ceiling on ordinary viewports.
+ * Short lines below the cap keep their exact byte count (T4 formula intact).
  */
 export const MAX_LINE_DISPLAY_CHARS_DEFAULT = 2000;
-export const MAX_DISPLAY_BYTES_DEFAULT = MAX_LINE_DISPLAY_CHARS_DEFAULT * 4 + 64;
+/** Mirrors lineIndex.ts WALK_BYTE_CAP (host per-line read cap). */
+export const WALK_BYTE_CAP = 8 * 1024 * 1024;
+export const MAX_DISPLAY_BYTES_DEFAULT = Math.min(
+  WALK_BYTE_CAP,
+  Math.max(16, MAX_LINE_DISPLAY_CHARS_DEFAULT) * 2,
+);
 
 export function maxDisplayBytesFor(maxChars: number): number {
   if (!Number.isFinite(maxChars) || maxChars <= 0) return MAX_DISPLAY_BYTES_DEFAULT;
-  return Math.max(16, Math.floor(maxChars)) * 4 + 64;
+  return Math.min(WALK_BYTE_CAP, Math.max(16, Math.floor(maxChars)) * 2);
 }
 
 export function displayedLineBytes(

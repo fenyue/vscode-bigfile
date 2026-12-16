@@ -60,10 +60,11 @@ and data dumps.
   numbers stay pinned to the left while you scroll sideways.
 - **Word wrap (default on)** — toolbar **Wrap** toggle or
   `viewbigfile.wordWrap`; turn it off to switch to the horizontal scrollbar.
-  Files up to **10,000 lines** render every line at its natural height (each
-  long line wraps, short lines stay compact — no blank gaps). Larger files keep
-  a fixed row height so virtual scrolling still works; size it with
-  `viewbigfile.wrapLines` (`0` = derive from the longest line in the file).
+  Files up to **10,000 lines and 256 KB** render every line at its natural
+  height (each long line wraps, short lines stay compact — no blank gaps) and
+  ignore `wrapLines`. Anything over either limit stays virtualized: rows get
+  per-line wrap heights (`wrapLines` = `0`), or a fixed visual-line height
+  when `wrapLines` is set to `1`–`100`.
 - **Line editing, opt-in** — the viewer is read-only until you explicitly
   enable editing (with a confirmation). Editing replaces whole lines; Save
   (Ctrl+S) patches same-length lines in place and rewrites the file when any
@@ -111,9 +112,10 @@ silently copying a partial selection.
   the horizontal scrollbar. The toolbar **Wrap** button toggles the same mode
   for the current panel; turn it off to get the horizontal scrollbar.
 - `viewbigfile.wrapLines` (default `0`) — visual lines per wrapped row for
-  files above 10,000 lines: `0` = derive from the longest line in the file,
-  `1`–`100` = fixed cap. Files up to 10,000 lines use natural heights and
-  ignore this setting.
+  files above the full-height limit (10,000 lines or 256 KB): `0` = derive
+  per-line heights automatically from each line's wrapped length, `1`–`100` =
+  fixed height. Files within **both** limits (≤ 10,000 lines and ≤ 256 KB) use
+  natural heights and ignore this setting.
 - `viewbigfile.binary.bytesPerRow` (default `16`) — bytes per row in the
   binary (hex) view: `8`, `16` or `32`. Changes apply immediately to open
   binary views (the viewport re-anchors on the same byte).

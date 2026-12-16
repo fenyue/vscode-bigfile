@@ -66,6 +66,8 @@ export interface BinarySearchExtras {
  * (body mode class + status bar text). Never sent in normal operation. */
 export interface ProbeWebviewMsg {
   type: 'probeWebview';
+  /** Test-only setters: applied before the probe snapshot is read. */
+  setScrollLeft?: number;
 }
 /** Reply to ProbeWebviewMsg — the real VSCode webview reports what it has. */
 export interface WebviewProbeMsg {
@@ -85,6 +87,12 @@ export interface WebviewProbeMsg {
   clientWidth: number;
   /** Scroller scrollTop in px (anchor probe across config hot-switches). */
   scrollTop: number;
+  /** Scroller scrollLeft in px (T9c horizontal position preservation). */
+  scrollLeft: number;
+  /** Last binary reqRows range emitted, and total emitted count (T9c). */
+  lastReqRowsFirstRow: number;
+  lastReqRowsCount: number;
+  reqRowsSent: number;
 }
 
 export type BinaryWebviewToHostMsg =
@@ -210,4 +218,35 @@ export function firstMissingRowRun(
   let stop = first + 1;
   while (stop < end && !hasRow(stop)) stop++;
   return { firstRow: first, count: stop - first };
+}
+
+/** True when some in-flight request covers `run`'s start row. */
+export function inflightCoversStart(runs: readonly RowRun[], run: RowRun): boolean {
+  if (!(run.count > 0) || !Number.isFinite(run.firstRow)) return false;
+  return runs.some((r) => r.firstRow <= run.firstRow && run.firstRow < r.firstRow + r.count);
+}
+
+/** Returns the new in-flight list when `run` should be sent, or undefined when
+ * an existing request already covers its start (no duplicate reqRows). */
+export function trackInflightRun(runs: readonly RowRun[], run: RowRun): RowRun[] | undefined {
+  if (!(run.count > 0) || !Number.isFinite(run.firstRow)) return undefined;
+  if (inflightCoversStart(runs, run)) return undefined;
+  return [...runs, { firstRow: run.firstRow, count: run.count }];
+}
+
+/** Releases in-flight entries whose start row a `rows` reply covers. A reply
+ * with an empty row list (host error path) still releases the entry starting
+ * at its firstRow; unrelated concurrent requests stay tracked so their
+ * duplicate-suppression survives an older reply arriving first. */
+export function releaseInflightRuns(
+  runs: readonly RowRun[],
+  replyFirstRow: number,
+  replyCount: number,
+): RowRun[] {
+  if (runs.length === 0) return [];
+  if (!Number.isFinite(replyFirstRow)) return [...runs];
+  const start = Math.max(0, Math.floor(replyFirstRow));
+  const n = Number.isFinite(replyCount) && replyCount > 0 ? Math.floor(replyCount) : 0;
+  const end = start + Math.max(1, n);
+  return runs.filter((r) => !(r.firstRow >= start && r.firstRow < end));
 }

@@ -46,14 +46,17 @@ import {
   offsetWidthFor,
   parseBytesPerGroup,
   reanchorRow,
+  releaseInflightRuns,
   rowOfByte,
   totalRowsFor,
+  trackInflightRun,
 } from '../binaryProtocol.js';
 import type {
   BinaryRowJson,
   BinaryHostToWebviewMsg,
   BinarySearchExtras,
   BytesPerGroup,
+  ProbeWebviewMsg,
   RowRun,
   WebviewProbeMsg,
 } from '../binaryProtocol.js';
@@ -257,9 +260,13 @@ let cursor = { byte: 0, nibble: 0 };
 let lastZone: 'hex' | 'ascii' = 'hex';
 /** Byte offsets covered by search hits (per-byte highlight). */
 const hitSet = new Set<number>();
-/** In-flight binary reqRows range: a missing run already being fetched is not
- * re-sent; cleared by the rows reply (or resetCache). */
-let binaryInflight: RowRun | null = null;
+/** In-flight binary reqRows ranges (T9c): a missing run whose start is already
+ * covered is not re-sent. Each rows reply releases only the entries it covers,
+ * so concurrent requests (fast scroll/jump) cannot clear one another. */
+let binaryInflight: RowRun[] = [];
+/** Probe observability: last emitted reqRows range and total emitted count. */
+let lastBinaryReqRows: RowRun | null = null;
+let binaryReqRowsSent = 0;
 /** Grid rowCache entries were fetched under; a bytesPerRow change makes old
  * entries count as missing until re-requested (T7 stale-grid guard). */
 let binaryRowCacheBpr = 16;
@@ -830,15 +837,16 @@ function estRowH(): number {
   return unitRowH * estVisLines();
 }
 
-/** Host pushLine truncates each line's decode buffer at maxChars * 4 + 64. */
+/** Host pushLine slices to maxChars UTF-16 code units; the display-column
+ * estimate caps at ≤2 columns per unit, bounded by the host 8 MB read cap. */
 function maxDisplayBytes(): number {
   return maxDisplayBytesFor(maxChars);
 }
 
 /** Content bytes of line i from chained line-start offsets (-1 = unknown).
  * The file's final line measures against `size` instead of a next offset.
- * Bytes are capped at the host display budget so a giant line's visual row
- * height is bounded instead of hitting the 100-line ceiling. */
+ * Bytes are capped at the conservative display-column budget so a giant
+ * line's visual row height is bounded instead of hitting the 100-line ceiling. */
 function lineBytesAt(i: number): number {
   const o = lineOffsets[i];
   if (o === undefined || o < 0) return -1;
@@ -1103,8 +1111,14 @@ function applyBinaryContentWidth(): void {
   }
   if (!sample) return; // placeholders only so far — measure once rows land
   binaryWidthDirty = false;
+  // A config hot-switch (bytesPerGroup/bytesPerRow) must keep the user's
+  // horizontal position; resize/zoom intentionally reset it earlier through
+  // resetContentWidth() (savedLeft is already 0 on those paths).
+  const savedLeft = scroller.scrollLeft;
   // Measure against a viewport-width grid so an old wider layout cannot leak
   // into scrollWidth (bytesPerRow 32→16 must shrink the scroll range too).
+  // Narrowing the scroller here clamps scrollLeft to 0, so restore it below
+  // within the freshly computed horizontal range.
   spacer.style.right = '0';
   spacer.style.width = '100%';
   rowsEl.style.right = '0';
@@ -1119,6 +1133,8 @@ function applyBinaryContentWidth(): void {
     rowsEl.style.right = 'auto';
     rowsEl.style.width = `${contentWidth}px`;
   }
+  const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+  scroller.scrollLeft = Math.min(savedLeft, maxLeft);
 }
 
 // ---- natural-height wrap for small files ----
@@ -1473,11 +1489,19 @@ function renderBinary(): void {
   // reply via the render the rows handler triggers. An in-flight request that
   // already covers the run's start is awaited instead of duplicated.
   const missingRun = firstMissingRowRun(lo, hi, hasBinaryRow);
-  if (missingRun && !binaryInflightCoversStart(missingRun)) {
-    binaryInflight = missingRun;
-    vscode.postMessage({ type: 'reqRows', firstRow: missingRun.firstRow, count: missingRun.count });
-  }
+  if (missingRun) sendBinaryRows(missingRun);
   updateStatus();
+}
+
+/** Sends `reqRows` unless an in-flight request already covers its start, and
+ * records the range so only the matching rows reply releases it (T9c). */
+function sendBinaryRows(run: RowRun): void {
+  const next = trackInflightRun(binaryInflight, run);
+  if (!next) return;
+  binaryInflight = next;
+  lastBinaryReqRows = { firstRow: run.firstRow, count: run.count };
+  binaryReqRowsSent++;
+  vscode.postMessage({ type: 'reqRows', firstRow: run.firstRow, count: run.count });
 }
 
 /** A row counts as cached only when it belongs to the current grid; an entry
@@ -1486,15 +1510,6 @@ function hasBinaryRow(row: number): boolean {
   if (binaryRowCacheBpr !== bytesPerRow) return false;
   const entry = rowCache.get(row);
   return entry !== undefined && entry.offset === row * bytesPerRow;
-}
-
-/** True when an in-flight reqRows already covers the start of `run` (fully or
- * its leading rows): waiting for that reply avoids duplicate requests; the
- * reply's re-render then asks for any remaining tail. */
-function binaryInflightCoversStart(run: RowRun): boolean {
-  if (binaryInflight === null) return false;
-  const end = binaryInflight.firstRow + binaryInflight.count;
-  return binaryInflight.firstRow <= run.firstRow && run.firstRow < end;
 }
 
 function hex2(b: number): string {
@@ -1570,10 +1585,7 @@ function binaryCachedByte(absByte: number): number | undefined {
   const r = rowOfByte(absByte, bytesPerRow);
   const row = hasBinaryRow(r) ? rowCache.get(r) : undefined;
   if (!row) {
-    if (!binaryInflightCoversStart({ firstRow: r, count: 1 })) {
-      binaryInflight = { firstRow: r, count: 1 };
-      vscode.postMessage({ type: 'reqRows', firstRow: r, count: 1 });
-    }
+    sendBinaryRows({ firstRow: r, count: 1 });
     return undefined;
   }
   return row.bytes[absByte - row.offset];
@@ -2091,7 +2103,7 @@ function resetCache(): void {
   // resetting it render() would think a request is still in flight and never
   // refetch the visible rows.
   inflightKey = '';
-  binaryInflight = null;
+  binaryInflight = [];
   binaryRowCacheBpr = bytesPerRow;
   binaryWidthDirty = true;
 }
@@ -2163,7 +2175,9 @@ window.addEventListener('message', (ev: MessageEvent) => {
         lastZone = 'hex';
         rowCache.clear();
         binaryRowCacheBpr = bytesPerRow;
-        binaryInflight = null;
+        binaryInflight = [];
+        lastBinaryReqRows = null;
+        binaryReqRowsSent = 0;
         hitSet.clear();
         hits = [];
         hitsTruncated = false;
@@ -2306,14 +2320,15 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     }
     case 'rows': {
-      binaryInflight = null;
       if (m.bytesPerRow !== bytesPerRow) {
         // Stale batch: the grid changed while this read was in flight — its
         // offsets would key wrong rows under the new bpr and `has()` would
-        // hide the gap forever. Drop it; render() re-requests on the new grid.
+        // hide the gap forever. Drop it without touching the current grid's
+        // in-flight entries; render() re-requests on the new grid.
         render();
         break;
       }
+      binaryInflight = releaseInflightRuns(binaryInflight, m.firstRow, m.rows.length);
       totalRows = m.totalRows;
       totalLines = totalRows;
       size = m.size;
@@ -2503,6 +2518,10 @@ window.addEventListener('message', (ev: MessageEvent) => {
       vscode.postMessage({ type: 'searchPrev', fromOffset: topOffset() });
       break;
     case 'probeWebview': {
+      const req = m as ProbeWebviewMsg;
+      if (typeof req.setScrollLeft === 'number' && Number.isFinite(req.setScrollLeft)) {
+        scroller.scrollLeft = Math.max(0, req.setScrollLeft);
+      }
       const firstRowIdx = firstVisible();
       const topRow = rowEls.get(firstRowIdx);
       let rowContentWidth = 0;
@@ -2525,6 +2544,10 @@ window.addEventListener('message', (ev: MessageEvent) => {
         scrollWidth: scroller.scrollWidth,
         clientWidth: scroller.clientWidth,
         scrollTop: scroller.scrollTop,
+        scrollLeft: scroller.scrollLeft,
+        lastReqRowsFirstRow: lastBinaryReqRows ? lastBinaryReqRows.firstRow : -1,
+        lastReqRowsCount: lastBinaryReqRows ? lastBinaryReqRows.count : 0,
+        reqRowsSent: binaryReqRowsSent,
       };
       vscode.postMessage(probe);
       break;

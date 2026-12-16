@@ -429,3 +429,128 @@ test('scan: CRLF spanning the 8MB chunk boundary stays one terminator', async ()
   const span = await indexer.lineSpan(0);
   assert.deepEqual(span, { offset: 0, contentBytes: chunk - 1, terminatorBytes: 2 });
 });
+
+test('spansFrom: lone \\r at the 256KB WALK_CHUNK boundary is a one-byte terminator', async () => {
+  const chunk = 256 * 1024;
+  const buf = Buffer.alloc(chunk + 1, 0x61); // 'a' fill
+  buf[chunk - 1] = 0x0d; // \r at the last byte of the walk chunk
+  buf[chunk] = 0x62; // 'b' (not \n → lone CR)
+  const { indexer, reader, file } = await makeIndex(buf);
+  try {
+    assert.equal(indexer.totalLines, 2);
+    assert.deepEqual(await indexer.lineSpan(0), {
+      offset: 0,
+      contentBytes: chunk - 1,
+      terminatorBytes: 1,
+    });
+    assert.deepEqual(await indexer.lineSpan(1), {
+      offset: chunk,
+      contentBytes: 1,
+      terminatorBytes: 0,
+    });
+    const res = await indexer.getLines(0, 5, 16);
+    assert.equal(res.firstLine, 0);
+    assert.equal(res.lines.length, 2);
+    assert.equal(res.lines[0].length, 16);
+    assert.equal(res.lines[1], 'b');
+    assert.deepEqual(res.offsets, [0, chunk]);
+    assert.equal(res.totals[1], 1);
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('spansFrom: lone \\r at EOF and no-newline EOF terminate exactly at file end', async () => {
+  const cr = await makeIndex(Buffer.from('ab\r'));
+  try {
+    assert.equal(cr.indexer.totalLines, 1);
+    assert.deepEqual(await cr.indexer.getLines(0, 5), {
+      firstLine: 0,
+      lines: ['ab'],
+      totals: [2],
+      offsets: [0],
+    });
+    assert.deepEqual(await cr.indexer.lineSpan(0), { offset: 0, contentBytes: 2, terminatorBytes: 1 });
+    assert.equal(await cr.indexer.lineSpan(1), undefined, 'trailing CR does not create an empty line');
+  } finally {
+    cr.reader.close();
+    fs.rmSync(path.dirname(cr.file), { recursive: true, force: true });
+  }
+  const noNl = await makeIndex(Buffer.from('abc'));
+  try {
+    assert.equal(noNl.indexer.totalLines, 1);
+    assert.deepEqual(await noNl.indexer.getLines(0, 5), {
+      firstLine: 0,
+      lines: ['abc'],
+      totals: [3],
+      offsets: [0],
+    });
+    assert.deepEqual(await noNl.indexer.lineSpan(0), { offset: 0, contentBytes: 3, terminatorBytes: 0 });
+    assert.equal(await noNl.indexer.lineSpan(1), undefined);
+  } finally {
+    noNl.reader.close();
+    fs.rmSync(path.dirname(noNl.file), { recursive: true, force: true });
+  }
+});
+
+test('spanCache: bounded at 8192 entries with FIFO eviction of the oldest', async () => {
+  const lineCount = 8194;
+  const { indexer, reader, file } = await makeIndex(Buffer.from('x\n'.repeat(lineCount)));
+  try {
+    assert.equal(indexer.totalLines, lineCount);
+    const cache = (indexer as unknown as {
+      spanCache: Map<number, { offset: number; contentBytes: number; terminatorBytes: number }>;
+    }).spanCache;
+    for (let start = 0; start < 8192; start += 500) {
+      const count = Math.min(500, 8192 - start);
+      const res = await indexer.getLines(start, count);
+      assert.equal(res.lines.length, count, `batch at ${start}`);
+    }
+    assert.equal(cache.size, 8192, 'cache saturates at SPAN_CACHE_LIMIT');
+    assert.equal(cache.has(0), true, 'oldest entry still present at exactly the limit');
+    assert.equal(cache.has(8191), true, 'newest filled entry present');
+    const next = await indexer.getLines(8192, 1);
+    assert.deepEqual(next.lines, ['x']);
+    assert.equal(cache.size, 8192);
+    assert.equal(cache.has(0), false, 'oldest entry evicted once the limit is exceeded');
+    assert.equal(cache.has(1), true, 'second oldest survives one eviction');
+    assert.equal(cache.has(8192), true, 'newly walked entry cached');
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('spanCache: UTF-16 path replays cached spans without re-walking chunks', async () => {
+  const text = 'alpha\nbeta\ngamma\n';
+  const content = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+  const file = tmpFile(content);
+  const inner = new ChunkReader(file);
+  const reader = new CountingReader(inner);
+  const indexer = new LineIndexer(reader, 'utf16le', { sampleEvery: 2, bomLength: 2 });
+  try {
+    await indexer.startScan();
+    assert.equal(indexer.totalLines, 3);
+    reader.reads = 0;
+    reader.bytes = 0;
+    const first = await indexer.getLines(0, 2);
+    assert.deepEqual(first.lines, ['alpha', 'beta']);
+    assert.deepEqual(first.offsets, [2, 2 + 6 * 2]);
+    const firstReads = reader.reads;
+    reader.reads = 0;
+    reader.bytes = 0;
+    const second = await indexer.getLines(0, 2);
+    assert.deepEqual(second, first, 'cached UTF-16 replay returns an identical batch');
+    assert.equal(reader.reads, 2, 'only per-line content reads remain on a cache hit');
+    assert.ok(firstReads > reader.reads, `first fetch walks the chunk (${firstReads} vs ${reader.reads})`);
+    assert.deepEqual(await indexer.lineSpan(1), {
+      offset: 2 + 6 * 2,
+      contentBytes: 4 * 2,
+      terminatorBytes: 2,
+    });
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});

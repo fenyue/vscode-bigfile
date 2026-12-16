@@ -2029,7 +2029,7 @@ export class BigFileViewerPanel {
   }
 
   /** Ask the live webview for its DOM state (T8a integration assertions). */
-  probeWebviewForTest(timeoutMs = 3000): Promise<WebviewProbeMsg> {
+  probeWebviewForTest(timeoutMs = 3000, setScrollLeft?: number): Promise<WebviewProbeMsg> {
     return new Promise((resolve, reject) => {
       const done = (p: WebviewProbeMsg): void => {
         clearTimeout(timer);
@@ -2041,7 +2041,11 @@ export class BigFileViewerPanel {
         reject(new Error('webview probe timed out'));
       }, timeoutMs);
       this.probeResolvers.push(done);
-      this.post({ type: 'probeWebview' } as ProbeWebviewMsg);
+      const msg: ProbeWebviewMsg = { type: 'probeWebview' };
+      if (typeof setScrollLeft === 'number' && Number.isFinite(setScrollLeft)) {
+        msg.setScrollLeft = setScrollLeft;
+      }
+      this.post(msg);
     });
   }
 

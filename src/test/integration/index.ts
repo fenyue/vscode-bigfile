@@ -42,7 +42,7 @@ interface PanelBridge {
   bytesPerGroupForTest(): number;
   /** Scroll the binary grid to a byte offset through the real goto path. */
   gotoOffsetForTest(offset: number): void;
-  probeWebviewForTest(timeoutMs?: number): Promise<{
+  probeWebviewForTest(timeoutMs?: number, setScrollLeft?: number): Promise<{
     bodyClass: string;
     statusText: string;
     binary: boolean;
@@ -52,6 +52,10 @@ interface PanelBridge {
     scrollWidth: number;
     clientWidth: number;
     scrollTop: number;
+    scrollLeft: number;
+    lastReqRowsFirstRow: number;
+    lastReqRowsCount: number;
+    reqRowsSent: number;
   }>;
   getRowsForTest(firstRow: number, count: number): Promise<{
     firstRow: number;
@@ -318,6 +322,38 @@ export async function run(): Promise<void> {
     assert.ok(initialProbe.rowContentWidth > 0, 'binary grid must measure a positive row content width');
     assertGridScroll(initialProbe, 'initial binary grid');
 
+    // T9c: reqRows is a missing-run request, not a whole-window refetch. The
+    // initial fill covers the visible window; scrolling one row then requests
+    // only the one newly exposed row.
+    assert.ok(initialProbe.reqRowsSent >= 1, 'initial binary render must emit a reqRows');
+    assert.equal(initialProbe.lastReqRowsFirstRow, 0, 'initial fill starts at row 0');
+    assert.ok(
+      initialProbe.lastReqRowsCount > 2,
+      `initial visible window request should cover several rows (got ${initialProbe.lastReqRowsCount})`,
+    );
+    const initReqFirst = initialProbe.lastReqRowsFirstRow;
+    const initReqCount = initialProbe.lastReqRowsCount;
+    const initSent = initialProbe.reqRowsSent;
+    bp.gotoOffsetForTest(16); // row 1 at bytesPerRow 16
+    let stepProbe = await bp.probeWebviewForTest();
+    const stepDeadline = Date.now() + 2000;
+    while (
+      Date.now() < stepDeadline &&
+      (stepProbe.topByte !== 16 || stepProbe.reqRowsSent <= initSent)
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+      stepProbe = await bp.probeWebviewForTest();
+    }
+    assert.equal(stepProbe.topByte, 16, 'one-row scroll lands on row 1');
+    assert.equal(stepProbe.reqRowsSent, initSent + 1, 'one-row scroll emits exactly one new reqRows');
+    assert.equal(stepProbe.lastReqRowsCount, 1, 'one-row scroll requests only the newly exposed row');
+    assert.equal(
+      stepProbe.lastReqRowsFirstRow,
+      initReqFirst + initReqCount,
+      'reqRows starts at the first missing row of the shifted window',
+    );
+    assert.ok(stepProbe.lastReqRowsCount < initReqCount, 'request is a missing run, not the whole window');
+
     const rows = await bp.getRowsForTest(0, 2);
     assert.equal(rows.rows.length, 2, 'two rows served');
     assert.equal(rows.rows[0].offset, 0);
@@ -447,6 +483,110 @@ export async function run(): Promise<void> {
       `32-byte grid must be wider than 16-byte grid (got ${afterBpr.rowContentWidth} vs ${group1Width})`,
     );
     assertGridScroll(afterBpr, 'bpr 32');
+
+    // T9c: horizontal scrollLeft survives bytesPerGroup hot-switches on an
+    // overflowing grid (measurement must not clamp it to 0), and narrowing the
+    // grid shrinks the scroller's horizontal range instead of keeping an old
+    // wider width.
+    assert.ok(
+      afterBpr.rowContentWidth > afterBpr.clientWidth,
+      `32-byte grid must overflow the test viewport for scroll checks (row=${afterBpr.rowContentWidth}, client=${afterBpr.clientWidth})`,
+    );
+    const wideMaxLeft = afterBpr.scrollWidth - afterBpr.clientWidth;
+    assert.ok(
+      wideMaxLeft > 0,
+      `overflowing grid must expose a horizontal scroll range (scroll=${afterBpr.scrollWidth}, client=${afterBpr.clientWidth})`,
+    );
+    await vscode.workspace
+      .getConfiguration('viewbigfile')
+      .update('binary.bytesPerGroup', 2, vscode.ConfigurationTarget.Global);
+    const bpg2Deadline = Date.now() + 2000;
+    while (Date.now() < bpg2Deadline && bp.bytesPerGroupForTest() !== 2) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(bp.bytesPerGroupForTest(), 2, 'bytesPerGroup hot-config to 2 reaches the panel');
+    let group2Probe = await bp.probeWebviewForTest();
+    const group2Deadline = Date.now() + 2000;
+    while (
+      group2Deadline > Date.now() &&
+      (group2Probe.firstRowGapCount !== 15 || group2Probe.rowContentWidth >= afterBpr.rowContentWidth)
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+      group2Probe = await bp.probeWebviewForTest();
+    }
+    assert.equal(group2Probe.firstRowGapCount, 15, 'group 2 on 32-byte grid shows 15 gaps');
+    assert.ok(
+      group2Probe.rowContentWidth < afterBpr.rowContentWidth,
+      `group 2 grid must be narrower than group 1 (got ${group2Probe.rowContentWidth} vs ${afterBpr.rowContentWidth})`,
+    );
+    assert.ok(
+      group2Probe.scrollWidth <= afterBpr.scrollWidth,
+      `narrowed grid scrollWidth must not exceed the wide range (got ${group2Probe.scrollWidth} vs ${afterBpr.scrollWidth})`,
+    );
+    const group2MaxLeft = Math.max(0, group2Probe.scrollWidth - group2Probe.clientWidth);
+    assert.ok(
+      group2MaxLeft > 0,
+      `group 2 grid must still overflow the viewport (scroll=${group2Probe.scrollWidth}, client=${group2Probe.clientWidth})`,
+    );
+    const savedLeftTarget = Math.max(1, Math.min(40, Math.floor(group2MaxLeft / 2)));
+    const leftSetProbe = await bp.probeWebviewForTest(3000, savedLeftTarget);
+    assert.ok(
+      leftSetProbe.scrollLeft > 0 && Math.abs(leftSetProbe.scrollLeft - savedLeftTarget) <= 1,
+      `probe must be able to position horizontal scroll (want ${savedLeftTarget}, got ${leftSetProbe.scrollLeft})`,
+    );
+    // Narrow further: group 2→4 must keep the horizontal position.
+    await vscode.workspace
+      .getConfiguration('viewbigfile')
+      .update('binary.bytesPerGroup', 4, vscode.ConfigurationTarget.Global);
+    const bpg4Deadline = Date.now() + 2000;
+    while (Date.now() < bpg4Deadline && bp.bytesPerGroupForTest() !== 4) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(bp.bytesPerGroupForTest(), 4, 'bytesPerGroup hot-config to 4 reaches the panel');
+    let group4Probe = await bp.probeWebviewForTest();
+    const group4Deadline = Date.now() + 2000;
+    while (
+      group4Deadline > Date.now() &&
+      (group4Probe.firstRowGapCount !== 7 || group4Probe.rowContentWidth >= group2Probe.rowContentWidth)
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+      group4Probe = await bp.probeWebviewForTest();
+    }
+    assert.equal(group4Probe.firstRowGapCount, 7, 'group 4 on 32-byte grid shows 7 gaps');
+    assert.ok(
+      group4Probe.rowContentWidth < group2Probe.rowContentWidth,
+      `group 4 grid must be narrower than group 2 (got ${group4Probe.rowContentWidth} vs ${group2Probe.rowContentWidth})`,
+    );
+    assert.ok(
+      group4Probe.scrollWidth <= group2Probe.scrollWidth,
+      `group 4 scrollWidth must shrink (got ${group4Probe.scrollWidth} vs ${group2Probe.scrollWidth})`,
+    );
+    const group4MaxLeft = Math.max(0, group4Probe.scrollWidth - group4Probe.clientWidth);
+    const expectedGroup4Left = Math.min(savedLeftTarget, group4MaxLeft);
+    assert.ok(
+      expectedGroup4Left > 0 && Math.abs(group4Probe.scrollLeft - expectedGroup4Left) <= 1,
+      `bytesPerGroup hot-switch must preserve scrollLeft (want ${expectedGroup4Left}, got ${group4Probe.scrollLeft})`,
+    );
+    // Restore group 1 for the next assertions.
+    await vscode.workspace
+      .getConfiguration('viewbigfile')
+      .update('binary.bytesPerGroup', 1, vscode.ConfigurationTarget.Global);
+    const bpgRestoreDeadline = Date.now() + 2000;
+    while (Date.now() < bpgRestoreDeadline && bp.bytesPerGroupForTest() !== 1) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(bp.bytesPerGroupForTest(), 1, 'bytesPerGroup restores to 1 after wide-grid scroll checks');
+    let restoredGroupProbe = await bp.probeWebviewForTest();
+    const bpgRestoreProbeDeadline = Date.now() + 2000;
+    while (
+      bpgRestoreProbeDeadline > Date.now() &&
+      (restoredGroupProbe.firstRowGapCount !== 31 ||
+        Math.abs(restoredGroupProbe.rowContentWidth - afterBpr.rowContentWidth) > 1)
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+      restoredGroupProbe = await bp.probeWebviewForTest();
+    }
+    assert.equal(restoredGroupProbe.firstRowGapCount, 31, 'group 1 restores 31 gaps on 32-byte grid');
     await vscode.workspace
       .getConfiguration('viewbigfile')
       .update('binary.bytesPerRow', 16, vscode.ConfigurationTarget.Global);
@@ -472,6 +612,19 @@ export async function run(): Promise<void> {
       Math.abs(backBpr.rowContentWidth - group1Width) <= 1,
       `16-byte grid width must restore after bpr round-trip (got ${backBpr.rowContentWidth} vs ${group1Width})`,
     );
+    // T9c: 32→16 halves the grid; the horizontal range must shrink back (or
+    // vanish entirely when the 16-byte grid fits the viewport).
+    assert.ok(
+      backBpr.scrollWidth < afterBpr.scrollWidth || backBpr.rowContentWidth <= backBpr.clientWidth,
+      `16-byte grid must shrink the horizontal range (32=${afterBpr.scrollWidth}, 16=${backBpr.scrollWidth})`,
+    );
+    if (backBpr.rowContentWidth <= backBpr.clientWidth) {
+      assert.equal(
+        backBpr.scrollWidth,
+        backBpr.clientWidth,
+        `grid that fits the viewport must not keep horizontal overflow (scroll=${backBpr.scrollWidth}, client=${backBpr.clientWidth})`,
+      );
+    }
 
     // Zoom recomputes the one-shot grid width: the active binary panel's row
     // width grows on zoomIn and returns to the theme baseline on zoomReset.

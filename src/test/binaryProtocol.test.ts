@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import {
   firstMissingRowRun,
   hasGroupGap,
+  inflightCoversStart,
   offsetWidthFor,
   parseBytesPerGroup,
   reanchorRow,
+  releaseInflightRuns,
   rowOfByte,
   totalRowsFor,
+  trackInflightRun,
 } from '../binaryProtocol.js';
+import type { RowRun } from '../binaryProtocol.js';
 
 test('totalRowsFor rounds up and fails closed on degenerate input', () => {
   assert.equal(totalRowsFor(0, 16), 0);
@@ -126,4 +130,69 @@ test('firstMissingRowRun returns the first contiguous uncached run in [lo, hi)',
   });
   assert.deepEqual(first, { firstRow: 2, count: 2 });
   assert.deepEqual(calls, [2, 3]);
+});
+
+test('inflight tracking: overlapping start is deduped, concurrent ranges accumulate', () => {
+  assert.equal(inflightCoversStart([], { firstRow: 10, count: 5 }), false);
+  const runs: RowRun[] = [];
+  const first = trackInflightRun(runs, { firstRow: 10, count: 5 });
+  assert.deepEqual(first, [{ firstRow: 10, count: 5 }]);
+  assert.deepEqual(runs, [], 'input array is never mutated');
+  assert.equal(trackInflightRun(first!, { firstRow: 10, count: 5 }), undefined, 'same run deduped');
+  assert.equal(trackInflightRun(first!, { firstRow: 12, count: 1 }), undefined, 'start inside range deduped');
+  assert.equal(trackInflightRun(first!, { firstRow: 14, count: 1 }), undefined, 'last row inside [10,15)');
+  // First row 9 / 15 are outside the half-open range [10,15), so new requests.
+  const withLeft = trackInflightRun(first!, { firstRow: 9, count: 1 });
+  assert.deepEqual(withLeft, [
+    { firstRow: 10, count: 5 },
+    { firstRow: 9, count: 1 },
+  ]);
+  const withRight = trackInflightRun(first!, { firstRow: 15, count: 1 });
+  assert.deepEqual(withRight, [
+    { firstRow: 10, count: 5 },
+    { firstRow: 15, count: 1 },
+  ]);
+  const withSecond = trackInflightRun(withLeft!, { firstRow: 100, count: 20 });
+  assert.deepEqual(withSecond, [
+    { firstRow: 10, count: 5 },
+    { firstRow: 9, count: 1 },
+    { firstRow: 100, count: 20 },
+  ]);
+  // Degenerate runs are never tracked or covered.
+  assert.equal(trackInflightRun(withSecond!, { firstRow: 200, count: 0 }), undefined);
+  assert.equal(inflightCoversStart(withSecond!, { firstRow: 200, count: 0 }), false);
+  assert.equal(inflightCoversStart(withSecond!, { firstRow: Number.NaN, count: 1 }), false);
+});
+
+test('inflight release: only ranges covered by the reply clear; older reply keeps newer request', () => {
+  const a: RowRun = { firstRow: 10, count: 5 };
+  const b: RowRun = { firstRow: 100, count: 20 };
+  const two = [a, b];
+  // Reply for A (rows 10..14) releases only A; B stays tracked.
+  assert.deepEqual(releaseInflightRuns(two, 10, 5), [b]);
+  assert.deepEqual(two, [a, b], 'input array is never mutated');
+  // Stale/unrelated reply leaves both tracked.
+  assert.deepEqual(releaseInflightRuns(two, 0, 5), two);
+  assert.deepEqual(releaseInflightRuns(two, 50, 10), two);
+  // Reply for B (clamped/partial count still covers B's start) releases B.
+  assert.deepEqual(releaseInflightRuns(two, 100, 1), [a]);
+  // Host error path: empty rows still releases the entry at the reply's start.
+  assert.deepEqual(releaseInflightRuns(two, 100, 0), [a]);
+  assert.deepEqual(releaseInflightRuns(two, 99, 0), two);
+  // Non-finite reply coordinates fail closed (keep everything).
+  assert.deepEqual(releaseInflightRuns(two, Number.NaN, 5), two);
+  assert.deepEqual(releaseInflightRuns([], 0, 5), []);
+  // Regression: concurrent A + B, A's old reply must not clear B's dedup slot.
+  let inflight = trackInflightRun([], a)!;
+  inflight = trackInflightRun(inflight, b)!;
+  inflight = releaseInflightRuns(inflight, a.firstRow, a.count);
+  assert.deepEqual(inflight, [b]);
+  assert.equal(
+    trackInflightRun(inflight, b),
+    undefined,
+    'B is still in flight after A replied — no duplicate reqRows',
+  );
+  inflight = releaseInflightRuns(inflight, b.firstRow, b.count);
+  assert.deepEqual(inflight, []);
+  assert.deepEqual(trackInflightRun(inflight, b), [b], 'after B replies it can be requested again');
 });

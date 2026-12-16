@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   FULLWRAP_MAX_BYTES,
   MAX_DISPLAY_BYTES_DEFAULT,
+  WALK_BYTE_CAP,
   WRAP_FULL_LIMIT,
   displayedLineBytes,
   lineToScroll,
@@ -320,21 +321,37 @@ test('shouldUseFullWrap: byte budget keeps binary-like files off full DOM wrap',
   assert.equal(shouldUseFullWrap(true, true, 100, -1), false, 'negative size fails closed');
 });
 
-test('displayedLineBytes: giant lines cap at host pushLine budget; short lines unchanged', () => {
-  assert.equal(MAX_DISPLAY_BYTES_DEFAULT, 2000 * 4 + 64); // default maxLineDisplayChars 2000
+test('displayedLineBytes: giant lines cap at display-column budget; short lines unchanged', () => {
+  assert.equal(MAX_DISPLAY_BYTES_DEFAULT, 2000 * 2); // 2 columns per maxLineDisplayChars code unit
+  assert.equal(WALK_BYTE_CAP, 8 * 1024 * 1024, 'mirrors host per-line read cap');
   assert.equal(displayedLineBytes(10 * 1024 * 1024), MAX_DISPLAY_BYTES_DEFAULT);
   assert.equal(displayedLineBytes(MAX_DISPLAY_BYTES_DEFAULT + 1), MAX_DISPLAY_BYTES_DEFAULT);
   assert.equal(displayedLineBytes(MAX_DISPLAY_BYTES_DEFAULT), MAX_DISPLAY_BYTES_DEFAULT);
   assert.equal(displayedLineBytes(500), 500, 'short line byte count untouched');
   assert.equal(displayedLineBytes(0), 0);
   assert.equal(displayedLineBytes(-5), 0);
+  assert.equal(displayedLineBytes(Number.NaN), 0);
+  assert.equal(displayedLineBytes(500, Number.NaN), 500, 'invalid cap falls back to default');
+  assert.equal(displayedLineBytes(10 * 1024 * 1024, 0), MAX_DISPLAY_BYTES_DEFAULT);
   assert.equal(maxDisplayBytesFor(2000), MAX_DISPLAY_BYTES_DEFAULT);
-  assert.equal(maxDisplayBytesFor(500), 500 * 4 + 64);
+  assert.equal(maxDisplayBytesFor(500), 500 * 2);
+  assert.equal(maxDisplayBytesFor(15), 16 * 2, 'min-16 config clamp preserved');
   assert.equal(maxDisplayBytesFor(Number.NaN), MAX_DISPLAY_BYTES_DEFAULT);
-  // A 10MB line no longer hits the 100-visual-line ceiling at a 100-col budget.
-  const capVis = visLinesOf(displayedLineBytes(10 * 1024 * 1024), 100);
-  assert.equal(capVis, Math.ceil(MAX_DISPLAY_BYTES_DEFAULT / 100) + 1);
-  assert.ok(capVis < 100, `capped visual lines must stay below the ceiling (got ${capVis})`);
+  assert.equal(maxDisplayBytesFor(0), MAX_DISPLAY_BYTES_DEFAULT);
+  assert.equal(maxDisplayBytesFor(-10), MAX_DISPLAY_BYTES_DEFAULT);
+  assert.equal(maxDisplayBytesFor(10_000_000), WALK_BYTE_CAP, 'huge maxChars clamps to WALK_BYTE_CAP');
+  // Typical viewport column budgets are well below the 100-visual-line ceiling:
+  // 100 cols → 41, 69 cols (800px panel at 13px mono) → 59 (1062px, not 1800px).
+  const giant = displayedLineBytes(10 * 1024 * 1024);
+  assert.equal(visLinesOf(giant, 100), 41);
+  assert.equal(visLinesOf(giant, 69), 59);
+  assert.ok(visLinesOf(giant, 69) * 18 < 1800, 'long-line row height drops below 1800px at 69 cols');
+  // 40 cols: the worst-case 4000-column CJK slice still needs 100 visual lines
+  // (the conservative cap is truthful here); an ASCII 2000-char slice is 51.
+  assert.equal(visLinesOf(giant, 40), 100);
+  assert.equal(visLinesOf(displayedLineBytes(2000), 40), 51);
+  // 20-column ultra-narrow viewport still reaches the 100-line cap by design.
+  assert.equal(visLinesOf(giant, 20), 100);
   // Ordinary lines keep the old formula exactly (T4 uniform degeneration).
   assert.equal(visLinesOf(displayedLineBytes(500), 100), visLinesOf(500, 100));
   assert.equal(visLinesOf(displayedLineBytes(4000), 40), visLinesOf(4000, 40));
