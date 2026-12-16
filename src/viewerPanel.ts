@@ -40,11 +40,13 @@ import {
 import { HexEditorState } from './hexEditor.js';
 import { searchBytes } from './searcherBytes.js';
 import { bytesToHex, parseHexInput } from './hexFormat.js';
-import { rowOfByte, totalRowsFor } from './binaryProtocol.js';
+import { rowOfByte, totalRowsFor, parseBytesPerGroup } from './binaryProtocol.js';
 import type {
   BinaryRowJson,
   BinaryWebviewToHostMsg,
+  ProbeWebviewMsg,
   RowsMsg,
+  WebviewProbeMsg,
 } from './binaryProtocol.js';
 import { detectLanguage } from './webview/highlight.js';
 import { MAX_FONT_PX, MIN_FONT_PX } from './webview/zoom.js';
@@ -70,6 +72,8 @@ export interface ViewerConfig {
   saveBackup: 'ask' | 'always' | 'never';
   /** Binary (hex) view columns per row (viewbigfile.binary.bytesPerRow). */
   binaryBytesPerRow: number;
+  /** Binary (hex) grouping gap width (viewbigfile.binary.bytesPerGroup: 1|2|4|8). */
+  binaryBytesPerGroup: number;
 }
 
 export type SaveResult = { ok: true } | { ok: false; error: string };
@@ -186,6 +190,8 @@ body { display: flex; flex-direction: column;
    theme font so the toolbar/dialogs never grow with the viewer text. */
 #toolbar, .dialog, .toast { font-size: var(--vscode-editor-font-size, 13px); }
 #scroller { flex: 1 1 auto; position: relative; overflow: auto; outline: none; }
+#status { display: none; flex: 0 0 auto; padding: 2px 8px; font-size: 11px; opacity: 0.75;
+  white-space: pre; border-top: 1px solid var(--vscode-panel-border, #333); }
 /* A scroll container needs focus for arrow/PageUp/PageDown; :focus-visible only,
    so a plain mouse click does not leave a permanent border. */
 #scroller:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: -1px; }
@@ -278,6 +284,7 @@ body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
 /* replace row: own full-width line under the search row (flex-basis 100%) */
 .dialog .dlg-replace { display: flex; flex: 1 1 100%; gap: 6px; align-items: center; }
 .dialog .count { min-width: 70px; white-space: nowrap; flex: none; color: var(--vscode-descriptionForeground, #888); font-size: 11px; }
+.dialog .chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; white-space: nowrap; }
 /* centered toasts (drag a toast to move it; it disappears after 3 s) */
 #toastLayer { position: fixed; inset: 0; display: flex; flex-direction: column; gap: 8px;
   align-items: center; justify-content: center; pointer-events: none; z-index: 30; }
@@ -289,6 +296,37 @@ body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
   box-shadow: 0 6px 24px rgba(0,0,0,.45); }
 .toast.warn { border-color: var(--vscode-editorWarning-foreground, #cca700); }
 .toast.error { border-color: var(--vscode-errorForeground, #f48771); }
+/* T8a: binary (hex) visual parity with hexfile, scoped strictly to body.binary
+   so the text-mode selectors above stay untouched. The mode class is toggled
+   by the webview from init/config messages. */
+body.binary { font-family: var(--vscode-editor-font-family, Consolas, monospace); }
+body.binary #toolbar button { font-size: 11px; padding: 2px 8px; border: none; cursor: pointer;
+  border-radius: 2px;
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  color: var(--vscode-button-secondaryForeground, #ccc); }
+body.binary #toolbar button.on { outline: 1px solid var(--vscode-focusBorder, #007fd4); font-weight: 600; }
+body.binary #toolbar button.dirty { background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff); font-weight: 600; }
+body.binary #toolbar .mode, body.binary #toolbar .enc-label { font-size: 11px; opacity: 0.8; margin-left: 6px; }
+body.binary #toolbar select { font-size: 11px; padding: 1px 2px; border-radius: 2px;
+  background: var(--vscode-dropdown-background, #3c3c3c);
+  color: var(--vscode-dropdown-foreground, #ccc);
+  border: 1px solid var(--vscode-dropdown-border, #555); }
+body.binary #status { display: block; }
+/* Rows above the shared .row rule get no change: only the binary grid adopts
+   hexfile's 20px fallback, palette and spacing. */
+body.binary .row { height: var(--row-h, 20px); line-height: var(--unit-row-h, 20px); }
+body.binary .row .ln { color: var(--vscode-editorLineNumber-foreground, #7a8290); }
+body.binary .row .hex { color: var(--vscode-editor-foreground, #d4d4d4); }
+body.binary .row .ascii { margin-left: 16px; color: var(--vscode-terminal-ansiCyan, #4ec9b0); }
+body.binary .cell { width: 2ch; text-align: center; margin-right: 1ch; }
+body.binary .cell.gap { margin-right: 2ch; }
+body.binary .acell { width: 1ch; text-align: center; }
+body.binary .cell.empty, body.binary .acell.empty { opacity: 0.3; }
+body.binary .cell.mod, body.binary .acell.mod { color: #f66; font-weight: 600; }
+body.binary .cell.hit, body.binary .acell.hit {
+  outline: 1px solid var(--vscode-editor-findMatchHighlightBorder, #d60); }
+body.binary .cell.cur, body.binary .acell.cur { outline: 1px solid var(--vscode-focusBorder); }
 `;
 
 export class BigFileViewerPanel {
@@ -336,6 +374,8 @@ export class BigFileViewerPanel {
   private readonly binaryMode: boolean;
   /** Hex columns per row (viewbigfile.binary.bytesPerRow: 8|16|32). */
   private bytesPerRow: number;
+  /** Bytes per grouping gap (viewbigfile.binary.bytesPerGroup: 1|2|4|8). */
+  private bytesPerGroup: ReturnType<typeof parseBytesPerGroup>;
   /** Pending byte overwrites (hexfile's HexEditorState; save patches in place). */
   private readonly hexEdits = new HexEditorState();
   /** Session-memory selection [anchor, focus] in absolute byte offsets. */
@@ -364,6 +404,8 @@ export class BigFileViewerPanel {
   private firstDataSent = false;
   private readonly readyPromise: Promise<void>;
   private resolveReady!: () => void;
+  /** Integration-test webview probe waiters (resolved by webviewProbe). */
+  private readonly probeResolvers: ((p: WebviewProbeMsg) => void)[] = [];
 
   constructor(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig, binary = false) {
     this.uri = uri;
@@ -371,6 +413,7 @@ export class BigFileViewerPanel {
     this.config = config;
     this.binaryMode = binary;
     this.bytesPerRow = config.binaryBytesPerRow;
+    this.bytesPerGroup = parseBytesPerGroup(config.binaryBytesPerGroup);
     this.syntaxHighlight = config.syntaxHighlight !== false;
     this.wordWrap = config.wordWrap === true;
     // Binary rows are fixed hex slices: wrap/horizontal-text concepts do not
@@ -389,7 +432,7 @@ export class BigFileViewerPanel {
     });
     this.panel = vscode.window.createWebviewPanel(
       'viewbigfile.viewer',
-      path.basename(uri.fsPath),
+      this.binaryMode ? this.S.binaryTitle(path.basename(uri.fsPath)) : path.basename(uri.fsPath),
       vscode.ViewColumn.Active,
       { enableScripts: true, retainContextWhenHidden: true },
     );
@@ -532,6 +575,7 @@ export class BigFileViewerPanel {
 <body>
 <div id="toolbar"></div>
 <div id="scroller" tabindex="0"><div id="spacer"></div><div id="rows"></div></div>
+<div id="status"></div>
 <div id="dialogLayer"></div>
 <div id="toastLayer"></div>
 <script nonce="${nonce}">${bundle}</script>
@@ -625,7 +669,13 @@ export class BigFileViewerPanel {
           .catch(() => undefined);
         break;
       case 'search':
-        void this.runSearch(m.needle, m.caseSensitive);
+        // Binary mode adds an explicit hexMode flag (BinarySearchExtras on the
+        // shared search message); the text path ignores it entirely.
+        void this.runSearch(
+          m.needle,
+          m.caseSensitive,
+          this.binaryMode && (m as { hexMode?: boolean }).hexMode === true,
+        );
         break;
       case 'searchNext':
         void this.jumpHit(m.fromOffset, 1);
@@ -692,12 +742,19 @@ export class BigFileViewerPanel {
         });
         break;
       }
+      case 'webviewProbe':
+        for (const resolve of this.probeResolvers.splice(0)) resolve(m);
+        break;
     }
   }
 
   /** Binary-mode extras riding on the frozen init/reload/config messages. */
-  private binaryExtras(): { mode: 'text' | 'binary'; bytesPerRow: number } {
-    return { mode: this.binaryMode ? 'binary' : 'text', bytesPerRow: this.bytesPerRow };
+  private binaryExtras(): { mode: 'text' | 'binary'; bytesPerRow: number; bytesPerGroup: number } {
+    return {
+      mode: this.binaryMode ? 'binary' : 'text',
+      bytesPerRow: this.bytesPerRow,
+      bytesPerGroup: this.bytesPerGroup,
+    };
   }
 
   /** Total hex rows for the current file size (binary mode's virtual "lines"). */
@@ -794,9 +851,9 @@ export class BigFileViewerPanel {
 
   // ---- search ----
 
-  private async runSearch(needle: string, caseSensitive: boolean): Promise<void> {
+  private async runSearch(needle: string, caseSensitive: boolean, hexMode = false): Promise<void> {
     if (this.replaceBusy) return; // hit offsets are mutating — search after the replace settles
-    if (this.binaryMode) return this.runBinarySearch(needle); // byte-domain needle (T5b)
+    if (this.binaryMode) return this.runBinarySearch(needle, hexMode); // byte-domain needle (T5b)
     this.lastSearch = { needle, caseSensitive };
     const hits = await this.searchCore(needle, caseSensitive, true);
     if (hits !== undefined) {
@@ -1377,15 +1434,42 @@ export class BigFileViewerPanel {
    * cannot represent refuses with a toast. The Buffer needle drives
    * searcherBytes over readDirect (a scan never pollutes the viewport LRU).
    */
-  private async runBinarySearch(input: string): Promise<void> {
+  private async runBinarySearch(input: string, hexMode: boolean): Promise<void> {
     if (this.disposed || this.replaceBusy) return;
-    const needle = this.binaryNeedleOf(input);
-    if (needle === undefined) {
-      this.post({ type: 'toast', text: this.S.binarySearchUnsupported(this.encoding), kind: 'warn' });
-      this.post({ type: 'searchDone', hits: [], truncated: false });
-      return;
+    let needle: Buffer | undefined;
+    if (hexMode) {
+      // Checked "Hex bytes": strict parse (no text fallback). An invalid or
+      // empty needle clears the hit list with a warning — never reuses old hits.
+      if (input.trim().length === 0) {
+        this.hits = [];
+        this.hitsTruncated = false;
+        this.post({ type: 'searchDone', hits: [], truncated: false });
+        return;
+      }
+      const hex = parseHexInput(input);
+      if (hex === null) {
+        this.hits = [];
+        this.hitsTruncated = false;
+        this.post({ type: 'toast', text: this.S.invalidHex(input), kind: 'warn' });
+        this.post({ type: 'searchDone', hits: [], truncated: false });
+        return;
+      }
+      needle = hex;
+    } else {
+      // Unchecked: encode as text using the panel encoding (lossy → warn).
+      const encoded = encodeText(input, this.encoding);
+      if (encoded.lossy) {
+        this.hits = [];
+        this.hitsTruncated = false;
+        this.post({ type: 'toast', text: this.S.binarySearchUnsupported(this.encoding), kind: 'warn' });
+        this.post({ type: 'searchDone', hits: [], truncated: false });
+        return;
+      }
+      needle = encoded.buf;
     }
     if (needle.length === 0) {
+      this.hits = [];
+      this.hitsTruncated = false;
       this.post({ type: 'searchDone', hits: [], truncated: false });
       return;
     }
@@ -1411,8 +1495,8 @@ export class BigFileViewerPanel {
     this.post({ type: 'searchDone', hits, truncated: this.hitsTruncated });
   }
 
-  /** Hex string first ("de ad" → bytes), else the panel encoding; undefined
-   * when neither representation exists (empty text → empty buffer). */
+  /** Paste helper (clipboard is tried as hex first, then the panel encoding);
+   * Find search no longer uses this — it has an explicit hexMode flag (T8a). */
   private binaryNeedleOf(text: string): Buffer | undefined {
     const hex = parseHexInput(text);
     if (hex !== null) return hex;
@@ -1623,6 +1707,13 @@ export class BigFileViewerPanel {
     void this.handleSave();
   }
 
+  /** Copy commands (T8a): act on the active binary panel only; text panels
+   * ignore the command (nothing to select at byte granularity there). */
+  copyFromCommand(format: 'hex' | 'text'): void {
+    if (this.disposed || !this.binaryMode) return;
+    void this.copySelection(format);
+  }
+
   focusSearch(): void {
     this.post({ type: 'openSearch' });
   }
@@ -1688,6 +1779,7 @@ export class BigFileViewerPanel {
     // Binary column count (8|16|32): changing it re-grids every row, so it
     // rides the config message and the webview resets its row cache.
     this.bytesPerRow = cfg.binaryBytesPerRow;
+    this.bytesPerGroup = parseBytesPerGroup(cfg.binaryBytesPerGroup);
     // A settings-level encoding change is an explicit user action: apply it to
     // open panels (no startup snapshots). A dropdown choice is left alone when
     // only unrelated settings change because configEncoding is unchanged.
@@ -1819,9 +1911,9 @@ export class BigFileViewerPanel {
     return this.serveLines(firstLine, count);
   }
 
-  async searchForTest(needle: string, caseSensitive: boolean): Promise<SearchHit[]> {
+  async searchForTest(needle: string, caseSensitive: boolean, hexMode = false): Promise<SearchHit[]> {
     if (this.binaryMode) {
-      await this.runBinarySearch(needle); // hex-string / encoded-text needle
+      await this.runBinarySearch(needle, hexMode); // explicit hexMode (T8a)
       return this.hits;
     }
     const hits = await this.searchCore(needle, caseSensitive, false);
@@ -1875,6 +1967,35 @@ export class BigFileViewerPanel {
 
   bytesPerRowForTest(): number {
     return this.bytesPerRow;
+  }
+
+  bytesPerGroupForTest(): number {
+    return this.bytesPerGroup;
+  }
+
+  webviewHtmlForTest(): string {
+    return this.html;
+  }
+
+  panelTitleForTest(): string {
+    return this.panel.title;
+  }
+
+  /** Ask the live webview for its DOM state (T8a integration assertions). */
+  probeWebviewForTest(timeoutMs = 3000): Promise<WebviewProbeMsg> {
+    return new Promise((resolve, reject) => {
+      const done = (p: WebviewProbeMsg): void => {
+        clearTimeout(timer);
+        resolve(p);
+      };
+      const timer = setTimeout(() => {
+        const i = this.probeResolvers.indexOf(done);
+        if (i >= 0) this.probeResolvers.splice(i, 1);
+        reject(new Error('webview probe timed out'));
+      }, timeoutMs);
+      this.probeResolvers.push(done);
+      this.post({ type: 'probeWebview' } as ProbeWebviewMsg);
+    });
   }
 
   getRowsForTest(firstRow: number, count: number): Promise<RowsMsg> {

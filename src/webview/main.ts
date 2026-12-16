@@ -38,7 +38,9 @@ import {
 import type { Token } from './highlight.js';
 import { highlightLine } from './highlight.js';
 import {
+  hasGroupGap,
   offsetWidthFor,
+  parseBytesPerGroup,
   reanchorRow,
   rowOfByte,
   totalRowsFor,
@@ -46,7 +48,9 @@ import {
 import type {
   BinaryRowJson,
   BinaryHostToWebviewMsg,
+  BytesPerGroup,
 } from '../binaryProtocol.js';
+import { formatBinaryStatus } from './statusText.js';
 import type {
   WebviewStrings,
   HostToWebviewMsg,
@@ -77,6 +81,14 @@ type WebviewStringsEx = WebviewStrings & {
   pasteEmpty: string;
   selectAllWarnBinary: string;
   rowsFmt: string;
+  copyHex: string;
+  copyText: string;
+  size: string;
+  offset: string;
+  selection: string;
+  bytes: string;
+  hexBytes: string;
+  gotoOffsetPlaceholder: string;
 };
 
 const ROW_H = 18;
@@ -151,6 +163,14 @@ let STR: WebviewStringsEx = {
   pasteEmpty: 'Clipboard is empty',
   selectAllWarnBinary: 'Virtualized view: Ctrl+A selects rendered bytes only',
   rowsFmt: '{n} rows',
+  copyHex: 'Copy Hex',
+  copyText: 'Copy Text',
+  size: 'Size',
+  offset: 'Offset',
+  selection: 'Sel',
+  bytes: 'bytes',
+  hexBytes: 'Hex bytes',
+  gotoOffsetPlaceholder: '0x20 / 32 / 1KB',
 };
 
 let totalLines = 0;
@@ -209,6 +229,7 @@ let searchFinished = false;
 /** True when this panel renders fixed bytesPerRow hex rows instead of lines. */
 let binaryMode = false;
 let bytesPerRow = 16;
+let bytesPerGroup: BytesPerGroup = 1;
 /** Total hex rows (= totalLines in binary mode; the uniform grid drives both). */
 let totalRows = 0;
 /** Offset column width in hex digits (≥ 8). */
@@ -235,6 +256,7 @@ const toolbar = document.getElementById('toolbar') as HTMLElement;
 const scroller = document.getElementById('scroller') as HTMLElement;
 const spacer = document.getElementById('spacer') as HTMLElement;
 const rowsEl = document.getElementById('rows') as HTMLElement;
+const statusBar = document.getElementById('status') as HTMLElement;
 const dialogLayer = document.getElementById('dialogLayer') as HTMLElement;
 const toastLayer = document.getElementById('toastLayer') as HTMLElement;
 
@@ -256,18 +278,44 @@ replaceRow.append(replaceInput, replaceBtn, replaceAllBtn);
 const gotoInput = document.createElement('input');
 gotoInput.type = 'text';
 const goBtn = mkBtn('', 'secondary');
+const hexBytesLabel = document.createElement('label');
+hexBytesLabel.className = 'chk';
+const hexBytesBox = document.createElement('input');
+hexBytesBox.type = 'checkbox';
+const hexBytesText = document.createElement('span');
+hexBytesLabel.append(hexBytesBox, hexBytesText);
 
 const searchBtn = mkBtn('', 'secondary');
 const editBtn = mkBtn('', 'secondary');
 const saveBtn = mkBtn('', 'secondary');
+const copyHexBtn = mkBtn('', 'secondary');
+const copyTextBtn = mkBtn('', 'secondary');
 const wrapBtn = mkBtn('', 'secondary wrap', true);
+const encodingLabel = document.createElement('span');
+encodingLabel.className = 'enc-label';
 const encodingSel = document.createElement('select');
 encodingSel.className = 'encoding';
 const statusEl = document.createElement('span');
 statusEl.className = 'status';
+const modeLabel = document.createElement('span');
+modeLabel.className = 'mode';
 const hintEl = document.createElement('span');
 hintEl.className = 'status';
-toolbar.append(searchBtn, editBtn, saveBtn, wrapBtn, encodingSel, statusEl);
+for (const el of [copyHexBtn, copyTextBtn, encodingLabel, modeLabel, hexBytesLabel]) {
+  el.style.display = 'none';
+}
+toolbar.append(
+  searchBtn,
+  editBtn,
+  saveBtn,
+  copyHexBtn,
+  copyTextBtn,
+  wrapBtn,
+  encodingLabel,
+  encodingSel,
+  statusEl,
+  modeLabel,
+);
 
 function mkBtn(label: string, cls: string, toggle = false): HTMLButtonElement {
   const b = document.createElement('button');
@@ -287,7 +335,7 @@ dlgTitle.className = 'dlg-title';
 dlgHead.appendChild(dlgTitle);
 const dlgBody = document.createElement('div');
 dlgBody.className = 'dlg-body';
-dlgBody.append(searchInput, caseBtn, prevBtn, nextBtn, countLabel, gotoInput, goBtn, closeBtn, replaceRow);
+dlgBody.append(searchInput, caseBtn, hexBytesLabel, prevBtn, nextBtn, countLabel, gotoInput, goBtn, closeBtn, replaceRow);
 dialog.append(dlgHead, dlgBody);
 dialogLayer.appendChild(dialog);
 makeDraggable(dlgHead, dialog);
@@ -298,13 +346,14 @@ function openDialog(mode: 'find' | 'goto'): void {
   dialogMode = mode;
   const isFind = mode === 'find';
   dlgTitle.textContent = isFind ? STR.search : binaryMode ? STR.gotoOffsetTitle : STR.gotoTitle;
-  // Binary find has no case toggle (bytes compare exactly) and no replace row.
+  // Binary find has no case toggle (bytes compare exactly) and no replace row,
+  // but gains the hexfile "Hex bytes" checkbox (T8a).
   const findVisible: HTMLElement[] = isFind
     ? binaryMode
-      ? [searchInput, prevBtn, nextBtn, countLabel]
+      ? [searchInput, hexBytesLabel, prevBtn, nextBtn, countLabel]
       : [searchInput, caseBtn, prevBtn, nextBtn, countLabel, replaceRow]
     : [];
-  for (const el of [searchInput, caseBtn, prevBtn, nextBtn, countLabel, replaceRow]) {
+  for (const el of [searchInput, caseBtn, hexBytesLabel, prevBtn, nextBtn, countLabel, replaceRow]) {
     el.style.display = findVisible.includes(el) ? '' : 'none';
   }
   gotoInput.style.display = isFind ? 'none' : '';
@@ -322,6 +371,9 @@ function openDialog(mode: 'find' | 'goto'): void {
 
 function closeDialog(): void {
   dialogLayer.classList.remove('open');
+  // hexfile rebuilds its dialog per open, so the checkbox starts unchecked
+  // every time; mirror that default on our persistent dialog too.
+  hexBytesBox.checked = false;
 }
 
 function centerDialog(): void {
@@ -382,10 +434,14 @@ function applyStrings(): void {
   searchBtn.textContent = STR.search;
   editBtn.textContent = STR.edit;
   saveBtn.textContent = STR.save;
+  copyHexBtn.textContent = STR.copyHex;
+  copyTextBtn.textContent = STR.copyText;
+  encodingLabel.textContent = STR.encoding;
+  hexBytesText.textContent = STR.hexBytes;
   wrapBtn.textContent = STR.wrap;
   wrapBtn.style.display = binaryMode ? 'none' : ''; // hex rows never wrap
   goBtn.textContent = STR.go;
-  gotoInput.placeholder = binaryMode ? STR.gotoOffsetTitle : STR.gotoTitle;
+  gotoInput.placeholder = binaryMode ? STR.gotoOffsetPlaceholder : STR.gotoTitle;
   hintEl.textContent = binaryMode ? STR.editHintBinary : STR.editHint;
   renderEncoding();
   if (dialogLayer.classList.contains('open')) {
@@ -416,8 +472,18 @@ function submitSearch(): void {
   searchFinished = false;
   searchPct = -1;
   countLabel.textContent = '';
-  vscode.postMessage({ type: 'search', needle: searchNeedle, caseSensitive: caseBtn.dataset.on === '1' });
+  const payload: { type: 'search'; needle: string; caseSensitive: boolean; hexMode?: boolean } = {
+    type: 'search',
+    needle: searchNeedle,
+    caseSensitive: caseBtn.dataset.on === '1',
+  };
+  if (binaryMode) payload.hexMode = hexBytesBox.checked; // explicit binary flag (T8a)
+  vscode.postMessage(payload);
 }
+
+hexBytesBox.addEventListener('change', () => {
+  if (searchInput.value) submitSearch();
+});
 
 caseBtn.addEventListener('click', () => {
   const on = caseBtn.dataset.on === '1';
@@ -462,6 +528,8 @@ replaceInput.addEventListener('keydown', (e: KeyboardEvent) => {
 searchBtn.addEventListener('click', () => openDialog('find'));
 editBtn.addEventListener('click', () => vscode.postMessage({ type: 'editToggle' }));
 saveBtn.addEventListener('click', () => vscode.postMessage({ type: 'save' }));
+copyHexBtn.addEventListener('click', () => vscode.postMessage({ type: 'copyRequest', format: 'hex' }));
+copyTextBtn.addEventListener('click', () => vscode.postMessage({ type: 'copyRequest', format: 'text' }));
 wrapBtn.addEventListener('click', () => vscode.postMessage({ type: 'setWordWrap', enabled: !wordWrap }));
 encodingSel.addEventListener('change', () => {
   vscode.postMessage({ type: 'setEncoding', setting: encodingSel.value });
@@ -1284,6 +1352,7 @@ function renderBinary(): void {
       vscode.postMessage({ type: 'reqRows', firstRow: lo, count: hi - lo });
     }
   }
+  updateStatus();
 }
 
 function hex2(b: number): string {
@@ -1336,7 +1405,7 @@ function fillBinaryRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: H
       cell.dataset.byte = String(absByte);
       cell.dataset.zone = 'hex';
     }
-    if (c % 8 === 7 && c < bytesPerRow - 1) cell.classList.add('gap');
+    if (hasGroupGap(c, bytesPerRow, bytesPerGroup)) cell.classList.add('gap');
     hex.appendChild(cell);
 
     const acell = document.createElement('span');
@@ -1718,10 +1787,42 @@ function updateCount(): void {
   updateReplaceUi();
 }
 
+function updateStatus(): void {
+  if (!binaryMode) {
+    statusBar.textContent = '';
+    return;
+  }
+  const encOption = encodingOptionsList.find((o) => o.id === encodingSetting);
+  statusBar.textContent = formatBinaryStatus(
+    {
+      size,
+      encoding,
+      encodingSetting,
+      encodingLabel: encOption ? encOption.label : undefined,
+      anchorByte,
+      focusByte,
+      cursorByte: cursor.byte,
+    },
+    {
+      size: STR.size,
+      encoding: STR.encoding,
+      offset: STR.offset,
+      selection: STR.selection,
+      bytes: STR.bytes,
+    },
+  );
+}
+
 function updateToolbar(): void {
   saveBtn.classList.toggle('dirty', dirtyFlag);
   editBtn.classList.toggle('on', editMode);
   if (!binaryMode) wrapBtn.classList.toggle('on', wordWrap);
+  copyHexBtn.style.display = binaryMode ? '' : 'none';
+  copyTextBtn.style.display = binaryMode ? '' : 'none';
+  encodingLabel.style.display = binaryMode ? '' : 'none';
+  modeLabel.style.display = binaryMode ? '' : 'none';
+  statusEl.style.display = binaryMode ? 'none' : '';
+  if (binaryMode) modeLabel.textContent = editMode ? STR.editing : STR.readOnly;
   const parts: string[] = binaryMode
     ? [
         STR.binaryLabel,
@@ -1740,6 +1841,7 @@ function updateToolbar(): void {
   }
   statusEl.textContent = parts.join(' · ');
   updateCount();
+  updateStatus();
 }
 
 function resetCache(): void {
@@ -1795,10 +1897,16 @@ window.addEventListener('message', (ev: MessageEvent) => {
   const m = ev.data as HostToWebviewMsg | BinaryHostToWebviewMsg;
   switch (m.type) {
     case 'init': {
-      const ex = m as HostToWebviewMsg & { mode?: 'text' | 'binary'; bytesPerRow?: number };
+      const ex = m as HostToWebviewMsg & {
+        mode?: 'text' | 'binary';
+        bytesPerRow?: number;
+        bytesPerGroup?: number;
+      };
       STR = m.strings as WebviewStringsEx;
       binaryMode = ex.mode === 'binary';
+      document.body.classList.toggle('binary', binaryMode);
       bytesPerRow = ex.bytesPerRow && ex.bytesPerRow > 0 ? ex.bytesPerRow : 16;
+      bytesPerGroup = parseBytesPerGroup(ex.bytesPerGroup);
       size = m.size;
       encoding = m.encoding;
       encodingSetting = m.encodingSetting;
@@ -1850,7 +1958,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       persistFontNow();
       break;
     case 'config': {
-      const ex = m as HostToWebviewMsg & { bytesPerRow?: number };
+      const ex = m as HostToWebviewMsg & { bytesPerRow?: number; bytesPerGroup?: number };
+      document.body.classList.toggle('binary', binaryMode);
       let top = firstVisible(); // old rowH/spacerH — the line the user is looking at
       const oldBytesPerRow = bytesPerRow;
       const prevRowH = rowH;
@@ -1860,6 +1969,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       language = m.language;
       wordWrap = binaryMode ? false : m.wordWrap === true;
       wrapLines = binaryMode ? 0 : (m.wrapLines ?? 0);
+      if (binaryMode) bytesPerGroup = parseBytesPerGroup(ex.bytesPerGroup);
       if (binaryMode && ex.bytesPerRow && ex.bytesPerRow > 0 && ex.bytesPerRow !== bytesPerRow) {
         // Re-grid every row: totalRows moves, so the row cache and the scroll
         // mapping both rebuild. Re-anchor on the same BYTE offset — the old
@@ -2093,7 +2203,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
       updateToolbar();
       break;
     case 'reload': {
-      const ex = m as HostToWebviewMsg & { bytesPerRow?: number };
+      const ex = m as HostToWebviewMsg & { bytesPerRow?: number; bytesPerGroup?: number };
+      document.body.classList.toggle('binary', binaryMode);
       size = m.size;
       encoding = m.encoding;
       encodingSetting = m.encodingSetting;
@@ -2107,6 +2218,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       if (binaryMode) {
         // Overwrite-only save keeps the file length, so row count, offsets and
         // the search hits all stay valid — only the bytes under them changed.
+        if (ex.bytesPerGroup !== undefined) bytesPerGroup = parseBytesPerGroup(ex.bytesPerGroup);
         if (ex.bytesPerRow && ex.bytesPerRow > 0) bytesPerRow = ex.bytesPerRow;
         totalRows = totalRowsFor(size, bytesPerRow);
         totalLines = totalRows;
@@ -2156,6 +2268,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     case 'doSearchPrev':
       vscode.postMessage({ type: 'searchPrev', fromOffset: topOffset() });
+      break;
+    case 'probeWebview':
+      vscode.postMessage({
+        type: 'webviewProbe',
+        bodyClass: document.body.className,
+        statusText: statusBar.textContent ?? '',
+        binary: binaryMode,
+      });
       break;
   }
 });

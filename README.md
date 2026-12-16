@@ -11,13 +11,18 @@ and data dumps.
 - **Binary (hex) view** — open any file as fixed-size hex rows (offset column,
   hex bytes, ASCII column) via "Open as Binary (Hex)" in the explorer/editor
   context menu, the editor title bar or the command palette. Columns per row
-  follow `viewbigfile.binary.bytesPerRow` (8/16/32, default 16). Search accepts
-  hex byte strings (`DE AD`, `0xdead`) or plain text; hits highlight per byte.
-  In edit mode, typing hex nibbles (hex zone) or printable characters (ASCII
-  zone) overwrites bytes; `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy the byte string or
-  the decoded content, cut (overwrite `0x00`, length never changes) and paste
-  at the selection. Saving patches the bytes in place and goes through the
-  same backup prompt as the text view.
+  follow `viewbigfile.binary.bytesPerRow` (8/16/32, default 16) and grouping
+  gaps follow `viewbigfile.binary.bytesPerGroup` (1/2/4/8, default 1). The
+  toolbar adds Copy Hex / Copy Text buttons (also commands
+  `viewbigfile.copyHex` / `viewbigfile.copyText`), an Encoding label and an
+  Editing / Read-only mode badge; a bottom status bar shows Size, Encoding,
+  Offset and the selected byte range. Find accepts hex byte strings when the
+  `Hex bytes` box is checked (otherwise text in the current encoding); hits
+  highlight per byte. In edit mode, typing hex nibbles (hex zone) or printable
+  characters (ASCII zone) overwrites bytes; `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy the
+  byte string or the decoded content, cut (overwrite `0x00`, length never
+  changes) and paste at the selection. Saving patches the bytes in place and
+  goes through the same backup prompt as the text view.
 - **Search & replace (text view)** — whole-file streaming search with
   progress, plus single/all replace from the Find dialog; replace-all re-scans
   in rounds and never touches lines you edited by hand.
@@ -111,6 +116,9 @@ silently copying a partial selection.
 - `viewbigfile.binary.bytesPerRow` (default `16`) — bytes per row in the
   binary (hex) view: `8`, `16` or `32`. Changes apply immediately to open
   binary views (the viewport re-anchors on the same byte).
+- `viewbigfile.binary.bytesPerGroup` (default `1`) — bytes per grouping gap in
+  the binary (hex) view: `1`, `2`, `4` or `8` (a wider gap separates groups in
+  the hex column). Changes apply immediately to open binary views.
 - `viewbigfile.saveBackup` (default `ask`) — back the original file up before
   a save: `ask` (three-way dialog), `always` (`<file>.bak`, timestamped when
   one exists) or `never`. A declined or failed backup cancels the save.

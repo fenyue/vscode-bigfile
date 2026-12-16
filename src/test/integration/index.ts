@@ -23,11 +23,13 @@ interface PanelBridge {
     hits: number;
   };
   reqLinesForTest(firstLine: number, count: number): Promise<{ firstLine: number; lines: string[]; totals: number[]; offsets: number[] }>;
-  searchForTest(needle: string, caseSensitive: boolean): Promise<{ offset: number; length: number }[]>;
+  searchForTest(needle: string, caseSensitive: boolean, hexMode?: boolean): Promise<{ offset: number; length: number }[]>;
   enableEditForTest(): void;
   editLineForTest(line: number, text: string): Promise<void>;
   saveForTest(): Promise<{ ok: boolean; error?: string }>;
   webviewHtmlHasNonce(): boolean;
+  webviewHtmlForTest(): string;
+  panelTitleForTest(): string;
   setEncodingForTest(setting: string): void;
   getEncodingSetting(): string;
   getLanguage(): string;
@@ -37,6 +39,8 @@ interface PanelBridge {
   // binary (hex) mode surface (T5b)
   isBinaryMode(): boolean;
   bytesPerRowForTest(): number;
+  bytesPerGroupForTest(): number;
+  probeWebviewForTest(timeoutMs?: number): Promise<{ bodyClass: string; statusText: string; binary: boolean }>;
   getRowsForTest(firstRow: number, count: number): Promise<{
     firstRow: number;
     rows: { offset: number; bytes: number[]; edited: number[]; text: string[] }[];
@@ -87,6 +91,8 @@ export async function run(): Promise<void> {
   // setting is restored even when an assert fails mid-suite.
   const cfg = vscode.workspace.getConfiguration('viewbigfile');
   const prevSaveBackup = cfg.inspect<string>('saveBackup')?.globalValue;
+  const prevBpr = cfg.inspect<number>('binary.bytesPerRow')?.globalValue;
+  const prevBpg = cfg.inspect<number>('binary.bytesPerGroup')?.globalValue;
   await cfg.update('saveBackup', 'never', vscode.ConfigurationTarget.Global);
   // Body keeps its indentation: the whole suite runs inside this guard.
   try {
@@ -248,10 +254,25 @@ export async function run(): Promise<void> {
     await bp.getReady();
     assert.equal(bp.isBinaryMode(), true, 'openAsBinary panel must be in binary mode');
     assert.equal(bp.bytesPerRowForTest(), 16, 'default bytesPerRow is 16');
+    assert.equal(bp.bytesPerGroupForTest(), 1, 'default bytesPerGroup is 1 (hexfile default)');
+    assert.equal(bp.panelTitleForTest(), 'HEX — bin-fix.dat', 'binary panel title carries the HEX prefix');
+    const bHtml = bp.webviewHtmlForTest();
+    assert.ok(bHtml.includes('<div id="status"></div>'), 'binary HTML carries the #status bottom bar');
+    assert.ok(bHtml.includes('body.binary #status'), 'status visibility is scoped to body.binary');
     const st9 = bp.getState();
     assert.equal(st9.size, binBytes.length);
     assert.equal(st9.totalLines, Math.ceil(binBytes.length / 16), 'binary totalLines = hex row count');
     assert.equal(st9.scanDone, true, 'binary mode has no line scan to wait for');
+
+    // real webview DOM: body carries .binary (fixing the dead CSS) and the
+    // bottom status bar renders Size/Encoding/Offset (T8a)
+    const probe = await bp.probeWebviewForTest();
+    assert.equal(probe.binary, true, 'webview reports binary mode');
+    assert.ok(probe.bodyClass.split(/\s+/).includes('binary'), `body class must include binary (got "${probe.bodyClass}")`);
+    assert.match(probe.statusText, /Offset|偏移/, `status bar must carry Offset (got "${probe.statusText}")`);
+    assert.match(probe.statusText, /0x0/, `empty selection offset shows cursor 0x0 (got "${probe.statusText}")`);
+    assert.match(probe.statusText, /Size|大小/);
+    assert.match(probe.statusText, /Encoding|编码/);
 
     const rows = await bp.getRowsForTest(0, 2);
     assert.equal(rows.rows.length, 2, 'two rows served');
@@ -269,6 +290,44 @@ export async function run(): Promise<void> {
     const txt = await bp.copyTextForTest();
     assert.equal(txt, 'hello binary world', `copyText must decode the selection (got ${JSON.stringify(txt)})`);
 
+    // copyHex / copyText commands hit the active binary panel (T8a)
+    bp.setSelectionForTest(0, 3);
+    bp.reveal();
+    await new Promise((r) => setTimeout(r, 200)); // let the active-panel view state land
+    await vscode.commands.executeCommand('viewbigfile.copyHex');
+    let clipHex = '';
+    const clipDeadline = Date.now() + 2000;
+    while (Date.now() < clipDeadline) {
+      clipHex = await vscode.env.clipboard.readText();
+      if (clipHex === 'DE AD BE EF') break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(clipHex, 'DE AD BE EF', 'viewbigfile.copyHex writes the hex byte string to the clipboard');
+    bp.setSelectionForTest(4, 21);
+    await vscode.commands.executeCommand('viewbigfile.copyText');
+    let clipText = '';
+    const clipTextDeadline = Date.now() + 2000;
+    while (Date.now() < clipTextDeadline) {
+      clipText = await vscode.env.clipboard.readText();
+      if (clipText === 'hello binary world') break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(clipText, 'hello binary world', 'viewbigfile.copyText writes decoded text to the clipboard');
+
+    // bytesPerGroup hot-config (T8a): 4 then back to default 1
+    await cfg.update('binary.bytesPerGroup', 4, vscode.ConfigurationTarget.Global);
+    const bpgDeadline = Date.now() + 2000;
+    while (bpgDeadline > Date.now() && bp.bytesPerGroupForTest() !== 4) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(bp.bytesPerGroupForTest(), 4, 'binary.bytesPerGroup hot-config must reach the panel');
+    await cfg.update('binary.bytesPerGroup', 1, vscode.ConfigurationTarget.Global);
+    const bpgBack = Date.now() + 2000;
+    while (bpgBack > Date.now() && bp.bytesPerGroupForTest() !== 1) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(bp.bytesPerGroupForTest(), 1, 'bytesPerGroup restores to 1');
+
     // bytesPerRow setting reaches the open panel (config event → updateConfig)
     await vscode.workspace
       .getConfiguration('viewbigfile')
@@ -282,11 +341,17 @@ export async function run(): Promise<void> {
       .getConfiguration('viewbigfile')
       .update('binary.bytesPerRow', 16, vscode.ConfigurationTarget.Global);
 
-    // hex-string search over readDirect
+    // hex-string search over readDirect (explicit hexMode=true), plus text-mode
+    // (hexMode=false) and strict invalid-hex handling (T8a)
     bp.setSelectionForTest(0, 0);
-    const bhits = await bp.searchForTest('BE EF', true);
+    const bhits = await bp.searchForTest('BE EF', true, true);
     assert.equal(bhits.length, 1, 'hex needle search must find exactly one hit');
     assert.equal(bhits[0].offset, 2, 'hit offset must be the exact byte position');
+    const thits = await bp.searchForTest('hello', true, false);
+    assert.equal(thits.length, 1, 'unchecked hexMode searches text bytes');
+    assert.equal(thits[0].offset, 4, 'text needle lands at the ascii run');
+    const badHex = await bp.searchForTest('ZZ', true, true);
+    assert.equal(badHex.length, 0, 'hexMode=true must reject invalid hex instead of falling back to text');
 
     // byte edit → dirty → in-place save → disk patched, neighbours untouched
     bp.enableEditForTest();
@@ -309,6 +374,12 @@ export async function run(): Promise<void> {
     await vscode.workspace
       .getConfiguration('viewbigfile')
       .update('saveBackup', prevSaveBackup, vscode.ConfigurationTarget.Global);
+    await vscode.workspace
+      .getConfiguration('viewbigfile')
+      .update('binary.bytesPerRow', prevBpr, vscode.ConfigurationTarget.Global);
+    await vscode.workspace
+      .getConfiguration('viewbigfile')
+      .update('binary.bytesPerGroup', prevBpg, vscode.ConfigurationTarget.Global);
   }
 
   console.log(`INTEGRATION PASS: viewbigfile @${vscode.env.language}`);

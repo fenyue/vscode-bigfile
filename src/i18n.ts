@@ -69,6 +69,17 @@ export interface BigFileStrings extends WebviewStrings {
   binarySearchUnsupported(enc: string): string;
   /** Clipboard content cannot be encoded with the panel encoding (paste). */
   pasteUnsupportedFmt(enc: string): string;
+  // T8a binary UI parity with hexfile
+  readonly copyHex: string;
+  readonly copyText: string;
+  readonly size: string;
+  readonly offset: string;
+  readonly selection: string;
+  readonly bytes: string;
+  readonly hexBytes: string;
+  readonly gotoOffsetPlaceholder: string;
+  binaryTitle(fileName: string): string;
+  invalidHex(input: string): string;
 }
 
 const en: BigFileStrings = {
@@ -150,6 +161,16 @@ const en: BigFileStrings = {
   selectionTooLargeFmt: (max) => `Selection exceeds the ${max}-byte copy/cut cap — shrink it and retry`,
   binarySearchUnsupported: (enc) => `This needle cannot be encoded as ${enc}`,
   pasteUnsupportedFmt: (enc) => `The clipboard content cannot be encoded as ${enc}`,
+  copyHex: 'Copy Hex',
+  copyText: 'Copy Text',
+  size: 'Size',
+  offset: 'Offset',
+  selection: 'Sel',
+  bytes: 'bytes',
+  hexBytes: 'Hex bytes',
+  gotoOffsetPlaceholder: '0x20 / 32 / 1KB',
+  binaryTitle: (fileName) => `HEX — ${fileName}`,
+  invalidHex: (input) => `Invalid hex byte string: "${input}"`,
 };
 
 const zh: BigFileStrings = {
@@ -231,6 +252,16 @@ const zh: BigFileStrings = {
   selectionTooLargeFmt: (max) => `选区超过复制/剪切上限（${max} 字节），请缩小选区后重试`,
   binarySearchUnsupported: (enc) => `当前编码（${enc}）无法表示该搜索内容`,
   pasteUnsupportedFmt: (enc) => `剪贴板内容无法以当前编码（${enc}）编码`,
+  copyHex: '复制十六进制',
+  copyText: '复制文本',
+  size: '大小',
+  offset: '偏移',
+  selection: '选区',
+  bytes: '字节',
+  hexBytes: '十六进制字节',
+  gotoOffsetPlaceholder: '0x20 / 32 / 1KB',
+  binaryTitle: (fileName) => `HEX — ${fileName}`,
+  invalidHex: (input) => `无效的十六进制字节串："${input}"`,
 };
 
 export function loadStrings(language: string): BigFileStrings {
@@ -257,6 +288,14 @@ export function webviewStrings(
   readonly pasteEmpty: string;
   readonly selectAllWarnBinary: string;
   readonly rowsFmt: string;
+  readonly copyHex: string;
+  readonly copyText: string;
+  readonly size: string;
+  readonly offset: string;
+  readonly selection: string;
+  readonly bytes: string;
+  readonly hexBytes: string;
+  readonly gotoOffsetPlaceholder: string;
 } {
   return {
     search: s.search,
@@ -298,5 +337,13 @@ export function webviewStrings(
     pasteEmpty: s.pasteEmpty,
     selectAllWarnBinary: s.selectAllWarnBinary,
     rowsFmt: s.rowsFmt,
+    copyHex: s.copyHex,
+    copyText: s.copyText,
+    size: s.size,
+    offset: s.offset,
+    selection: s.selection,
+    bytes: s.bytes,
+    hexBytes: s.hexBytes,
+    gotoOffsetPlaceholder: s.gotoOffsetPlaceholder,
   };
 }

@@ -54,6 +54,26 @@ export interface GotoOffsetRequestMsg {
   offset: number;
 }
 
+/** T8a: explicit mode flag the binary webview attaches to the shared text
+ * `search` message (protocol.ts's SearchMsg stays frozen for text mode).
+ * true = parse the needle strictly as hex bytes; false = encode as text. */
+export interface BinarySearchExtras {
+  hexMode: boolean;
+}
+
+/** Integration-test probe: host asks the webview for its live DOM state
+ * (body mode class + status bar text). Never sent in normal operation. */
+export interface ProbeWebviewMsg {
+  type: 'probeWebview';
+}
+/** Reply to ProbeWebviewMsg — the real VSCode webview reports what it has. */
+export interface WebviewProbeMsg {
+  type: 'webviewProbe';
+  bodyClass: string;
+  statusText: string;
+  binary: boolean;
+}
+
 export type BinaryWebviewToHostMsg =
   | ReqRowsMsg
   | SelectionChangedMsg
@@ -61,7 +81,8 @@ export type BinaryWebviewToHostMsg =
   | { type: 'cutRequest' }
   | { type: 'pasteRequest' }
   | EditByteMsg
-  | GotoOffsetRequestMsg;
+  | GotoOffsetRequestMsg
+  | WebviewProbeMsg;
 
 // ---- host → webview (binary mode) ----
 
@@ -90,7 +111,7 @@ export interface BytesEditedMsg {
   to: number;
 }
 
-export type BinaryHostToWebviewMsg = RowsMsg | SelectionSetMsg | BytesEditedMsg;
+export type BinaryHostToWebviewMsg = RowsMsg | SelectionSetMsg | BytesEditedMsg | ProbeWebviewMsg;
 
 // ---- row math (pure; unit-tested) ----
 
@@ -122,4 +143,20 @@ export function reanchorRow(oldRow: number, oldBpr: number, newBpr: number, tota
 export function offsetWidthFor(size: number): number {
   const hex = size > 0 ? Math.ceil(size).toString(16).length : 1;
   return Math.max(8, hex);
+}
+
+/** Legal bytesPerGroup values (viewbigfile.binary.bytesPerGroup: 1|2|4|8). */
+export type BytesPerGroup = 1 | 2 | 4 | 8;
+
+/** Fail-closed parse of the grouping setting: only the four literals pass,
+ * anything else falls back to 1 (hexfile's default grouping). */
+export function parseBytesPerGroup(v: unknown): BytesPerGroup {
+  return v === 1 || v === 2 || v === 4 || v === 8 ? v : 1;
+}
+
+/** True when column `col` (0-based) closes a group before the row's last
+ * column — the hexfile `.cell.gap` rule (no stray gap after the last byte). */
+export function hasGroupGap(col: number, bytesPerRow: number, bytesPerGroup: number): boolean {
+  if (!(bytesPerGroup > 0) || !(bytesPerRow > 0)) return false;
+  return col % bytesPerGroup === bytesPerGroup - 1 && col < bytesPerRow - 1;
 }

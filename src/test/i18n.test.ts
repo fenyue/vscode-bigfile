@@ -34,3 +34,31 @@ test('webview subset is plain strings only (postMessage-safe)', () => {
     JSON.stringify(sub); // must be serializable
   }
 });
+
+test('en and zh tables expose the same keys and T8a binary labels', () => {
+  const en = loadStrings('en');
+  const zh = loadStrings('zh-cn');
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
+  for (const key of [
+    'size',
+    'offset',
+    'selection',
+    'bytes',
+    'copyHex',
+    'copyText',
+    'hexBytes',
+    'gotoOffsetPlaceholder',
+    'encoding',
+    'editing',
+    'readOnly',
+  ] as const) {
+    assert.equal(typeof en[key], 'string', `en.${key}`);
+    assert.equal(typeof zh[key], 'string', `zh.${key}`);
+    assert.ok(en[key].length > 0 && zh[key].length > 0, key);
+  }
+  assert.match(en.gotoOffsetPlaceholder, /0x20/);
+  assert.equal(en.binaryTitle('x.bin'), 'HEX — x.bin');
+  assert.equal(zh.binaryTitle('x.bin'), 'HEX — x.bin');
+  assert.match(en.invalidHex('ZZ'), /ZZ/);
+  assert.match(zh.invalidHex('ZZ'), /ZZ/);
+});

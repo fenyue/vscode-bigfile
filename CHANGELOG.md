@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 — 2026-12-16
+
+### Added
+
+- **二进制（十六进制）视图界面向 hexfile 对齐（T8a）**：
+  - 视觉：`body.binary` 模式类现在随 init/config/reload 正确切换（修复此前二进制专属 CSS 全部失效的缺陷）；偏移列灰蓝、十六进制列前景色、ASCII 列青色（`--vscode-terminal-ansiCyan`）+ 16px 左间距、单元格 2ch/1ch 居中、分组间距、修改字节红色加粗、搜索命中加描边、光标 focusBorder 描边、二进制行高 20px 兜底，工具栏按钮按 hexfile 次灰底/圆角/`.on` 描边/`.dirty` 主蓝底。
+  - 新增配置 `viewbigfile.binary.bytesPerGroup`（1/2/4/8，默认 1）：十六进制列按组显示额外间距，热切换即时重绘并保持字节锚定。
+  - 工具栏新增「复制十六进制 / 复制文本」按钮与命令 `viewbigfile.copyHex` / `viewbigfile.copyText`、`Encoding` 标签、`Editing` / `Read-only` 模式标签（二进制下隐藏原工具栏 `.status` 摘要，保留编辑提示）。
+  - 新增底部状态栏 `#status`：显示 `Size`（<1KB 追加 bytes）、`Encoding`（auto 追加选项名）、`Offset`（焦点字节，否则光标字节）、`Sel`（选区范围与字节数），随选区/光标/编码/配置/加载更新。
+  - 查找对话框在二进制模式新增 `Hex bytes` 复选框（默认不勾，对齐 hexfile）：勾选时严格按十六进制字节串解析，不勾时按当前编码编码文本；搜索消息附带显式 `hexMode` 标志，文本搜索路径不变。
+  - 跳转到偏移占位符改为示例 `0x20 / 32 / 1KB`；二进制面板标题加 `HEX — ` 前缀。
+
 ## 0.3.1 — 2026-12-16
 
 ### Fixed

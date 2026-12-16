@@ -4,6 +4,8 @@
   "viewbigfile.command.openAsBinary.title": "Big File Viewer: Open as Binary (Hex)",
   "viewbigfile.command.toggleEdit.title": "Big File Viewer: Toggle Edit Mode",
   "viewbigfile.command.save.title": "Big File Viewer: Save Changes",
+  "viewbigfile.command.copyHex.title": "Big File Viewer: Copy Selection as Hex",
+  "viewbigfile.command.copyText.title": "Big File Viewer: Copy Selection as Text",
   "viewbigfile.command.search.title": "Big File Viewer: Search in File",
   "viewbigfile.command.searchNext.title": "Big File Viewer: Next Search Hit",
   "viewbigfile.command.searchPrev.title": "Big File Viewer: Previous Search Hit",
@@ -18,5 +20,6 @@
   "viewbigfile.wordWrap.description": "Wrap long lines instead of showing a horizontal scrollbar. Wrap mode uses a fixed row height derived from the viewport and maxLineDisplayChars, so fewer lines are visible per screen — intended for reading, not scanning.",
   "viewbigfile.wrapLines.description": "Visual lines per wrapped row: 0 = auto (derived from the viewport width and maxLineDisplayChars), 1-100 = fixed cap. Only used when wordWrap is enabled.",
   "viewbigfile.saveBackup.description": "Ask on every save, always create a backup copy (<file>.bak, or <file>.bak-YYYYMMDD-HHmmss when one already exists), or never back up. A declined or failed backup cancels the save.",
-  "viewbigfile.binary.bytesPerRow.description": "Bytes per row in the binary (hex) view: 8, 16 or 32. Each row shows a hex offset, the hex bytes and an ASCII column; changes apply immediately to open binary views."
+  "viewbigfile.binary.bytesPerRow.description": "Bytes per row in the binary (hex) view: 8, 16 or 32. Each row shows a hex offset, the hex bytes and an ASCII column; changes apply immediately to open binary views.",
+  "viewbigfile.binary.bytesPerGroup.description": "Bytes per grouping gap in the binary (hex) view: 1, 2, 4 or 8. A wider gap separates groups in the hex column (default 1 = every byte). Changes apply immediately to open binary views."
 }

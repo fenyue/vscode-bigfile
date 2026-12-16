@@ -7,6 +7,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import { createOrShow, activeViewerPanel, forEachPanel, ViewerConfig } from './viewerPanel.js';
 import { loadStrings } from './i18n.js';
+import { parseBytesPerGroup } from './binaryProtocol.js';
 
 /** Fail-closed saveBackup parsing: anything but 'always'/'never' falls back to 'ask'. */
 function parseSaveBackup(v: unknown): 'ask' | 'always' | 'never' {
@@ -32,6 +33,7 @@ export function activate(context: vscode.ExtensionContext): void {
       wrapLines: Math.max(0, Math.min(100, Math.floor(Number(cfg.get('wrapLines', 0)) || 0))),
       saveBackup: parseSaveBackup(cfg.get('saveBackup', 'ask')),
       binaryBytesPerRow: parseBytesPerRow(cfg.get('binary.bytesPerRow', 16)),
+      binaryBytesPerGroup: parseBytesPerGroup(cfg.get('binary.bytesPerGroup', 1)),
     };
   };
   let config = readConfig();
@@ -58,6 +60,12 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand('viewbigfile.save', () => {
       activeViewerPanel()?.saveFromCommand();
+    }),
+    vscode.commands.registerCommand('viewbigfile.copyHex', () => {
+      activeViewerPanel()?.copyFromCommand('hex');
+    }),
+    vscode.commands.registerCommand('viewbigfile.copyText', () => {
+      activeViewerPanel()?.copyFromCommand('text');
     }),
     vscode.commands.registerCommand('viewbigfile.search', () => {
       activeViewerPanel()?.focusSearch();

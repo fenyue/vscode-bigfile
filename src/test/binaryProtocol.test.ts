@@ -1,6 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { offsetWidthFor, reanchorRow, rowOfByte, totalRowsFor } from '../binaryProtocol.js';
+import {
+  hasGroupGap,
+  offsetWidthFor,
+  parseBytesPerGroup,
+  reanchorRow,
+  rowOfByte,
+  totalRowsFor,
+} from '../binaryProtocol.js';
 
 test('totalRowsFor rounds up and fails closed on degenerate input', () => {
   assert.equal(totalRowsFor(0, 16), 0);
@@ -47,4 +54,32 @@ test('reanchorRow keeps the viewport on the same byte across a bpr hot-switch', 
   assert.equal(reanchorRow(100, 16, 0, 1000), 0);
   assert.equal(reanchorRow(100, 16, 32, 0), 0, 'empty file has no rows');
   assert.equal(reanchorRow(Number.NaN, 16, 32, 1000), 0);
+});
+
+test('parseBytesPerGroup accepts only 1/2/4/8 and fails closed to 1', () => {
+  for (const ok of [1, 2, 4, 8]) assert.equal(parseBytesPerGroup(ok), ok);
+  for (const bad of [0, 3, 5, 16, -1, '4', null, undefined, Number.NaN, {}]) {
+    assert.equal(parseBytesPerGroup(bad), 1, `must fall back to 1 for ${String(bad)}`);
+  }
+});
+
+test('hasGroupGap marks every group tail except the row last column', () => {
+  // Default group 1: a gap after every byte except the last column.
+  for (let c = 0; c < 16; c++) assert.equal(hasGroupGap(c, 16, 1), c < 15);
+  // Group 2 on 8 columns: gaps after columns 1, 3, 5 (not 7).
+  assert.deepEqual(
+    Array.from({ length: 8 }, (_, c) => hasGroupGap(c, 8, 2)),
+    [false, true, false, true, false, true, false, false],
+  );
+  // Group 4 on 16 columns: gaps after 3, 7, 11 (not 15).
+  assert.deepEqual(
+    Array.from({ length: 16 }, (_, c) => hasGroupGap(c, 16, 4)),
+    [false, false, false, true, false, false, false, true, false, false, false, true, false, false, false, false],
+  );
+  // Group 8 on 16 columns: gap only after column 7.
+  assert.equal(hasGroupGap(7, 16, 8), true);
+  assert.equal(hasGroupGap(15, 16, 8), false);
+  // Degenerate group/column inputs never emit a gap.
+  assert.equal(hasGroupGap(3, 16, 0), false);
+  assert.equal(hasGroupGap(3, 0, 2), false);
 });
