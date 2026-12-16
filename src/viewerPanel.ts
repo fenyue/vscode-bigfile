@@ -168,10 +168,10 @@ body { display: flex; flex-direction: column;
 #toolbar { display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 4px; align-items: center;
   padding: 4px 6px; border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35)); }
 #toolbar .grow { flex: 1 1 auto; }
-#toolbar input[type=text] { flex: 0 1 220px; min-width: 90px;
+#toolbar input[type=text] { flex: 0 1 220px; min-width: 90px; font: inherit;
   color: var(--vscode-input-foreground); background: var(--vscode-input-background);
   border: 1px solid var(--vscode-input-border, transparent); outline: none; padding: 2px 4px; }
-#toolbar button { color: var(--vscode-button-foreground, #fff);
+#toolbar button { font: inherit; color: var(--vscode-button-foreground, #fff);
   background: var(--vscode-button-background, #0e639c); border: none; padding: 2px 8px; cursor: pointer; }
 #toolbar button.secondary { color: var(--vscode-button-secondaryForeground, #ccc);
   background: var(--vscode-button-secondaryBackground, #3a3d41); }
@@ -181,19 +181,27 @@ body { display: flex; flex-direction: column;
   background: var(--vscode-button-background, #0e639c);
   color: var(--vscode-button-foreground, #fff); }
 #toolbar .count { min-width: 70px; }
-#toolbar select { color: var(--vscode-dropdown-foreground, inherit);
+#toolbar select { font: inherit; color: var(--vscode-dropdown-foreground, inherit);
   background: var(--vscode-dropdown-background, #3c3c3c);
   border: 1px solid var(--vscode-dropdown-border, rgba(128,128,128,.35));
   padding: 2px 4px; }
-#toolbar .status { color: var(--vscode-descriptionForeground, #888); font-size: 11px;
+#toolbar .status { color: var(--vscode-foreground); opacity: 1;
+  font-size: max(12px, var(--vscode-editor-font-size, 13px));
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 60ch; }
 /* Zoom changes the row font through body.style.fontSize; the chrome keeps the
-   theme font so the toolbar/dialogs never grow with the viewer text. */
-#toolbar, .dialog, .toast { font-size: var(--vscode-editor-font-size, 13px); }
-#scroller { flex: 1 1 auto; position: relative; overflow: auto; outline: none; }
-#status { display: none; flex: 0 0 auto; padding: 2px 8px; font-size: 11px; opacity: 0.75;
+   theme font (floored at 13px) so toolbar/dialogs never shrink with the viewer text. */
+#toolbar, .dialog, .toast { font-size: max(13px, var(--vscode-editor-font-size, 13px)); }
+#scroller { flex: 1 1 auto; min-height: 0; position: relative; overflow: auto; outline: none; }
+#status { display: none; flex: 0 0 auto; padding: 2px 8px; color: var(--vscode-foreground); opacity: 1;
+  font-size: max(12px, var(--vscode-editor-font-size, 13px));
   white-space: pre; overflow: hidden; text-overflow: ellipsis;
   border-top: 1px solid var(--vscode-panel-border, #333); }
+/* Field-level status colors: labels muted, values foreground, offset/selection accents. */
+#toolbar .status .k, #status .k { color: var(--vscode-descriptionForeground, #888); }
+#toolbar .status .v, #status .v { color: var(--vscode-foreground); }
+#toolbar .status .off, #status .off { color: var(--vscode-symbolIcon-numberForeground, #b5cea8); }
+#toolbar .status .sel, #status .sel { color: var(--vscode-editorInfo-foreground, #3794ff); }
+#toolbar .status .dirty, #status .dirty { color: var(--vscode-editorWarning-foreground, #cca700); }
 /* A scroll container needs focus for arrow/PageUp/PageDown; :focus-visible only,
    so a plain mouse click does not leave a permanent border. */
 #scroller:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: -1px; }
@@ -273,10 +281,10 @@ body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
   border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35)); }
 .dialog .dlg-title { flex: 1 1 auto; font-weight: 600; }
 .dialog .dlg-body { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px; }
-.dialog input[type=text] { flex: 1 1 220px; min-width: 120px;
+.dialog input[type=text] { flex: 1 1 220px; min-width: 120px; font: inherit;
   color: var(--vscode-input-foreground); background: var(--vscode-input-background);
   border: 1px solid var(--vscode-input-border, transparent); outline: none; padding: 3px 5px; }
-.dialog button { color: var(--vscode-button-foreground, #fff);
+.dialog button { font: inherit; color: var(--vscode-button-foreground, #fff);
   background: var(--vscode-button-background, #0e639c); border: none; padding: 3px 9px; cursor: pointer; }
 .dialog button.secondary { color: var(--vscode-button-secondaryForeground, #ccc);
   background: var(--vscode-button-secondaryBackground, #3a3d41); }
@@ -285,8 +293,10 @@ body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
 .dialog .close { margin-left: auto; } /* keep Close pinned to the right edge */
 /* replace row: own full-width line under the search row (flex-basis 100%) */
 .dialog .dlg-replace { display: flex; flex: 1 1 100%; gap: 6px; align-items: center; }
-.dialog .count { min-width: 70px; white-space: nowrap; flex: none; color: var(--vscode-descriptionForeground, #888); font-size: 11px; }
-.dialog .chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; white-space: nowrap; }
+.dialog .count { min-width: 70px; white-space: nowrap; flex: none; color: var(--vscode-editorInfo-foreground, #3794ff);
+  font-size: max(12px, var(--vscode-editor-font-size, 13px)); }
+.dialog .chk { display: inline-flex; align-items: center; gap: 4px;
+  font-size: max(12px, var(--vscode-editor-font-size, 13px)); white-space: nowrap; }
 /* centered toasts (drag a toast to move it; it disappears after 3 s) */
 #toastLayer { position: fixed; inset: 0; display: flex; flex-direction: column; gap: 8px;
   align-items: center; justify-content: center; pointer-events: none; z-index: 30; }
@@ -302,15 +312,19 @@ body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
    so the text-mode selectors above stay untouched. The mode class is toggled
    by the webview from init/config messages. */
 body.binary { font-family: var(--vscode-editor-font-family, Consolas, monospace); }
-body.binary #toolbar button { font-size: 11px; padding: 2px 8px; border: none; cursor: pointer;
+body.binary #toolbar button { font: inherit; padding: 2px 8px; border: none; cursor: pointer;
   border-radius: 2px;
   background: var(--vscode-button-secondaryBackground, #3a3d41);
   color: var(--vscode-button-secondaryForeground, #ccc); }
 body.binary #toolbar button.on { outline: 1px solid var(--vscode-focusBorder, #007fd4); font-weight: 600; }
 body.binary #toolbar button.dirty { background: var(--vscode-button-background, #0e639c);
   color: var(--vscode-button-foreground, #fff); font-weight: 600; outline: none; }
-body.binary #toolbar .mode, body.binary #toolbar .enc-label { font-size: 11px; opacity: 0.8; margin-left: 6px; }
-body.binary #toolbar select { font-size: 11px; padding: 1px 2px; border-radius: 2px;
+body.binary #toolbar .mode, body.binary #toolbar .enc-label {
+  font-size: max(12px, var(--vscode-editor-font-size, 13px)); opacity: 1; margin-left: 6px; }
+body.binary #toolbar .enc-label { color: var(--vscode-descriptionForeground, #888); }
+body.binary #toolbar .mode { color: var(--vscode-foreground); }
+body.binary #toolbar .mode.dirty { color: var(--vscode-editorWarning-foreground, #cca700); }
+body.binary #toolbar select { font: inherit; padding: 1px 2px; border-radius: 2px;
   background: var(--vscode-dropdown-background, #3c3c3c);
   color: var(--vscode-dropdown-foreground, #ccc);
   border: 1px solid var(--vscode-dropdown-border, #555); }

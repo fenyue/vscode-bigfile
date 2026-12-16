@@ -16,8 +16,9 @@ and data dumps.
   default 1 — a wider gap separates groups in the hex column). The toolbar
   adds Copy Hex / Copy Text buttons (also commands
   `viewbigfile.copyHex` / `viewbigfile.copyText`), an Encoding label and an
-  Editing / Read-only mode badge; a bottom status bar shows Size, Encoding,
-  Offset and the selected byte range. Find accepts hex byte strings when the
+  Editing / Unsaved mode badge (no read-only badge is shown); a bottom status
+  bar shows Size, Encoding, the current row (`Row r/n`), Offset (hex and
+  decimal) and the selected byte range. Find accepts hex byte strings when the
   `Hex bytes` box is checked (otherwise text in the current encoding); hits
   highlight per byte. In edit mode, typing hex nibbles (hex zone) or printable
   characters (ASCII zone) overwrites bytes; `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy the
@@ -57,10 +58,16 @@ and data dumps.
   below stays fully interactive while the dialog is open. Transient messages
   appear in a centered, draggable toast.
 - **Horizontal scrolling** — long lines get a real horizontal scrollbar; line
-  numbers stay pinned to the left while you scroll sideways.
+  numbers stay pinned to the left while you scroll sideways. Toolbar, dialog
+  and status-bar text follows the editor font size (with readable floors) and
+  uses field-level colors: muted labels, foreground values, green-ish offsets,
+  blue selections/search hits and amber unsaved state.
 - **Word wrap (default on)** — toolbar **Wrap** toggle or
   `viewbigfile.wordWrap`; turn it off to switch to the horizontal scrollbar.
-  Files up to **10,000 lines and 256 KB** render every line at its natural
+  Toggling wrap relayouts immediately and re-anchors on the current top line,
+  so Go to Line and scrolling reach any line afterwards. Zoom keeps the
+  horizontal scroll position (the content width never collapses to the
+  currently visible short rows). Files up to **10,000 lines and 256 KB** render every line at its natural
   height (each long line wraps, short lines stay compact — no blank gaps) and
   ignore `wrapLines`. Anything over either limit stays virtualized: rows get
   per-line wrap heights (`wrapLines` = `0`), or a fixed visual-line height

@@ -51,6 +51,7 @@ test('en and zh tables expose the same keys and T8a binary labels', () => {
     'encoding',
     'editing',
     'readOnly',
+    'row',
   ] as const) {
     assert.equal(typeof en[key], 'string', `en.${key}`);
     assert.equal(typeof zh[key], 'string', `zh.${key}`);

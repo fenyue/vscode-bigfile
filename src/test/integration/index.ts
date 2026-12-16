@@ -42,6 +42,12 @@ interface PanelBridge {
   bytesPerGroupForTest(): number;
   /** Scroll the binary grid to a byte offset through the real goto path. */
   gotoOffsetForTest(offset: number): void;
+  /** Toolbar word-wrap toggle (session-only). */
+  setWordWrap(enabled: boolean): void;
+  /** 0-based line jump via the live webview. */
+  gotoLine(line: number): void;
+  /** Zoom surface: 1 = in, -1 = out, 0 = reset to the theme baseline. */
+  zoomBy(dir: 1 | -1 | 0): void;
   probeWebviewForTest(timeoutMs?: number, setScrollLeft?: number): Promise<{
     bodyClass: string;
     statusText: string;
@@ -51,8 +57,14 @@ interface PanelBridge {
     rowContentWidth: number;
     scrollWidth: number;
     clientWidth: number;
+    clientHeight: number;
     scrollTop: number;
     scrollLeft: number;
+    firstLine: number;
+    firstRowTop: number;
+    scrollerTop: number;
+    rowHeight: number;
+    toolbarText: string;
     lastReqRowsFirstRow: number;
     lastReqRowsCount: number;
     reqRowsSent: number;
@@ -88,6 +100,47 @@ function rm(f: string): void {
   } catch (e) {
     console.log(`INTEGRATION WARNING: cleanup failed for ${f}: ${String(e)}`);
   }
+}
+
+type WebviewProbeResult = Awaited<ReturnType<PanelBridge['probeWebviewForTest']>>;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Poll the live webview probe until `ok` holds (one command is issued by the
+ * caller; this loop only re-queries the probe, never re-sends the action). */
+async function waitProbe(
+  panel: PanelBridge,
+  ok: (p: WebviewProbeResult) => boolean,
+  what: string,
+  timeoutMs = 4000,
+): Promise<WebviewProbeResult> {
+  const deadline = Date.now() + timeoutMs;
+  let p = await panel.probeWebviewForTest();
+  while (!ok(p) && Date.now() < deadline) {
+    await sleep(50);
+    p = await panel.probeWebviewForTest();
+  }
+  assert.ok(
+    ok(p),
+    `${what} — probe bodyClass="${p.bodyClass}" scrollTop=${p.scrollTop} scrollLeft=${p.scrollLeft} ` +
+      `firstLine=${p.firstLine} firstRowTop=${p.firstRowTop} scrollerTop=${p.scrollerTop} ` +
+      `rowHeight=${p.rowHeight} scrollWidth=${p.scrollWidth} clientWidth=${p.clientWidth} toolbar="${p.toolbarText}"`,
+  );
+  return p;
+}
+
+/** Wait for the background line scan to settle at a known line count. */
+async function waitScanDone(panel: PanelBridge, totalLines: number, timeoutMs = 8000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const st = panel.getState();
+    if (st.scanDone && st.totalLines === totalLines) return;
+    await sleep(50);
+  }
+  const st = panel.getState();
+  assert.fail(`line scan must finish at ${totalLines} lines (scanDone=${st.scanDone}, totalLines=${st.totalLines})`);
 }
 
 async function openPanel(file: string): Promise<PanelBridge> {
@@ -269,6 +322,142 @@ export async function run(): Promise<void> {
     rm(f1);
   }
 
+  // 8b. T10a nowrap wrap-toggle + compressed grid + horizontal zoom preservation
+  // (a) small fullwrap file: unchecking wrap rewrites the spacer so gotoLine works.
+  const smallNowrapLines =
+    Array.from({ length: 400 }, (_, i) => `small-${i}-${'x'.repeat(30)}`).join('\n') + '\n';
+  const fSmallNowrap = makeFile('nowrap-small.log', smallNowrapLines);
+  try {
+    const p = await openPanel(fSmallNowrap);
+    await waitScanDone(p, 400);
+    p.setWordWrap(true);
+    await waitProbe(
+      p,
+      (q) => q.bodyClass.split(/\s+/).includes('fullwrap') && q.rowHeight > 0,
+      'nowrap-large: small file enters fullwrap',
+    );
+    p.gotoLine(300);
+    await waitProbe(p, (q) => Math.abs(q.firstLine - 300) <= 1, 'nowrap-large: gotoLine(300) under wrap');
+    p.setWordWrap(false);
+    await waitProbe(
+      p,
+      (q) =>
+        !q.bodyClass.split(/\s+/).includes('fullwrap') &&
+        !q.bodyClass.split(/\s+/).includes('wrap') &&
+        q.rowHeight > 0,
+      'nowrap-large: unchecking wrap leaves fullwrap',
+    );
+    p.gotoLine(200);
+    const hit = await waitProbe(
+      p,
+      (q) => Math.abs(q.firstLine - 200) <= 1 && q.scrollTop > 100 * q.rowHeight,
+      'nowrap-large: gotoLine(200) reachable after wrap=false',
+    );
+    const topGap = Math.abs(hit.firstRowTop - hit.scrollerTop);
+    assert.ok(
+      topGap <= hit.rowHeight + 1,
+      `nowrap-large: first visible row must sit at the viewport top (gap=${topGap}, rowH=${hit.rowHeight})`,
+    );
+    assert.ok(
+      hit.scrollTop >= 150 * hit.rowHeight,
+      `nowrap-large: gotoLine(200) must scroll past one screen (scrollTop=${hit.scrollTop}, rowH=${hit.rowHeight})`,
+    );
+    assert.doesNotMatch(hit.toolbarText, /Read-only|只读/, 'nowrap-large: non-edit toolbar must not show Read-only');
+    p.dispose();
+    await sleep(200);
+  } finally {
+    rm(fSmallNowrap);
+  }
+
+  // (b) 100k-line file, wrap=false: compressed virtual grid keeps the top row
+  // at the viewport top (render block translateY matches the scroll mapping).
+  const bigNowrapLines =
+    Array.from({ length: 100000 }, (_, i) => `${String(i).padStart(5, '0')} abcdefghij`).join('\n') + '\n';
+  const fBigNowrap = makeFile('nowrap-large-100k.log', bigNowrapLines);
+  try {
+    const p = await openPanel(fBigNowrap);
+    await waitScanDone(p, 100000);
+    p.setWordWrap(false);
+    await waitProbe(
+      p,
+      (q) => !q.bodyClass.split(/\s+/).includes('wrap') && !q.bodyClass.split(/\s+/).includes('fullwrap'),
+      'nowrap-large: 100k file leaves wrap',
+    );
+    for (const target of [50000, 90000, 99999]) {
+      p.gotoLine(target);
+      const q = await waitProbe(p, (r) => Math.abs(r.firstLine - target) <= 1, `nowrap-large: gotoLine(${target})`);
+      const gap = Math.abs(q.firstRowTop - q.scrollerTop);
+      assert.ok(
+        gap <= q.rowHeight + 1,
+        `nowrap-large: line ${target} top row must stay at viewport top (gap=${gap}, rowH=${q.rowHeight}, scrollTop=${q.scrollTop})`,
+      );
+      assert.ok(q.scrollTop > 0, `nowrap-large: line ${target} must scroll (scrollTop=${q.scrollTop})`);
+    }
+    console.log(
+      'nowrap-large PASS: 100k nowrap first-row top within one row height at 50%/90%/100%, wrap toggle + scrollLeft preserved',
+    );
+    p.dispose();
+    await sleep(200);
+  } finally {
+    rm(fBigNowrap);
+  }
+
+  // (c) long-line file: scrollLeft=300 survives zoomIn without collapsing width.
+  const longNowrapLines =
+    ['A'.repeat(1200), ...Array.from({ length: 199 }, (_, i) => `row-${i}-${'z'.repeat(20)}`)].join('\n') + '\n';
+  const fLongNowrap = makeFile('nowrap-long.log', longNowrapLines);
+  try {
+    const p = await openPanel(fLongNowrap);
+    await waitScanDone(p, 200);
+    p.setWordWrap(false);
+    await waitProbe(
+      p,
+      (q) =>
+        !q.bodyClass.split(/\s+/).includes('wrap') &&
+        !q.bodyClass.split(/\s+/).includes('fullwrap') &&
+        q.scrollWidth > q.clientWidth + 100,
+      'nowrap-large: long-line file nowrap overflows horizontally',
+    );
+    p.gotoLine(120);
+    await waitProbe(p, (q) => Math.abs(q.firstLine - 120) <= 1, 'nowrap-large: gotoLine(120) on long-line file');
+    const beforeZoom = await p.probeWebviewForTest(3000, 300);
+    assert.ok(
+      beforeZoom.scrollLeft >= 290 && beforeZoom.scrollLeft <= 301,
+      `nowrap-large: probe must set scrollLeft≈300 (got ${beforeZoom.scrollLeft})`,
+    );
+    p.zoomBy(1);
+    const afterZoom = await waitProbe(
+      p,
+      (q) => q.rowHeight > beforeZoom.rowHeight,
+      'nowrap-large: zoomIn applies a larger row height',
+    );
+    const newMaxLeft = Math.max(0, afterZoom.scrollWidth - afterZoom.clientWidth);
+    assert.ok(afterZoom.scrollLeft > 0, `nowrap-large: scrollLeft must survive zoomIn (got ${afterZoom.scrollLeft})`);
+    assert.ok(
+      afterZoom.scrollLeft <= newMaxLeft,
+      `nowrap-large: scrollLeft must stay within the range (left=${afterZoom.scrollLeft}, max=${newMaxLeft})`,
+    );
+    assert.ok(
+      afterZoom.scrollWidth > afterZoom.clientWidth + 100,
+      `nowrap-large: content width must not collapse on zoom (scroll=${afterZoom.scrollWidth}, client=${afterZoom.clientWidth})`,
+    );
+    // Wait for the webview's persisted size round trip before resetting so the
+    // zoomIn message cannot land after zoomReset and re-apply a stale size.
+    const fontDeadline = Date.now() + 2000;
+    while (Date.now() < fontDeadline && p.getFontSizeForTest() === 0) await sleep(50);
+    assert.ok(p.getFontSizeForTest() > 0, 'nowrap-large: zoomIn must persist the host font size');
+    p.zoomBy(0);
+    await waitProbe(
+      p,
+      (q) => Math.abs(q.rowHeight - beforeZoom.rowHeight) <= 1,
+      'nowrap-large: zoomReset restores the row height',
+    );
+    p.dispose();
+    await sleep(200);
+  } finally {
+    rm(fLongNowrap);
+  }
+
   // 9. binary (hex) mode (T5b): openAsBinary → rows → copyHex/copyText →
   //    bytesPerRow config → hex search → byte edit → in-place save
   const binBytes = Buffer.concat([
@@ -313,6 +502,9 @@ export async function run(): Promise<void> {
     assert.match(probe.statusText, /0x0/, `empty selection offset shows cursor 0x0 (got "${probe.statusText}")`);
     assert.match(probe.statusText, /Size|大小/);
     assert.match(probe.statusText, /Encoding|编码/);
+    assert.match(probe.statusText, /Row|行/, `status bar must carry Row r/n (got "${probe.statusText}")`);
+    assert.match(probe.statusText, /0x0 \(0\)/, `offset must include decimal bytes (got "${probe.statusText}")`);
+    assert.doesNotMatch(probe.toolbarText, /Read-only|只读/, 'binary non-edit toolbar must not show Read-only');
     let initialProbe = probe;
     const initialWidthDeadline = Date.now() + 2000;
     while (initialWidthDeadline > Date.now() && initialProbe.rowContentWidth <= 0) {

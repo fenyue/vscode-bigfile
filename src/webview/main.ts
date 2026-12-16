@@ -26,6 +26,8 @@ import {
   wrapLineToScroll,
   wrapScrollToLine,
   wrapSpacerHeight,
+  wrapStateChanged,
+  wrapStateOf,
 } from './scrollMath.js';
 import { formatFileSize } from './sizeFormat.js';
 import { formatOffset, parseOffsetInput } from '../hexFormat.js';
@@ -60,7 +62,8 @@ import type {
   RowRun,
   WebviewProbeMsg,
 } from '../binaryProtocol.js';
-import { formatBinaryStatus } from './statusText.js';
+import { formatBinaryStatusSegments } from './statusText.js';
+import type { BinaryStatusSegment } from './statusText.js';
 import type {
   WebviewStrings,
   HostToWebviewMsg,
@@ -98,6 +101,7 @@ type WebviewStringsEx = WebviewStrings & {
   offset: string;
   selection: string;
   bytes: string;
+  row: string;
   hexBytes: string;
   gotoOffsetPlaceholder: string;
   copyContent: string;
@@ -182,6 +186,7 @@ let STR: WebviewStringsEx = {
   offset: 'Offset',
   selection: 'Sel',
   bytes: 'bytes',
+  row: 'Row',
   hexBytes: 'Hex bytes',
   gotoOffsetPlaceholder: '0x20 / 32 / 1KB',
   copyContent: 'Copy content',
@@ -201,7 +206,11 @@ let userFontPx = 0;
 let unitRowH = ROW_H;
 let wordWrap = false;
 let wrapLines = 0; // 0 = auto (derived from viewport + maxChars)
-let contentWidth = 0; // horizontal scroll width (non-wrap mode)
+let contentWidth = 0; // historical max horizontal content width (text mode)
+/** Width currently written to #spacer/#rows (0 = 100%/unapplied). */
+let contentWidthApplied = 0;
+/** Horizontal position captured by resetContentWidth, restored after layout. */
+let pendingScrollLeft: number | null = null;
 let maxChars = 2000;
 // ---- per-line wrap layout (wordWrap + auto wrapLines, virtual branch) ----
 /** Byte offset of each tracked line start, -1 = unknown; fed by `lines` batches. */
@@ -1048,30 +1057,51 @@ function applyFontSize(size: number, anchor?: FontAnchor): void {
   applyRowMetrics();
   resetContentWidth();
   relayout();
+  const rowScale = prevUnit > 0 ? unitRowH / prevUnit : 1;
   if (fullWrap) {
-    scroller.scrollTop = Math.round(prevTop * (prevUnit > 0 ? unitRowH / prevUnit : 1));
+    restoreContentLeft();
+    scroller.scrollTop = Math.round(prevTop * rowScale);
   } else if (anchor) {
-    scroller.scrollTop = Math.max(0, scrollToY(anchor.line) + anchor.offset - anchor.cursorY);
+    // The anchored offset was measured at the old unit row height; scale it
+    // with the new row height so the same point inside the line stays under
+    // the pointer.
+    scroller.scrollTop = Math.max(0, scrollToY(anchor.line) + anchor.offset * rowScale - anchor.cursorY);
   } else {
     scroller.scrollTop = scrollToY(top);
   }
   render();
 }
 
+/** Reset the applied horizontal width for a fresh layout. The saved scrollLeft
+ * is kept (pendingScrollLeft) and clamped/restored once the new width lands;
+ * contentWidth itself is the historical maximum so a zoom/resize that only
+ * measures currently rendered short rows cannot collapse the scroll range. */
 function resetContentWidth(): void {
-  contentWidth = 0;
+  if (pendingScrollLeft === null) pendingScrollLeft = scroller.scrollLeft;
   binaryWidthDirty = true;
+  contentWidthApplied = 0;
   spacer.style.right = '0';
   spacer.style.width = '100%';
   rowsEl.style.right = '0';
   rowsEl.style.width = '100%';
-  scroller.scrollLeft = 0;
 }
 
-/** Grow (never shrink) the horizontal scroll range to the widest rendered line. */
+/** Restore the horizontal position saved by resetContentWidth, clamped to the
+ * now-laid-out scroll range. No-op when no reset is pending. */
+function restoreContentLeft(): void {
+  if (pendingScrollLeft === null) return;
+  const saved = pendingScrollLeft;
+  pendingScrollLeft = null;
+  const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+  scroller.scrollLeft = Math.min(saved, maxLeft);
+}
+
+/** Grow (never shrink) the horizontal scroll range to the widest rendered
+ * line, keeping historical maximum width across layouts. */
 function applyContentWidth(): void {
   if (wordWrap) {
     resetContentWidth();
+    restoreContentLeft();
     return;
   }
   let measured = 0;
@@ -1083,13 +1113,15 @@ function applyContentWidth(): void {
     measured = Math.max(measured, r.ln.offsetWidth + r.ct.scrollWidth + pad);
   }
   const target = Math.max(scroller.clientWidth, measured);
-  if (target > contentWidth) {
-    contentWidth = target;
+  if (target > contentWidth) contentWidth = target;
+  if (contentWidth > 0 && contentWidthApplied !== contentWidth) {
+    contentWidthApplied = contentWidth;
     spacer.style.right = 'auto';
     spacer.style.width = `${contentWidth}px`;
     rowsEl.style.right = 'auto';
     rowsEl.style.width = `${contentWidth}px`;
   }
+  restoreContentLeft();
 }
 
 /**
@@ -1112,9 +1144,10 @@ function applyBinaryContentWidth(): void {
   if (!sample) return; // placeholders only so far — measure once rows land
   binaryWidthDirty = false;
   // A config hot-switch (bytesPerGroup/bytesPerRow) must keep the user's
-  // horizontal position; resize/zoom intentionally reset it earlier through
-  // resetContentWidth() (savedLeft is already 0 on those paths).
-  const savedLeft = scroller.scrollLeft;
+  // horizontal position; zoom/font changes flow through resetContentWidth,
+  // which parks the saved scrollLeft in pendingScrollLeft for us to restore.
+  const savedLeft = pendingScrollLeft ?? scroller.scrollLeft;
+  pendingScrollLeft = null;
   // Measure against a viewport-width grid so an old wider layout cannot leak
   // into scrollWidth (bytesPerRow 32→16 must shrink the scroll range too).
   // Narrowing the scroller here clamps scrollLeft to 0, so restore it below
@@ -1127,6 +1160,7 @@ function applyBinaryContentWidth(): void {
   const measured = sample.ln.offsetWidth + sample.ct.scrollWidth + pad;
   const target = Math.max(scroller.clientWidth, measured);
   contentWidth = target;
+  contentWidthApplied = target > scroller.clientWidth ? target : 0;
   if (target > scroller.clientWidth) {
     spacer.style.right = 'auto';
     spacer.style.width = `${contentWidth}px`;
@@ -1376,6 +1410,7 @@ function render(): void {
     for (const [, r] of rowEls) r.root.remove();
     rowEls.clear();
     resetContentWidth();
+    restoreContentLeft();
     updateStatus(); // keep the bottom bar truthful even for an empty view
     return;
   }
@@ -1401,8 +1436,8 @@ function render(): void {
     }
   }
   // Same source as the scroll mapping: the block's top is exactly where
-  // scrollToY(first) puts the viewport (uniform grid keeps the old ratio form).
-  rowsEl.style.transform = `translateY(${wrapPerLine() ? scrollToY(first) : (first / totalLines) * spacerH}px)`;
+  // scrollToY(first) puts the viewport (uniform grid included).
+  rowsEl.style.transform = `translateY(${scrollToY(first)}px)`;
 
   let missing = false;
   const baseTop = wrapPerLine() ? topOfLine(first, rowTops, estRowH()) : 0;
@@ -1463,8 +1498,8 @@ function renderBinary(): void {
       rowEls.delete(line);
     }
   }
-  // Same source as the scroll mapping (uniform grid keeps the ratio form).
-  rowsEl.style.transform = `translateY(${(first / totalLines) * spacerH}px)`;
+  // Same source as the scroll mapping: scrollToY(first) on the capped grid.
+  rowsEl.style.transform = `translateY(${scrollToY(first)}px)`;
   for (let i = lo; i < hi; i++) {
     let r = rowEls.get(i);
     if (!r) {
@@ -2024,34 +2059,80 @@ function updateCount(): void {
   updateReplaceUi();
 }
 
-function updateStatus(): void {
-  let next = '';
-  if (binaryMode) {
-    const encOption = encodingOptionsList.find((o) => o.id === encodingSetting);
-    next = formatBinaryStatus(
-      {
-        size,
-        encoding,
-        encodingSetting,
-        encodingLabel: encOption ? encOption.label : undefined,
-        anchorByte,
-        focusByte,
-        cursorByte: cursor.byte,
-      },
-      {
-        size: STR.size,
-        encoding: STR.encoding,
-        offset: STR.offset,
-        selection: STR.selection,
-        bytes: STR.bytes,
-      },
-    );
+type SpanClass = 'k' | 'v' | 'off' | 'sel' | 'dirty';
+
+interface SpanSegment {
+  text: string;
+  cls?: SpanClass;
+}
+
+/** Structured status text via textContent-assigned spans only (never innerHTML). */
+function setSegmentText(el: HTMLElement, segments: readonly SpanSegment[]): void {
+  el.textContent = '';
+  for (const seg of segments) {
+    if (!seg.cls) {
+      el.appendChild(document.createTextNode(seg.text));
+      continue;
+    }
+    const span = document.createElement('span');
+    span.className = seg.cls;
+    span.textContent = seg.text;
+    el.appendChild(span);
   }
+}
+
+function updateStatus(): void {
+  if (!binaryMode) {
+    if (lastStatusText !== '') {
+      lastStatusText = '';
+      statusBar.textContent = '';
+    }
+    return;
+  }
+  const encOption = encodingOptionsList.find((o) => o.id === encodingSetting);
+  const curByte = focusByte >= 0 ? focusByte : cursor.byte;
+  const row =
+    totalRows > 0 && size > 0
+      ? Math.min(totalRows, Math.floor(Math.min(Math.max(0, curByte), size - 1) / bytesPerRow) + 1)
+      : 0;
+  const statusSegments = formatBinaryStatusSegments(
+    {
+      size,
+      encoding,
+      encodingSetting,
+      encodingLabel: encOption ? encOption.label : undefined,
+      anchorByte,
+      focusByte,
+      cursorByte: cursor.byte,
+      totalRows,
+      row,
+    },
+    {
+      size: STR.size,
+      encoding: STR.encoding,
+      offset: STR.offset,
+      selection: STR.selection,
+      bytes: STR.bytes,
+      row: STR.row,
+    },
+  );
   // Hot path (renderBinary runs every scroll frame): skip the DOM write when
-  // the formatted string is unchanged; selection/cursor changes still flow out.
+  // the formatted text is unchanged; row/offset/selection changes still flow.
+  const next = statusSegments
+    .map((s) => s.text)
+    .join('');
   if (next === lastStatusText) return;
   lastStatusText = next;
-  statusBar.textContent = next;
+  const statusClass: Record<'label' | 'value' | 'offset' | 'selection', 'k' | 'v' | 'off' | 'sel'> = {
+    label: 'k',
+    value: 'v',
+    offset: 'off',
+    selection: 'sel',
+  };
+  setSegmentText(
+    statusBar,
+    statusSegments.map((s) => (s.kind === 'plain' ? { text: s.text } : { text: s.text, cls: statusClass[s.kind] })),
+  );
 }
 
 function updateToolbar(): void {
@@ -2061,10 +2142,12 @@ function updateToolbar(): void {
   copyHexBtn.style.display = binaryMode ? '' : 'none';
   copyTextBtn.style.display = binaryMode ? '' : 'none';
   encodingLabel.style.display = binaryMode ? '' : 'none';
-  modeLabel.style.display = binaryMode ? '' : 'none';
+  modeLabel.style.display = binaryMode && editMode ? '' : 'none';
   statusEl.style.display = binaryMode ? 'none' : '';
-  if (binaryMode) modeLabel.textContent = editMode ? STR.editing : STR.readOnly;
-  const parts: string[] = binaryMode
+  if (binaryMode && editMode) modeLabel.textContent = dirtyFlag ? `${STR.editing} · ${STR.unsaved}` : STR.editing;
+  else modeLabel.textContent = '';
+  modeLabel.classList.toggle('dirty', binaryMode && editMode && dirtyFlag);
+  const base = binaryMode
     ? [
         STR.binaryLabel,
         formatFileSize(size),
@@ -2072,15 +2155,19 @@ function updateToolbar(): void {
         labelOf(encoding as EncodingSetting),
       ]
     : [formatFileSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), labelOf(encoding as EncodingSetting)];
-  if (!binaryMode && !scanDone) parts.push(STR.indexingFmt.replace('{p}', String(indexPct)));
-  if (searchPct >= 0) parts.push(STR.searchingFmt.replace('{p}', String(searchPct)));
+  const segments: SpanSegment[] = [];
+  const add = (text: string, cls: SpanClass = 'v'): void => {
+    if (segments.length > 0) segments.push({ text: ' · ' });
+    segments.push({ text, cls });
+  };
+  for (const part of base) add(part, 'v');
+  if (!binaryMode && !scanDone) add(STR.indexingFmt.replace('{p}', String(indexPct)), 'v');
+  if (searchPct >= 0) add(STR.searchingFmt.replace('{p}', String(searchPct)), 'sel');
   if (editMode) {
-    parts.push(STR.editing);
-    if (dirtyFlag) parts.push(STR.unsaved);
-  } else {
-    parts.push(STR.readOnly);
+    add(STR.editing, 'v');
+    if (dirtyFlag) add(STR.unsaved, 'dirty');
   }
-  statusEl.textContent = parts.join(' · ');
+  setSegmentText(statusEl, segments);
   updateCount();
   updateStatus();
 }
@@ -2207,6 +2294,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'config': {
       const ex = m as HostToWebviewMsg & { bytesPerRow?: number; bytesPerGroup?: number };
       document.body.classList.toggle('binary', binaryMode);
+      const prevWrapState = wrapStateOf(wordWrap, wrapLines, fullWrap);
       let top = firstVisible(); // old rowH/spacerH — the line the user is looking at
       const oldBytesPerRow = bytesPerRow;
       const prevRowH = rowH;
@@ -2238,8 +2326,15 @@ window.addEventListener('message', (ev: MessageEvent) => {
         break;
       }
       updateFullWrapMode();
-      if (fullWrap) break;
-      if (wrapLayoutChanged || rowH !== prevRowH) {
+      const wrapChanged = wrapStateChanged(prevWrapState, wrapStateOf(wordWrap, wrapLines, fullWrap));
+      if (wrapChanged) resetContentWidth();
+      if (fullWrap) {
+        fullPendingTop = top; // natural flow re-anchors on the pre-toggle top line
+        restoreContentLeft();
+        wrapLayoutChanged = false;
+        break;
+      }
+      if (wrapChanged || wrapLayoutChanged || rowH !== prevRowH) {
         relayout();
         scroller.scrollTop = scrollToY(top);
         render();
@@ -2453,6 +2548,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'reload': {
       const ex = m as HostToWebviewMsg & { bytesPerRow?: number; bytesPerGroup?: number };
       document.body.classList.toggle('binary', binaryMode);
+      const prevWrapState = wrapStateOf(wordWrap, wrapLines, fullWrap);
+      const top = firstVisible();
       size = m.size;
       encoding = m.encoding;
       encodingSetting = m.encodingSetting;
@@ -2479,7 +2576,6 @@ window.addEventListener('message', (ev: MessageEvent) => {
         hitsTruncated = false;
         searchFinished = false;
       }
-      const top = firstVisible();
       // The file changed on disk: the per-line wrap layout goes with the cache.
       lineOffsets = [];
       rowTops = [];
@@ -2494,11 +2590,17 @@ window.addEventListener('message', (ev: MessageEvent) => {
         break;
       }
       updateFullWrapMode();
+      const wrapChanged = wrapStateChanged(prevWrapState, wrapStateOf(wordWrap, wrapLines, fullWrap));
       if (fullWrap) {
         fullPendingTop = top;
+        restoreContentLeft();
         loadAllLines();
       } else {
         relayout();
+        if (wrapChanged) {
+          scroller.scrollTop = scrollToY(top);
+          render();
+        }
       }
       break;
     }
@@ -2543,8 +2645,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
         rowContentWidth,
         scrollWidth: scroller.scrollWidth,
         clientWidth: scroller.clientWidth,
+        clientHeight: scroller.clientHeight,
         scrollTop: scroller.scrollTop,
         scrollLeft: scroller.scrollLeft,
+        firstLine: firstRowIdx,
+        firstRowTop: topRow ? topRow.root.getBoundingClientRect().top : 0,
+        scrollerTop: scroller.getBoundingClientRect().top,
+        rowHeight: topRow ? topRow.root.getBoundingClientRect().height : 0,
+        toolbarText: toolbar.textContent ?? '',
         lastReqRowsFirstRow: lastBinaryReqRows ? lastBinaryReqRows.firstRow : -1,
         lastReqRowsCount: lastBinaryReqRows ? lastBinaryReqRows.count : 0,
         reqRowsSent: binaryReqRowsSent,

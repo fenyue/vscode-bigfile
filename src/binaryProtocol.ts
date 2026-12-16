@@ -89,6 +89,18 @@ export interface WebviewProbeMsg {
   scrollTop: number;
   /** Scroller scrollLeft in px (T9c horizontal position preservation). */
   scrollLeft: number;
+  /** Scroller viewport height in px (text wrap/nowrap layout probes). */
+  clientHeight: number;
+  /** 0-based line/row index of the first visible row (layout probe). */
+  firstLine: number;
+  /** First visible row's getBoundingClientRect().top in viewport px. */
+  firstRowTop: number;
+  /** Scroller's getBoundingClientRect().top in viewport px. */
+  scrollerTop: number;
+  /** First visible row's rendered box height in px. */
+  rowHeight: number;
+  /** Toolbar textContent (read-only badge / segmented status probe). */
+  toolbarText: string;
   /** Last binary reqRows range emitted, and total emitted count (T9c). */
   lastReqRowsFirstRow: number;
   lastReqRowsCount: number;

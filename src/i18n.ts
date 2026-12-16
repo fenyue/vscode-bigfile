@@ -77,6 +77,7 @@ export interface BigFileStrings extends WebviewStrings {
   readonly offset: string;
   readonly selection: string;
   readonly bytes: string;
+  readonly row: string;
   readonly hexBytes: string;
   readonly gotoOffsetPlaceholder: string;
   /** Empty binary search input warning (host toast). */
@@ -180,6 +181,7 @@ const en: BigFileStrings = {
   offset: 'Offset',
   selection: 'Sel',
   bytes: 'bytes',
+  row: 'Row',
   hexBytes: 'Hex bytes',
   gotoOffsetPlaceholder: '0x20 / 32 / 1KB',
   binaryTitle: (fileName) => `HEX — ${fileName}`,
@@ -279,6 +281,7 @@ const zh: BigFileStrings = {
   offset: '偏移',
   selection: '选区',
   bytes: '字节',
+  row: '行',
   hexBytes: '十六进制字节',
   gotoOffsetPlaceholder: '0x20 / 32 / 1KB',
   binaryTitle: (fileName) => `HEX — ${fileName}`,
@@ -322,6 +325,7 @@ export function webviewStrings(
   readonly offset: string;
   readonly selection: string;
   readonly bytes: string;
+  readonly row: string;
   readonly hexBytes: string;
   readonly gotoOffsetPlaceholder: string;
   readonly copyContent: string;
@@ -375,6 +379,7 @@ export function webviewStrings(
     offset: s.offset,
     selection: s.selection,
     bytes: s.bytes,
+    row: s.row,
     hexBytes: s.hexBytes,
     gotoOffsetPlaceholder: s.gotoOffsetPlaceholder,
     copyContent: s.copyContent,

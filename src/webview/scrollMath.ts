@@ -68,6 +68,37 @@ export function visLinesOf(lineBytes: number, effectiveChars: number): number {
   return Math.min(100, Math.ceil(b / e) + 1);
 }
 
+/** Wrap layout inputs whose change requires a relayout + top-line re-anchor. */
+export interface WrapState {
+  readonly wordWrap: boolean;
+  readonly wrapLines: number;
+  readonly fullWrap: boolean;
+  readonly perLine: boolean;
+}
+
+/** Normalize the wrap inputs the same way the webview uses them. */
+export function wrapStateOf(wordWrap: boolean, wrapLines: number, fullWrap: boolean): WrapState {
+  const w = wordWrap === true;
+  const lines = Number.isFinite(wrapLines) ? Math.max(0, Math.min(100, Math.floor(wrapLines))) : 0;
+  return {
+    wordWrap: w,
+    wrapLines: lines,
+    fullWrap: w && fullWrap === true,
+    perLine: w && !fullWrap && lines === 0,
+  };
+}
+
+/** True when any wrap/Layout input actually flipped (wordWrap, wrapLines,
+ * fullWrap or the virtual per-line wrap branch). */
+export function wrapStateChanged(prev: WrapState, next: WrapState): boolean {
+  return (
+    prev.wordWrap !== next.wordWrap ||
+    prev.wrapLines !== next.wrapLines ||
+    prev.fullWrap !== next.fullWrap ||
+    prev.perLine !== next.perLine
+  );
+}
+
 /**
  * Full-wrap (natural DOM flow) gate: small text files keep the muscle-memory
  * whole-file flow, while anything over the byte budget stays on the virtual

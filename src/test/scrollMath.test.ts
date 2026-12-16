@@ -19,6 +19,8 @@ import {
   wrapNaturalHeight,
   wrapScrollToLine,
   wrapSpacerHeight,
+  wrapStateChanged,
+  wrapStateOf,
 } from '../webview/scrollMath.js';
 
 const ROW_H = 18;
@@ -355,4 +357,48 @@ test('displayedLineBytes: giant lines cap at display-column budget; short lines 
   // Ordinary lines keep the old formula exactly (T4 uniform degeneration).
   assert.equal(visLinesOf(displayedLineBytes(500), 100), visLinesOf(500, 100));
   assert.equal(visLinesOf(displayedLineBytes(4000), 40), visLinesOf(4000, 40));
+});
+
+// ---- T10a: nowrap compressed grid same-source render + wrap state machine ----
+
+test('nowrap compressed grid: render top uses scrollToY so lines sit at their scroll position', () => {
+  const total = 100000;
+  const sp = spacerHeight(total, ROW_H, SPACER_MAX);
+  const maxScroll = maxScrollOf(sp, CLIENT_H);
+  assert.ok(total * ROW_H > sp, 'fixture must be in the compressed regime');
+  for (const target of [50000, 90000, total - 1]) {
+    const y = lineToScroll(target, total, sp, ROW_H, CLIENT_H);
+    const first = scrollToLine(y, total, sp, ROW_H, CLIENT_H);
+    // render(): block translateY(scrollToY(first)) + row (target-first)*rowH
+    const renderedTop = lineToScroll(first, total, sp, ROW_H, CLIENT_H) + (target - first) * ROW_H;
+    const screenY = renderedTop - y;
+    assert.ok(Math.abs(screenY) <= ROW_H, `line ${target} screenY=${screenY} y=${y} first=${first}`);
+    assert.ok(Math.abs(first - target) <= 1, `line ${target} first visible ${first}`);
+  }
+  // The old ratio formula ((first / total) * spacerH) drifted far beyond one
+  // row on the same fixture — prove the assertion is not vacuous.
+  const target = 50000;
+  const y = lineToScroll(target, total, sp, ROW_H, CLIENT_H);
+  const oldRenderedTop = (target / total) * sp;
+  assert.ok(Math.abs(oldRenderedTop - y) > ROW_H, 'old ratio form must exceed the tolerance');
+  assert.ok(maxScroll > 0);
+});
+
+test('wrapStateOf/wrapStateChanged: any wrap toggle flips the state machine', () => {
+  const nowrap = wrapStateOf(false, 0, false);
+  const full = wrapStateOf(true, 0, true);
+  const virtual = wrapStateOf(true, 0, false);
+  const manual = wrapStateOf(true, 40, false);
+  assert.deepEqual(full, { wordWrap: true, wrapLines: 0, fullWrap: true, perLine: false });
+  assert.equal(virtual.perLine, true, 'auto virtual wrap is per-line');
+  assert.equal(manual.perLine, false, 'manual wrapLines uses uniform rows');
+  assert.equal(wrapStateChanged(full, full), false);
+  assert.equal(wrapStateChanged(full, nowrap), true, 'leaving fullWrap (wrap off)');
+  assert.equal(wrapStateChanged(nowrap, full), true, 'entering fullWrap');
+  assert.equal(wrapStateChanged(virtual, nowrap), true, 'leaving virtual per-line wrap');
+  assert.equal(wrapStateChanged(virtual, manual), true, 'auto ↔ manual wrapLines');
+  assert.equal(wrapStateChanged(full, manual), true, 'fullWrap ↔ manual wrapLines');
+  // fullWrap only counts while wordWrap is on.
+  assert.equal(wrapStateOf(false, 0, true).fullWrap, false);
+  assert.equal(wrapStateChanged(wrapStateOf(false, 0, false), wrapStateOf(false, 0, true)), false);
 });
