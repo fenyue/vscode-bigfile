@@ -69,6 +69,26 @@ export interface ProbeWebviewMsg {
   /** Test-only setters: applied before the probe snapshot is read. */
   setScrollLeft?: number;
 }
+
+/** T11c integration probe: test-only binary-selection actions driven by the
+ * integration suite through the raw webview channel. The host never sends
+ * these in normal operation; the webview installs its measurement hooks only
+ * when the first action arrives. */
+export interface BinaryTestActionMsg {
+  type: 'binaryTestAction';
+  id: number;
+  action: string;
+  params?: Record<string, unknown>;
+}
+
+/** Reply to BinaryTestActionMsg: ok=false carries the thrown error stack. */
+export interface BinaryTestResultMsg {
+  type: 'binaryTestResult';
+  id: number;
+  ok: boolean;
+  data?: unknown;
+  error?: string;
+}
 /** Reply to ProbeWebviewMsg — the real VSCode webview reports what it has. */
 export interface WebviewProbeMsg {
   type: 'webviewProbe';

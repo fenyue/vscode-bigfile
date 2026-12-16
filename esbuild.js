@@ -26,6 +26,8 @@ async function main() {
     platform: 'browser',
     target: 'es2020',
     outfile: 'out/webview.bundle.js',
+    // Test probes (T11a/T11c) compile to `if (true)` in dev/test builds and are
+    // dead-code eliminated from production bundles (`if (false)`).
     define: { __BIGFILE_PROBE__: production ? 'false' : 'true' },
     minify: production,
     sourcemap: false, // never ship sourcemaps inside the injected webview HTML
