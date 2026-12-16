@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  firstMissingRowRun,
   hasGroupGap,
   offsetWidthFor,
   parseBytesPerGroup,
@@ -82,4 +83,47 @@ test('hasGroupGap marks every group tail except the row last column', () => {
   // Degenerate group/column inputs never emit a gap.
   assert.equal(hasGroupGap(3, 16, 0), false);
   assert.equal(hasGroupGap(3, 0, 2), false);
+});
+
+test('firstMissingRowRun returns the first contiguous uncached run in [lo, hi)', () => {
+  const cached = (...rows: number[]) => (r: number) => rows.includes(r);
+
+  // Empty / degenerate window → nothing to request.
+  assert.equal(firstMissingRowRun(5, 5, () => false), undefined);
+  assert.equal(firstMissingRowRun(7, 3, () => false), undefined);
+  assert.equal(firstMissingRowRun(Number.NaN, 10, () => false), undefined);
+  assert.equal(firstMissingRowRun(0, Number.POSITIVE_INFINITY, () => false), undefined);
+
+  // Empty cache: whole window is one run.
+  assert.deepEqual(firstMissingRowRun(10, 15, () => false), { firstRow: 10, count: 5 });
+
+  // Fully cached: no request at all.
+  assert.equal(firstMissingRowRun(0, 4, cached(0, 1, 2, 3)), undefined);
+
+  // One-row scroll: only the newly exposed row is requested (not the window).
+  assert.deepEqual(firstMissingRowRun(0, 6, cached(0, 1, 2, 3, 4)), { firstRow: 5, count: 1 });
+
+  // Middle gap: cache has edges, the hole is one contiguous run.
+  assert.deepEqual(firstMissingRowRun(0, 10, cached(0, 1, 2, 3, 7, 8, 9)), { firstRow: 4, count: 3 });
+  assert.deepEqual(firstMissingRowRun(0, 10, cached(0, 1, 2, 3, 4, 5, 8, 9)), { firstRow: 6, count: 2 });
+
+  // Several disjoint gaps: only the first run is sent now; the reply's
+  // re-render asks for the next one.
+  assert.deepEqual(
+    firstMissingRowRun(0, 12, cached(0, 1, 2, 5, 6, 9, 10, 11)),
+    { firstRow: 3, count: 2 },
+  );
+
+  // Gap at the window edge + non-zero lo.
+  assert.deepEqual(firstMissingRowRun(4, 8, cached(4, 5, 6)), { firstRow: 7, count: 1 });
+
+  // hasRow is only consulted inside [lo, hi) — a cached row outside never hides
+  // a missing row inside.
+  const calls: number[] = [];
+  const first = firstMissingRowRun(2, 4, (r) => {
+    calls.push(r);
+    return false;
+  });
+  assert.deepEqual(first, { firstRow: 2, count: 2 });
+  assert.deepEqual(calls, [2, 3]);
 });

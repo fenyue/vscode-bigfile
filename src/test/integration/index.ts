@@ -48,6 +48,9 @@ interface PanelBridge {
     binary: boolean;
     topByte: number;
     firstRowGapCount: number;
+    rowContentWidth: number;
+    scrollWidth: number;
+    clientWidth: number;
     scrollTop: number;
   }>;
   getRowsForTest(firstRow: number, count: number): Promise<{
@@ -88,6 +91,22 @@ async function openPanel(file: string): Promise<PanelBridge> {
   assert.ok(panel, 'openFile must return the panel instance (test bridge)');
   await panel.getReady();
   return panel;
+}
+
+/** Horizontal-scroll regression probe: when the fixed-column grid is wider
+ * than the viewport, the scroller must expose the wider scroll range. */
+function assertGridScroll(
+  p: { rowContentWidth: number; scrollWidth: number; clientWidth: number },
+  label: string,
+): void {
+  if (p.rowContentWidth > p.clientWidth) {
+    assert.ok(
+      p.scrollWidth > p.clientWidth,
+      `${label}: grid wider than viewport must expose horizontal scroll (row=${p.rowContentWidth}, client=${p.clientWidth}, scroll=${p.scrollWidth})`,
+    );
+  } else {
+    assert.ok(p.scrollWidth >= p.clientWidth, `${label}: scroller scrollWidth must cover clientWidth`);
+  }
 }
 
 export async function run(): Promise<void> {
@@ -290,6 +309,14 @@ export async function run(): Promise<void> {
     assert.match(probe.statusText, /0x0/, `empty selection offset shows cursor 0x0 (got "${probe.statusText}")`);
     assert.match(probe.statusText, /Size|大小/);
     assert.match(probe.statusText, /Encoding|编码/);
+    let initialProbe = probe;
+    const initialWidthDeadline = Date.now() + 2000;
+    while (initialWidthDeadline > Date.now() && initialProbe.rowContentWidth <= 0) {
+      await new Promise((r) => setTimeout(r, 50));
+      initialProbe = await bp.probeWebviewForTest();
+    }
+    assert.ok(initialProbe.rowContentWidth > 0, 'binary grid must measure a positive row content width');
+    assertGridScroll(initialProbe, 'initial binary grid');
 
     const rows = await bp.getRowsForTest(0, 2);
     assert.equal(rows.rows.length, 2, 'two rows served');
@@ -345,12 +372,17 @@ export async function run(): Promise<void> {
     bp.gotoOffsetForTest(bpgAnchorByte);
     let beforeBpg = await bp.probeWebviewForTest();
     const anchorDeadline = Date.now() + 2000;
-    while (anchorDeadline > Date.now() && (beforeBpg.topByte !== bpgAnchorByte || beforeBpg.firstRowGapCount !== 15)) {
+    while (
+      anchorDeadline > Date.now() &&
+      (beforeBpg.topByte !== bpgAnchorByte || beforeBpg.firstRowGapCount !== 15 || beforeBpg.rowContentWidth <= 0)
+    ) {
       await new Promise((r) => setTimeout(r, 50));
       beforeBpg = await bp.probeWebviewForTest();
     }
     assert.equal(beforeBpg.topByte, bpgAnchorByte, 'binary view scrolled to row 200 (byte anchor)');
     assert.equal(beforeBpg.firstRowGapCount, 15, 'group 1: gap after every byte except the row last column');
+    const group1Width = beforeBpg.rowContentWidth;
+    assert.ok(group1Width > 0, 'group-1 row content width is positive');
     await cfg.update('binary.bytesPerGroup', 4, vscode.ConfigurationTarget.Global);
     const bpgDeadline = Date.now() + 2000;
     while (bpgDeadline > Date.now() && bp.bytesPerGroupForTest() !== 4) {
@@ -365,6 +397,11 @@ export async function run(): Promise<void> {
     }
     assert.equal(afterBpg.firstRowGapCount, 3, 'group 4: 16-byte row shows 3 group gaps');
     assert.equal(afterBpg.topByte, bpgAnchorByte, 'bytesPerGroup hot-switch keeps the byte anchor');
+    assert.ok(
+      afterBpg.rowContentWidth > 0 && afterBpg.rowContentWidth < group1Width,
+      `group 4 grid must be narrower than group 1 (got ${afterBpg.rowContentWidth} vs ${group1Width})`,
+    );
+    assertGridScroll(afterBpg, 'group 4');
     await cfg.update('binary.bytesPerGroup', 1, vscode.ConfigurationTarget.Global);
     const bpgBack = Date.now() + 2000;
     while (bpgBack > Date.now() && bp.bytesPerGroupForTest() !== 1) {
@@ -379,8 +416,13 @@ export async function run(): Promise<void> {
     }
     assert.equal(backBpg.firstRowGapCount, 15, 'group 1 restores 15 gaps per row');
     assert.equal(backBpg.topByte, bpgAnchorByte, 'bytesPerGroup restore keeps the byte anchor');
+    assert.ok(
+      Math.abs(backBpg.rowContentWidth - group1Width) <= 1,
+      `group 1 row width must restore (got ${backBpg.rowContentWidth} vs ${group1Width})`,
+    );
 
-    // bytesPerRow setting reaches the open panel (config event → updateConfig)
+    // bytesPerRow setting reaches the open panel and re-grids the live webview:
+    // 16→32 keeps the same byte anchor, doubles the columns and widens the grid.
     await vscode.workspace
       .getConfiguration('viewbigfile')
       .update('binary.bytesPerRow', 32, vscode.ConfigurationTarget.Global);
@@ -389,9 +431,79 @@ export async function run(): Promise<void> {
       await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(bp.bytesPerRowForTest(), 32, 'binary.bytesPerRow hot-config must reach the panel');
+    let afterBpr = await bp.probeWebviewForTest();
+    const bprProbeDeadline = Date.now() + 2000;
+    while (
+      bprProbeDeadline > Date.now() &&
+      (afterBpr.topByte !== bpgAnchorByte || afterBpr.firstRowGapCount !== 31 || afterBpr.rowContentWidth <= group1Width)
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+      afterBpr = await bp.probeWebviewForTest();
+    }
+    assert.equal(afterBpr.topByte, bpgAnchorByte, 'bytesPerRow 16→32 re-anchors on the same byte');
+    assert.equal(afterBpr.firstRowGapCount, 31, '32-byte row shows 31 group gaps');
+    assert.ok(
+      afterBpr.rowContentWidth > group1Width * 1.5,
+      `32-byte grid must be wider than 16-byte grid (got ${afterBpr.rowContentWidth} vs ${group1Width})`,
+    );
+    assertGridScroll(afterBpr, 'bpr 32');
     await vscode.workspace
       .getConfiguration('viewbigfile')
       .update('binary.bytesPerRow', 16, vscode.ConfigurationTarget.Global);
+    const bprBackDeadline = Date.now() + 2000;
+    while (Date.now() < bprBackDeadline && bp.bytesPerRowForTest() !== 16) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(bp.bytesPerRowForTest(), 16, 'binary.bytesPerRow restores to 16');
+    let backBpr = await bp.probeWebviewForTest();
+    const bprBackProbeDeadline = Date.now() + 2000;
+    while (
+      bprBackProbeDeadline > Date.now() &&
+      (backBpr.topByte !== bpgAnchorByte ||
+        backBpr.firstRowGapCount !== 15 ||
+        Math.abs(backBpr.rowContentWidth - group1Width) > 1)
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+      backBpr = await bp.probeWebviewForTest();
+    }
+    assert.equal(backBpr.topByte, bpgAnchorByte, 'bytesPerRow 32→16 re-anchors on the same byte');
+    assert.equal(backBpr.firstRowGapCount, 15, '16-byte row restores 15 group gaps');
+    assert.ok(
+      Math.abs(backBpr.rowContentWidth - group1Width) <= 1,
+      `16-byte grid width must restore after bpr round-trip (got ${backBpr.rowContentWidth} vs ${group1Width})`,
+    );
+
+    // Zoom recomputes the one-shot grid width: the active binary panel's row
+    // width grows on zoomIn and returns to the theme baseline on zoomReset.
+    let zoomProbe = await bp.probeWebviewForTest();
+    const preZoomDeadline = Date.now() + 2000;
+    while (preZoomDeadline > Date.now() && Math.abs(zoomProbe.rowContentWidth - group1Width) > 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      zoomProbe = await bp.probeWebviewForTest();
+    }
+    await vscode.commands.executeCommand('viewbigfile.zoomIn');
+    let zoomedProbe = await bp.probeWebviewForTest();
+    const zoomDeadline = Date.now() + 2000;
+    while (zoomDeadline > Date.now() && zoomedProbe.rowContentWidth <= zoomProbe.rowContentWidth) {
+      await new Promise((r) => setTimeout(r, 50));
+      zoomedProbe = await bp.probeWebviewForTest();
+    }
+    assert.ok(
+      zoomedProbe.rowContentWidth > zoomProbe.rowContentWidth,
+      `zoomIn must widen the binary grid (got ${zoomedProbe.rowContentWidth} vs ${zoomProbe.rowContentWidth})`,
+    );
+    assertGridScroll(zoomedProbe, 'zoomIn');
+    await vscode.commands.executeCommand('viewbigfile.zoomReset');
+    let resetProbe = await bp.probeWebviewForTest();
+    const zoomResetDeadline = Date.now() + 2000;
+    while (zoomResetDeadline > Date.now() && Math.abs(resetProbe.rowContentWidth - zoomProbe.rowContentWidth) > 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      resetProbe = await bp.probeWebviewForTest();
+    }
+    assert.ok(
+      Math.abs(resetProbe.rowContentWidth - zoomProbe.rowContentWidth) <= 1,
+      `zoomReset must restore the grid width (got ${resetProbe.rowContentWidth} vs ${zoomProbe.rowContentWidth})`,
+    );
 
     // hex-string search over readDirect (explicit hexMode=true), plus text-mode
     // (hexMode=false) and strict invalid-hex handling (T8a)

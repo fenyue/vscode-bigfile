@@ -77,6 +77,12 @@ export interface WebviewProbeMsg {
   topByte: number;
   /** `.cell.gap` count in the top visible hex row (grouping hot-switch probe). */
   firstRowGapCount: number;
+  /** Natural width of one hex row: gutter + hex cells + ascii cells (px).
+   * T9b layout probe — must follow bytesPerRow/bytesPerGroup/font changes. */
+  rowContentWidth: number;
+  /** Scroller scrollWidth/clientWidth (horizontal overflow probe, T9b). */
+  scrollWidth: number;
+  clientWidth: number;
   /** Scroller scrollTop in px (anchor probe across config hot-switches). */
   scrollTop: number;
 }
@@ -169,4 +175,39 @@ export function parseBytesPerGroup(v: unknown): BytesPerGroup {
 export function hasGroupGap(col: number, bytesPerRow: number, bytesPerGroup: number): boolean {
   if (!(bytesPerGroup > 0) || !(bytesPerRow > 0)) return false;
   return col % bytesPerGroup === bytesPerGroup - 1 && col < bytesPerRow - 1;
+}
+
+/** Contiguous row span for a `reqRows` batch: start row + row count. */
+export interface RowRun {
+  readonly firstRow: number;
+  readonly count: number;
+}
+
+/**
+ * First contiguous run of uncached rows inside [lo, hi). The webview asks
+ * the host for exactly this run — not the whole visible window — so a
+ * one-row scroll fetches one row, while disjoint gaps still fill one run per
+ * reply (each rows reply re-renders and requests the next run).
+ * Returns undefined when the window is empty/degenerate or fully cached.
+ */
+export function firstMissingRowRun(
+  lo: number,
+  hi: number,
+  hasRow: (row: number) => boolean,
+): RowRun | undefined {
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return undefined;
+  const start = Math.max(0, Math.floor(lo));
+  const end = Math.min(Math.floor(hi), Number.MAX_SAFE_INTEGER);
+  if (!(end > start)) return undefined;
+  let first = -1;
+  for (let r = start; r < end; r++) {
+    if (!hasRow(r)) {
+      first = r;
+      break;
+    }
+  }
+  if (first < 0) return undefined;
+  let stop = first + 1;
+  while (stop < end && !hasRow(stop)) stop++;
+  return { firstRow: first, count: stop - first };
 }

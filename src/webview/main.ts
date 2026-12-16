@@ -41,6 +41,7 @@ import {
 import type { Token } from './highlight.js';
 import { highlightLine } from './highlight.js';
 import {
+  firstMissingRowRun,
   hasGroupGap,
   offsetWidthFor,
   parseBytesPerGroup,
@@ -53,6 +54,7 @@ import type {
   BinaryHostToWebviewMsg,
   BinarySearchExtras,
   BytesPerGroup,
+  RowRun,
   WebviewProbeMsg,
 } from '../binaryProtocol.js';
 import { formatBinaryStatus } from './statusText.js';
@@ -255,7 +257,17 @@ let cursor = { byte: 0, nibble: 0 };
 let lastZone: 'hex' | 'ascii' = 'hex';
 /** Byte offsets covered by search hits (per-byte highlight). */
 const hitSet = new Set<number>();
-let binaryInflightKey = '';
+/** In-flight binary reqRows range: a missing run already being fetched is not
+ * re-sent; cleared by the rows reply (or resetCache). */
+let binaryInflight: RowRun | null = null;
+/** Grid rowCache entries were fetched under; a bytesPerRow change makes old
+ * entries count as missing until re-requested (T7 stale-grid guard). */
+let binaryRowCacheBpr = 16;
+/** Recompute the binary grid's horizontal width once after a layout change
+ * (font/zoom/resize/bytesPerRow/bytesPerGroup) — never per scroll frame. */
+let binaryWidthDirty = true;
+/** Last string written to the bottom status bar; unchanged renders skip DOM. */
+let lastStatusText = '';
 
 const lineCache = new Map<number, LineEntry>();
 const tokenCache = new Map<number, { text: string; tokens: Token[] }>();
@@ -935,6 +947,9 @@ function applyRowMetrics(): void {
   const prevUnit = unitRowH;
   const prevEff = effectiveChars;
   const wasPerLine = wrapPerLine();
+  // Column width depends on font metrics and the binary grid: mark it stale
+  // here (resize/zoom/config/init all funnel through this writer).
+  if (binaryMode) binaryWidthDirty = true;
   // Binary rows live on their own 20/12 grid (fatal-item #6): the text 18/10
   // baseline never mixes into the hex layout.
   unitRowH = binaryMode ? hexUnitRowHeight(currentFontPx()) : unitRowHeight(currentFontPx());
@@ -1037,6 +1052,7 @@ function applyFontSize(size: number, anchor?: FontAnchor): void {
 
 function resetContentWidth(): void {
   contentWidth = 0;
+  binaryWidthDirty = true;
   spacer.style.right = '0';
   spacer.style.width = '100%';
   rowsEl.style.right = '0';
@@ -1061,6 +1077,43 @@ function applyContentWidth(): void {
   const target = Math.max(scroller.clientWidth, measured);
   if (target > contentWidth) {
     contentWidth = target;
+    spacer.style.right = 'auto';
+    spacer.style.width = `${contentWidth}px`;
+    rowsEl.style.right = 'auto';
+    rowsEl.style.width = `${contentWidth}px`;
+  }
+}
+
+/**
+ * One-shot horizontal width for the fixed-column binary grid (T9b). Every hex
+ * row renders the same bytesPerRow slots, so one filled row is authoritative;
+ * this runs only when a layout input changed (applyRowMetrics/resetContentWidth
+ * on resize, zoom, bytesPerRow/bytesPerGroup/config), never on scroll frames.
+ * Mirrors the text path's #spacer/#rows sizing so a grid wider than the
+ * viewport keeps a working horizontal scrollbar.
+ */
+function applyBinaryContentWidth(): void {
+  if (!binaryWidthDirty) return;
+  let sample: { ln: HTMLElement; ct: HTMLElement } | undefined;
+  for (const [, r] of rowEls) {
+    if (r.ct.childElementCount > 0) {
+      sample = r;
+      break;
+    }
+  }
+  if (!sample) return; // placeholders only so far — measure once rows land
+  binaryWidthDirty = false;
+  // Measure against a viewport-width grid so an old wider layout cannot leak
+  // into scrollWidth (bytesPerRow 32→16 must shrink the scroll range too).
+  spacer.style.right = '0';
+  spacer.style.width = '100%';
+  rowsEl.style.right = '0';
+  rowsEl.style.width = '100%';
+  const pad = sample.ct.scrollWidth > sample.ct.clientWidth ? 12 : 0;
+  const measured = sample.ln.offsetWidth + sample.ct.scrollWidth + pad;
+  const target = Math.max(scroller.clientWidth, measured);
+  contentWidth = target;
+  if (target > scroller.clientWidth) {
     spacer.style.right = 'auto';
     spacer.style.width = `${contentWidth}px`;
     rowsEl.style.right = 'auto';
@@ -1396,9 +1449,7 @@ function renderBinary(): void {
   }
   // Same source as the scroll mapping (uniform grid keeps the ratio form).
   rowsEl.style.transform = `translateY(${(first / totalLines) * spacerH}px)`;
-  let missing = false;
   for (let i = lo; i < hi; i++) {
-    if (!rowCache.has(i)) missing = true;
     let r = rowEls.get(i);
     if (!r) {
       const root = document.createElement('div');
@@ -1416,15 +1467,34 @@ function renderBinary(): void {
     r.root.style.top = `${(i - first) * rowH}px`;
     fillBinaryRow(i, r);
   }
-  applyContentWidth();
-  if (missing) {
-    const key = `${lo}:${hi}`;
-    if (binaryInflightKey !== key) {
-      binaryInflightKey = key;
-      vscode.postMessage({ type: 'reqRows', firstRow: lo, count: hi - lo });
-    }
+  applyBinaryContentWidth();
+  // Fetch only the first contiguous missing run (not the whole window): a
+  // one-row scroll becomes a 1-row reqRows; disjoint gaps fill one run per
+  // reply via the render the rows handler triggers. An in-flight request that
+  // already covers the run's start is awaited instead of duplicated.
+  const missingRun = firstMissingRowRun(lo, hi, hasBinaryRow);
+  if (missingRun && !binaryInflightCoversStart(missingRun)) {
+    binaryInflight = missingRun;
+    vscode.postMessage({ type: 'reqRows', firstRow: missingRun.firstRow, count: missingRun.count });
   }
   updateStatus();
+}
+
+/** A row counts as cached only when it belongs to the current grid; an entry
+ * keyed under another bytesPerRow is stale data and must be refetched (T7). */
+function hasBinaryRow(row: number): boolean {
+  if (binaryRowCacheBpr !== bytesPerRow) return false;
+  const entry = rowCache.get(row);
+  return entry !== undefined && entry.offset === row * bytesPerRow;
+}
+
+/** True when an in-flight reqRows already covers the start of `run` (fully or
+ * its leading rows): waiting for that reply avoids duplicate requests; the
+ * reply's re-render then asks for any remaining tail. */
+function binaryInflightCoversStart(run: RowRun): boolean {
+  if (binaryInflight === null) return false;
+  const end = binaryInflight.firstRow + binaryInflight.count;
+  return binaryInflight.firstRow <= run.firstRow && run.firstRow < end;
 }
 
 function hex2(b: number): string {
@@ -1456,7 +1526,7 @@ function binaryCellClass(absByte: number, isMod: boolean, zone: 'hex' | 'ascii')
  * textContent only.
  */
 function fillBinaryRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLElement }): void {
-  const row = rowCache.get(i);
+  const row = hasBinaryRow(i) ? rowCache.get(i) : undefined;
   const offset = i * bytesPerRow;
   r.ln.textContent = formatOffset(row ? row.offset : offset, offsetWidth);
   r.ct.textContent = '';
@@ -1497,11 +1567,11 @@ function fillBinaryRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: H
  * row triggers one fetch and returns undefined — the caller retries on the
  * re-render the rows reply triggers. */
 function binaryCachedByte(absByte: number): number | undefined {
-  const row = rowCache.get(rowOfByte(absByte, bytesPerRow));
+  const r = rowOfByte(absByte, bytesPerRow);
+  const row = hasBinaryRow(r) ? rowCache.get(r) : undefined;
   if (!row) {
-    if (binaryInflightKey === '') {
-      const r = rowOfByte(absByte, bytesPerRow);
-      binaryInflightKey = `${r}:${r + 1}`;
+    if (!binaryInflightCoversStart({ firstRow: r, count: 1 })) {
+      binaryInflight = { firstRow: r, count: 1 };
       vscode.postMessage({ type: 'reqRows', firstRow: r, count: 1 });
     }
     return undefined;
@@ -1943,29 +2013,33 @@ function updateCount(): void {
 }
 
 function updateStatus(): void {
-  if (!binaryMode) {
-    statusBar.textContent = '';
-    return;
+  let next = '';
+  if (binaryMode) {
+    const encOption = encodingOptionsList.find((o) => o.id === encodingSetting);
+    next = formatBinaryStatus(
+      {
+        size,
+        encoding,
+        encodingSetting,
+        encodingLabel: encOption ? encOption.label : undefined,
+        anchorByte,
+        focusByte,
+        cursorByte: cursor.byte,
+      },
+      {
+        size: STR.size,
+        encoding: STR.encoding,
+        offset: STR.offset,
+        selection: STR.selection,
+        bytes: STR.bytes,
+      },
+    );
   }
-  const encOption = encodingOptionsList.find((o) => o.id === encodingSetting);
-  statusBar.textContent = formatBinaryStatus(
-    {
-      size,
-      encoding,
-      encodingSetting,
-      encodingLabel: encOption ? encOption.label : undefined,
-      anchorByte,
-      focusByte,
-      cursorByte: cursor.byte,
-    },
-    {
-      size: STR.size,
-      encoding: STR.encoding,
-      offset: STR.offset,
-      selection: STR.selection,
-      bytes: STR.bytes,
-    },
-  );
+  // Hot path (renderBinary runs every scroll frame): skip the DOM write when
+  // the formatted string is unchanged; selection/cursor changes still flow out.
+  if (next === lastStatusText) return;
+  lastStatusText = next;
+  statusBar.textContent = next;
 }
 
 function updateToolbar(): void {
@@ -2017,7 +2091,9 @@ function resetCache(): void {
   // resetting it render() would think a request is still in flight and never
   // refetch the visible rows.
   inflightKey = '';
-  binaryInflightKey = '';
+  binaryInflight = null;
+  binaryRowCacheBpr = bytesPerRow;
+  binaryWidthDirty = true;
 }
 
 /**
@@ -2086,6 +2162,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
         cursor = { byte: 0, nibble: 0 };
         lastZone = 'hex';
         rowCache.clear();
+        binaryRowCacheBpr = bytesPerRow;
+        binaryInflight = null;
         hitSet.clear();
         hits = [];
         hitsTruncated = false;
@@ -2228,7 +2306,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     }
     case 'rows': {
-      binaryInflightKey = '';
+      binaryInflight = null;
       if (m.bytesPerRow !== bytesPerRow) {
         // Stale batch: the grid changed while this read was in flight — its
         // offsets would key wrong rows under the new bpr and `has()` would
@@ -2241,10 +2319,10 @@ window.addEventListener('message', (ev: MessageEvent) => {
       size = m.size;
       offsetWidth = offsetWidthFor(size);
       scanDone = true;
+      binaryRowCacheBpr = bytesPerRow;
       for (const row of m.rows) rowCache.set(rowOfByte(row.offset, bytesPerRow), row);
       evictBinaryCache();
-      render();
-      updateToolbar();
+      render(); // status/toolbar refresh via renderBinary/updateStatus caching
       break;
     }
     case 'selectionSet':
@@ -2427,6 +2505,15 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'probeWebview': {
       const firstRowIdx = firstVisible();
       const topRow = rowEls.get(firstRowIdx);
+      let rowContentWidth = 0;
+      if (binaryMode && topRow) {
+        const hex = topRow.ct.querySelector('.hex') as HTMLElement | null;
+        const ascii = topRow.ct.querySelector('.ascii') as HTMLElement | null;
+        if (hex && ascii) {
+          const asciiMargin = parseFloat(getComputedStyle(ascii).marginLeft) || 0;
+          rowContentWidth = topRow.ln.offsetWidth + hex.offsetWidth + asciiMargin + ascii.offsetWidth;
+        }
+      }
       const probe: WebviewProbeMsg = {
         type: 'webviewProbe',
         bodyClass: document.body.className,
@@ -2434,6 +2521,9 @@ window.addEventListener('message', (ev: MessageEvent) => {
         binary: binaryMode,
         topByte: binaryMode && totalRows > 0 ? (rowCache.get(firstRowIdx)?.offset ?? firstRowIdx * bytesPerRow) : -1,
         firstRowGapCount: binaryMode && topRow ? topRow.ct.querySelectorAll('.cell.gap').length : 0,
+        rowContentWidth,
+        scrollWidth: scroller.scrollWidth,
+        clientWidth: scroller.clientWidth,
         scrollTop: scroller.scrollTop,
       };
       vscode.postMessage(probe);
