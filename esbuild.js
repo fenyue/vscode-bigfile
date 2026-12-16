@@ -27,6 +27,9 @@ async function main() {
     outfile: 'out/webview.bundle.js',
     minify: production,
     sourcemap: false, // never ship sourcemaps inside the injected webview HTML
+    // Test probe (T11c) compiles to `if (true)` in dev/test builds and is
+    // dead-code eliminated from production bundles (`if (false)`).
+    define: { __BIGFILE_PROBE__: production ? 'false' : 'true' },
     logLevel: 'info',
   });
   if (watch) {

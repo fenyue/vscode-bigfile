@@ -163,6 +163,7 @@ interface RawWebviewLike {
 
 interface BinaryProbeHost {
   selMessages: number;
+  lastSelectionChanged?: { anchor: number; focus: number };
   send(action: string, params?: Record<string, unknown>): Promise<ProbeData>;
   dispose(): void;
 }
@@ -183,7 +184,13 @@ function attachBinaryProbe(panel: PanelBridge): BinaryProbeHost {
           reject(new Error(`binary probe timeout action=${action} id=${id}`));
         }, 30000);
         pending.set(id, { resolve, reject, timer });
-        void webview.postMessage({ type: 'binaryTestAction', id, action, params: params ?? {} });
+        void webview.postMessage({ type: 'binaryTestAction', id, action, params: params ?? {} }).then(undefined, (err: unknown) => {
+          const p = pending.get(id);
+          if (!p) return;
+          pending.delete(id);
+          clearTimeout(p.timer);
+          p.reject(err instanceof Error ? err : new Error(String(err)));
+        });
       });
     },
     dispose() {
@@ -194,9 +201,12 @@ function attachBinaryProbe(panel: PanelBridge): BinaryProbeHost {
   };
   const sub = webview.onDidReceiveMessage((msg: unknown) => {
     if (!msg || typeof msg !== 'object') return;
-    const m = msg as { type?: string; id?: number; ok?: boolean; data?: ProbeData; error?: string };
+    const m = msg as { type?: string; id?: number; ok?: boolean; data?: ProbeData; error?: string; anchor?: number; focus?: number };
     if (m.type === 'selectionChanged') {
       host.selMessages++;
+      const anchor = Number(m.anchor);
+      const focus = Number(m.focus);
+      if (Number.isFinite(anchor) && Number.isFinite(focus)) host.lastSelectionChanged = { anchor, focus };
       return;
     }
     if (m.type === 'binaryTestResult' && typeof m.id === 'number') {
@@ -1070,10 +1080,79 @@ export async function run(): Promise<void> {
       const batch = await bprobe.send('dragBatch', { steps: 120 });
       await sleep(120);
       const batchSelDelta = bprobe.selMessages - selBeforeBatch;
+      const batchLastSel = bprobe.lastSelectionChanged ? { ...bprobe.lastSelectionChanged } : undefined;
       const selBeforeLarge = bprobe.selMessages;
       const large = await bprobe.send('dragLarge', { steps: 120, sweepSteps: 20, intervalMs: 8, rowsPerScroll: 1 });
       await sleep(120);
       const largeSelDelta = bprobe.selMessages - selBeforeLarge;
+      const largeLastSel = bprobe.lastSelectionChanged ? { ...bprobe.lastSelectionChanged } : undefined;
+
+      // edit-mode cursor frame + contextmenu cursor sync (single .cur on the clicked cell)
+      bp.enableEditForTest();
+      let editReady = false;
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const st = await bprobe.send('state');
+        if (st.editMode === true) {
+          editReady = true;
+          break;
+        }
+        await sleep(50);
+      }
+      assert.ok(editReady, 'binary edit mode must be enabled before the cursor probe');
+      await bprobe.send('reset');
+      const editClick = await bprobe.send('click', { byte: 8, zone: 'hex' });
+      const cmCell = await bprobe.send('contextmenu', { target: 'byte', byte: 3, zone: 'hex' });
+
+      // sticky gutter after horizontal scroll: click in the pinned gutter must
+      // map to the row's first hex column, not to the occluded column beneath.
+      await cfg.update('binary.bytesPerRow', 32, vscode.ConfigurationTarget.Global);
+      for (let attempt = 0; attempt < 40 && bp.bytesPerRowForTest() !== 32; attempt++) await sleep(50);
+      assert.equal(bp.bytesPerRowForTest(), 32, 'bytesPerRow config must hot-apply to 32 for sticky gutter probe');
+      await sleep(120);
+      const sticky = await bprobe.send('stickyGutter', { scrollLeft: 300 });
+      await cfg.update('binary.bytesPerRow', 16, vscode.ConfigurationTarget.Global);
+      for (let attempt = 0; attempt < 40 && bp.bytesPerRowForTest() !== 16; attempt++) await sleep(50);
+      assert.equal(bp.bytesPerRowForTest(), 16, 'bytesPerRow config must hot-apply back to 16');
+      await sleep(120);
+
+      // small binary panel (64 bytes fits the viewport): blank-area contextmenu
+      // / below-content blank clicks must not clamp into bytes or steal focus.
+      const fSmall = makeFile('bin-small.dat', Buffer.alloc(64, 0x2e));
+      let smallPanel: PanelBridge | undefined;
+      let bprobeSmall: BinaryProbeHost | undefined;
+      let small: Record<string, unknown> = {};
+      try {
+        smallPanel = (await vscode.commands.executeCommand(
+          'viewbigfile.openAsBinary',
+          vscode.Uri.file(fSmall),
+        )) as PanelBridge | undefined;
+        assert.ok(smallPanel, 'openAsBinary must return the small fixture panel');
+        await smallPanel.getReady();
+        await sleep(200);
+        bprobeSmall = attachBinaryProbe(smallPanel);
+        await bprobeSmall.send('reset');
+        const cmGutterEmpty = await bprobeSmall.send('contextmenu', { target: 'gutter' });
+        const cmRightEmpty = await bprobeSmall.send('contextmenu', { target: 'rightBlank' });
+        const cmBelowEmpty = await bprobeSmall.send('contextmenu', { target: 'belowContent' });
+        await bprobeSmall.send('reset');
+        await bprobeSmall.send('click', { byte: 4, zone: 'hex' });
+        await bprobeSmall.send('click', { byte: 10, zone: 'hex', shiftKey: true });
+        const cmGutterSel = await bprobeSmall.send('contextmenu', { target: 'gutter' });
+        const cmRightSel = await bprobeSmall.send('contextmenu', { target: 'rightBlank' });
+        const cmBelowSel = await bprobeSmall.send('contextmenu', { target: 'belowContent' });
+        await bprobeSmall.send('reset');
+        const blankClick = await bprobeSmall.send('blankClick');
+        small = { cmGutterEmpty, cmRightEmpty, cmBelowEmpty, cmGutterSel, cmRightSel, cmBelowSel, blankClick };
+      } finally {
+        bprobeSmall?.dispose();
+        smallPanel?.dispose();
+        await sleep(150);
+        try {
+          fs.rmSync(path.dirname(fSmall), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        } catch (e) {
+          console.log(`INTEGRATION WARNING: small fixture cleanup failed: ${String(e)}`);
+        }
+      }
 
       const snapBrief = (s: ProbeData): Record<string, unknown> => ({
         anchor: s.anchorByte,
@@ -1139,8 +1218,12 @@ export async function run(): Promise<void> {
       console.log(
         `HEXSEL-BIGFILE PROBE dragBatch ${JSON.stringify({
           stepStats: batch.stepStats,
+          combinedStats: batch.combinedStats,
+          flushStats: batch.flushStats,
+          frameIntervalStats: batch.frameIntervalStats,
           selBytes: batch.selBytes,
           selMessages: batchSelDelta,
+          lastSelectionChanged: batchLastSel,
           post: snapBrief(batch.post),
           counts: {
             created: batch.totalCounts.created,
@@ -1153,9 +1236,15 @@ export async function run(): Promise<void> {
       console.log(
         `HEXSEL-BIGFILE PROBE dragLarge ${JSON.stringify({
           stepStats: large.stepStats,
+          combinedStats: large.combinedStats,
+          flushStats: large.flushStats,
+          frameIntervalStats: large.frameIntervalStats,
           selBytes: large.selBytes,
           selMessages: largeSelDelta,
           rowsScrolled: large.rowsScrolled,
+          fromByte: large.fromByte,
+          toByte: large.toByte,
+          lastSelectionChanged: largeLastSel,
           post: snapBrief(large.post),
           counts: {
             created: large.totalCounts.created,
@@ -1163,6 +1252,66 @@ export async function run(): Promise<void> {
             rowAppends: large.totalCounts.rowAppends,
             layoutReads: binaryProbeLayoutReads(large.totalCounts),
           },
+        })}`,
+      );
+      console.log(
+        `HEXSEL-BIGFILE PROBE editCursor ${JSON.stringify({
+          editClick: {
+            point: editClick.point,
+            hitTarget: editClick.hitTarget,
+            downPrevented: editClick.downPrevented,
+            down: snapBrief(editClick.afterDown),
+            up: snapBrief(editClick.afterUp),
+            curCount: editClick.afterDown.curCount,
+            curBytes: editClick.afterDown.curBytes,
+            curZones: editClick.afterDown.curZones,
+            curUpCount: editClick.afterUp.curCount,
+            editMode: editClick.afterDown.editMode,
+          },
+          cmCell: {
+            point: cmCell.point,
+            hitTarget: cmCell.hitTarget,
+            prevented: cmCell.prevented,
+            menuVisible: cmCell.menuVisible,
+            before: snapBrief(cmCell.before),
+            after: snapBrief(cmCell.after),
+            curCount: cmCell.after.curCount,
+            curBytes: cmCell.after.curBytes,
+            curZones: cmCell.after.curZones,
+          },
+        })}`,
+      );
+      console.log(
+        `HEXSEL-BIGFILE PROBE stickyGutter ${JSON.stringify({
+          requestedScrollLeft: sticky.requestedScrollLeft,
+          scrollLeft: sticky.scrollLeft,
+          maxLeft: sticky.maxLeft,
+          expectedByte: sticky.expectedByte,
+          point: sticky.point,
+          hitTarget: sticky.hitTarget,
+          downPrevented: sticky.downPrevented,
+          afterDown: snapBrief(sticky.afterDown),
+          afterUp: snapBrief(sticky.afterUp),
+          curCount: sticky.afterDown.curCount,
+        })}`,
+      );
+      console.log(`HEXSEL-BIGFILE PROBE smallPanel ${JSON.stringify(small)}`);
+      console.log(
+        `HEXSEL-BIGFILE PROBE checks ${JSON.stringify({
+          editCurOk:
+            editClick.afterDown.curCount === 1 &&
+            Array.isArray(editClick.afterDown.curBytes) &&
+            editClick.afterDown.curBytes[0] === 8,
+          cmCellCurOk:
+            cmCell.after.curCount === 1 &&
+            Array.isArray(cmCell.after.curBytes) &&
+            cmCell.after.curBytes[0] === 3,
+          stickyOk: sticky.downPrevented === true && sticky.afterDown.anchorByte === sticky.expectedByte,
+          combinedP95Ok: Number(large.combinedStats?.p95) < 2 && Number(batch.combinedStats?.p95) < 2,
+          lastSelBatchOk:
+            batchLastSel?.anchor === batch.post.anchorByte && batchLastSel?.focus === batch.post.focusByte,
+          lastSelLargeOk:
+            largeLastSel?.anchor === large.post.anchorByte && largeLastSel?.focus === large.post.focusByte,
         })}`,
       );
 
@@ -1193,13 +1342,15 @@ export async function run(): Promise<void> {
       assert.equal(loading.downPrevented, true, 'loading-row pointerdown must preventDefault');
       assert.ok(Number(loading.afterDown.anchorByte) >= 0, 'click on an unloaded row must still set the anchor');
       assert.equal(loading.afterDown.focusByte, loading.afterDown.anchorByte, 'loading click must collapse anchor=focus');
+      assert.equal(loading.painted, true, 'selection must be painted once the loading row data arrives');
+      assert.ok(Number(loading.afterLoad.selCount) >= 2, 'loaded selection must paint both zones');
+      const loadingBpr = Number(loading.before.bytesPerRow);
+      assert.ok(loadingBpr > 0, 'loading probe snapshot must expose bytesPerRow');
       assert.equal(
-        Math.floor(Number(loading.afterDown.anchorByte) / 16),
+        Math.floor(Number(loading.afterDown.anchorByte) / loadingBpr),
         loading.expectedRow,
         `loading click row must come from coordinate math (expected row ${loading.expectedRow}, got byte ${loading.afterDown.anchorByte})`,
       );
-      assert.equal(loading.painted, true, 'selection must be painted once the loading row data arrives');
-      assert.ok(Number(loading.afterLoad.selCount) >= 2, 'loaded selection must paint both zones');
 
       // lost pointerup / buttons=0 guard
       assert.equal(stuck.afterDown.anchorByte, 0, 'stuck-drag down anchors byte 0');
@@ -1230,20 +1381,90 @@ export async function run(): Promise<void> {
       assert.equal(batch.post.anchorByte, batch.fromByte, 'batch drag anchor is the first clicked byte');
       assert.equal(batch.post.focusByte, batch.toByte, 'batch drag focus lands on the last target byte');
       assert.equal(batch.post.dragging, false, 'batch drag pointerup ends dragging');
+      assert.equal(batch.selBytes, Number(batch.post.focusByte) - Number(batch.post.anchorByte) + 1, 'batch selBytes matches anchor..focus');
+      assert.ok(
+        Number(batch.combinedStats.p95) < 2,
+        `batch drag combined per-step+frame P95 must stay under 2ms (got ${batch.combinedStats.p95})`,
+      );
 
       // ~120 steps/sec drag across ~2000 bytes with scrolling
       assert.equal(large.intervalMs, 8, 'large drag uses an ~8ms (120Hz) step cadence');
-      assert.ok(
-        Number(large.selBytes) >= 1900 && Number(large.selBytes) <= 2300,
-        `large drag must select ~2000 bytes (got ${large.selBytes})`,
+      const largeBpr = Number(large.post.bytesPerRow);
+      assert.ok(largeBpr > 0, 'large drag snapshot must expose bytesPerRow');
+      const expectedLargeFocus = Number(large.toByte) + Number(large.rowsScrolled) * largeBpr;
+      const expectedLargeSelBytes = expectedLargeFocus - Number(large.fromByte) + 1;
+      assert.equal(large.post.anchorByte, large.fromByte, 'large drag anchor is the first clicked byte');
+      assert.equal(
+        large.post.focusByte,
+        expectedLargeFocus,
+        `large drag focus must land on toByte + rowsScrolled * bytesPerRow (got ${large.post.focusByte})`,
       );
-      assert.ok(Number(large.stepStats.p95) < 2, `large drag per-step P95 must stay under 2ms (got ${large.stepStats.p95})`);
+      assert.equal(large.selBytes, expectedLargeSelBytes, 'large drag selBytes matches the derived span');
+      assert.equal(large.selBytes, Number(large.post.focusByte) - Number(large.post.anchorByte) + 1, 'large selBytes matches anchor..focus');
+      assert.ok(Number(large.stepStats.p95) < 2, `large drag per-step dispatch P95 must stay under 2ms (got ${large.stepStats.p95})`);
+      assert.ok(
+        Number(large.combinedStats.p95) < 2,
+        `large drag combined per-step+frame P95 must stay under 2ms (got ${large.combinedStats.p95})`,
+      );
+      assert.ok(Number(large.flushStats.n) > 0, 'large drag must schedule at least one coalesced rAF flush inside the frame budget');
       assert.equal(large.totalCounts.rowTextWrites, 0, 'large drag pointer path must not rewrite row text');
       assert.equal(large.totalCounts.rowAppends, 0, 'large drag pointer path must not rebuild row DOM');
       assert.ok(Number(large.totalCounts.created) <= 8, `large drag must not create row elements (got ${large.totalCounts.created})`);
       assert.equal(binaryProbeLayoutReads(large.totalCounts), 0, 'large drag pointer path must do zero layout reads');
       assert.equal(large.post.dragging, false, 'large drag pointerup ends dragging');
       assert.ok(largeSelDelta >= 1 && largeSelDelta <= Number(large.steps) + 2, `large drag selection posts stay bounded (got ${largeSelDelta})`);
+
+      // last selectionChanged payload equals the webview state after settling
+      assert.ok(batchLastSel, 'batch drag must post a selectionChanged message');
+      assert.equal(batchLastSel.anchor, batch.post.anchorByte, 'last batch selectionChanged anchor must match the webview state');
+      assert.equal(batchLastSel.focus, batch.post.focusByte, 'last batch selectionChanged focus must match the webview state');
+      assert.ok(largeLastSel, 'large drag must post a selectionChanged message');
+      assert.equal(largeLastSel.anchor, large.post.anchorByte, 'last large selectionChanged anchor must match the webview state');
+      assert.equal(largeLastSel.focus, large.post.focusByte, 'last large selectionChanged focus must match the webview state');
+
+      // edit mode: pointerdown click and contextmenu move the single .cur frame
+      assert.equal(editClick.afterDown.curCount, 1, 'edit-mode click must leave exactly one .cur cell');
+      assert.deepEqual(editClick.afterDown.curBytes, [8], 'edit-mode click must move .cur to the clicked byte');
+      assert.deepEqual(editClick.afterDown.curZones, ['hex'], 'edit-mode click must put .cur on the clicked hex cell only');
+      assert.equal(editClick.afterUp.curCount, 1, 'edit-mode click release must keep a single .cur cell');
+      assert.equal(cmCell.after.curCount, 1, 'edit-mode contextmenu collapse must leave exactly one .cur cell');
+      assert.deepEqual(cmCell.after.curBytes, [3], 'edit-mode contextmenu must move .cur to the clicked byte');
+      assert.deepEqual(cmCell.after.curZones, ['hex'], 'edit-mode contextmenu must put .cur on the clicked hex cell only');
+      assert.equal(cmCell.after.anchorByte, 3, 'edit-mode contextmenu outside selection collapses anchor');
+      assert.equal(cmCell.after.focusByte, 3, 'edit-mode contextmenu outside selection collapses focus');
+      assert.equal(cmCell.menuVisible, true, 'edit-mode contextmenu on a cell must open the menu');
+
+      // sticky gutter after horizontal scroll maps to the row's first column
+      assert.ok(Number(sticky.scrollLeft) > 0, 'sticky gutter probe needs horizontal scroll');
+      assert.equal(sticky.downPrevented, true, 'sticky gutter pointerdown must preventDefault');
+      assert.equal(sticky.afterDown.anchorByte, sticky.expectedByte, 'sticky gutter click must select the row first byte');
+      assert.equal(sticky.afterDown.focusByte, sticky.expectedByte, 'sticky gutter click must set focus to the row first byte');
+
+      // small panel: blank contextmenu / below-content clicks do not clamp to bytes
+      const sm = small as Record<string, ProbeData>;
+      for (const name of ['cmGutterEmpty', 'cmRightEmpty', 'cmBelowEmpty']) {
+        const cm = sm[name];
+        assert.equal(cm.menuVisible, false, `contextmenu on empty ${name} must not open the menu`);
+        assert.equal(cm.after.anchorByte, -1, `contextmenu on empty ${name} must keep anchor empty`);
+        assert.equal(cm.after.focusByte, -1, `contextmenu on empty ${name} must keep focus empty`);
+        assert.equal(cm.after.selCount, 0, `contextmenu on empty ${name} must not paint a selection`);
+      }
+      const expectedPreservedSel = (10 - 4 + 1) * 2; // two zones (hex + ascii) paint both cells of each byte
+      for (const name of ['cmGutterSel', 'cmRightSel', 'cmBelowSel']) {
+        const cm = sm[name];
+        assert.equal(cm.menuVisible, true, `contextmenu on ${name} with a selection must open the menu`);
+        assert.equal(cm.before.anchorByte, 4, `${name} fixture must start anchored at byte 4`);
+        assert.equal(cm.after.anchorByte, 4, `contextmenu on ${name} must preserve the selection anchor`);
+        assert.equal(cm.after.focusByte, 10, `contextmenu on ${name} must preserve the selection focus`);
+        assert.equal(cm.after.selCount, expectedPreservedSel, `contextmenu on ${name} must preserve painted cells`);
+      }
+      const blankClick = sm.blankClick;
+      assert.equal(blankClick.downPrevented, false, 'pointerdown below content must not preventDefault');
+      assert.equal(blankClick.afterDown.anchorByte, -1, 'blank click below content must not set an anchor');
+      assert.equal(blankClick.afterDown.focusByte, -1, 'blank click below content must not set a focus');
+      assert.equal(blankClick.afterDown.selCount, 0, 'blank click below content must not paint a selection');
+      assert.notEqual(blankClick.activeAfterId, 'scroller', 'blank click below content must not steal focus to the scroller');
+      assert.equal(blankClick.afterUp.dragging, false, 'blank click below content must not leave dragging active');
 
       console.log('hexsel-bigfile PASS');
     } finally {
