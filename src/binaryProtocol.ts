@@ -190,6 +190,35 @@ export function rowOfByte(offset: number, bytesPerRow: number): number {
   return Math.floor(offset / bytesPerRow);
 }
 
+/** Row index → byte offset of that row's first byte; degenerate inputs clamp to 0. */
+export function byteOffsetOfRow(row: number, bytesPerRow: number): number {
+  if (!Number.isFinite(row) || row < 0 || !(bytesPerRow > 0)) return 0;
+  return Math.floor(row) * Math.floor(bytesPerRow);
+}
+
+/**
+ * Largest index whose line-start offset is <= `offset` (binary search over
+ * ascending known starts, e.g. a `lines` batch). Returns -1 when no start is
+ * <= offset, or for empty/invalid input. Offsets beyond 2^31 stay exact.
+ */
+export function lineForByteOffset(offsets: readonly number[], offset: number): number {
+  if (!Number.isFinite(offset) || offset < 0) return -1;
+  let lo = 0;
+  let hi = offsets.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const start = offsets[mid];
+    if (typeof start === 'number' && Number.isFinite(start) && start >= 0 && start <= offset) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return found;
+}
+
 /** Viewport re-anchor across a bytesPerRow hot-switch (config event): the
  * top row index only marks the same spot on the new grid if converted through
  * its byte offset first (row × old bpr → rowOfByte ÷ new bpr) — 16→32 halves

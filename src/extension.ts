@@ -92,6 +92,17 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('viewbigfile.zoomReset', () => {
       activeViewerPanel()?.zoomBy(0);
     }),
+    // T12a: mode-switch commands act on the active bigfile panel only; the
+    // webview reports its top byte offset and dirty flag via toggleMode.
+    vscode.commands.registerCommand('viewbigfile.toggleMode', () => {
+      activeViewerPanel()?.requestModeSwitch();
+    }),
+    vscode.commands.registerCommand('viewbigfile.switchToText', () => {
+      activeViewerPanel()?.requestModeSwitch('text');
+    }),
+    vscode.commands.registerCommand('viewbigfile.switchToBinary', () => {
+      activeViewerPanel()?.requestModeSwitch('binary');
+    }),
   );
 
   // Offer the viewer when a huge text document gets opened in the built-in

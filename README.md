@@ -25,6 +25,18 @@ and data dumps.
   byte string or the decoded content, cut (overwrite `0x00`, length never
   changes) and paste at the selection. Saving patches the bytes in place and
   goes through the same backup prompt as the text view.
+- **Mode switch button (text ⇄ hex)** — the toolbar button before **Search**
+  switches the same tab between the text and hex views (label **Hex** in text
+  mode, **Text** in binary mode), as do the commands `viewbigfile.toggleMode`,
+  `viewbigfile.switchToText` and `viewbigfile.switchToBinary`. The other view
+  opens in the same editor column and keeps your place by byte offset: text
+  line start → hex row `floor(offset / bytesPerRow)` and hex row start → the
+  text line containing that offset (located with a binary search; corrected
+  once after the background index finishes if you have not scrolled). If
+  there are unsaved edits, a confirmation offers **Save and Switch**,
+  **Discard Changes and Switch** or **Cancel**; a failed save or Cancel keeps
+  the current panel and its edits. Panel titles follow the mode
+  (`HEX — file.log` / `file.log`).
 - **Search & replace (text view)** — whole-file streaming search with
   progress, plus single/all replace from the Find dialog; replace-all re-scans
   in rounds and never touches lines you edited by hand.

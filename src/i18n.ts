@@ -93,6 +93,13 @@ export interface BigFileStrings extends WebviewStrings {
   /** Binary-mode overwrite edit confirmation (host prompt only). */
   readonly editWarnTitleBinary: string;
   readonly editWarnDetailBinary: string;
+  // T12a: mode-switch button labels (webview) + dirty confirmation (host)
+  readonly switchToHex: string;
+  readonly switchToText: string;
+  readonly modeSwitchDirtyTitle: string;
+  readonly modeSwitchDirtyDetail: string;
+  readonly modeSwitchSave: string;
+  readonly modeSwitchDiscard: string;
 }
 
 const en: BigFileStrings = {
@@ -193,6 +200,13 @@ const en: BigFileStrings = {
   editWarnTitleBinary: 'Enable overwrite edit mode?',
   editWarnDetailBinary:
     'Overwrite editing replaces bytes in place. Type hex digits (hex zone) or printable characters (ASCII zone) to overwrite the current byte; Ctrl+Z undoes pending edits. Save patches modified bytes in place — the file size never changes.',
+  switchToHex: 'Hex',
+  switchToText: 'Text',
+  modeSwitchDirtyTitle: 'Unsaved changes — switch view mode?',
+  modeSwitchDirtyDetail:
+    'Switching opens this file in the other view mode. Save your changes first, or discard them to switch.',
+  modeSwitchSave: 'Save and Switch',
+  modeSwitchDiscard: 'Discard Changes and Switch',
 };
 
 const zh: BigFileStrings = {
@@ -293,6 +307,13 @@ const zh: BigFileStrings = {
   editWarnTitleBinary: '开启覆盖式编辑？',
   editWarnDetailBinary:
     '覆盖式编辑：直接就地替换字节。在十六进制区输入 hex 位或在 ASCII 区输入可见字符即可覆写当前字节；Ctrl+Z 撤销待保存的修改。保存时就地写回修改的字节，文件大小不会改变。',
+  switchToHex: '十六进制',
+  switchToText: '文本',
+  modeSwitchDirtyTitle: '有未保存的修改，切换视图模式？',
+  modeSwitchDirtyDetail:
+    '切换会以另一种视图模式重新打开该文件。请先保存修改，或放弃修改后切换。',
+  modeSwitchSave: '保存并切换',
+  modeSwitchDiscard: '放弃修改并切换',
 };
 
 export function loadStrings(language: string): BigFileStrings {
@@ -332,6 +353,8 @@ export function webviewStrings(
   readonly copyByteString: string;
   readonly cut: string;
   readonly paste: string;
+  readonly switchToHex: string;
+  readonly switchToText: string;
 } {
   return {
     search: s.search,
@@ -386,5 +409,7 @@ export function webviewStrings(
     copyByteString: s.copyByteString,
     cut: s.cut,
     paste: s.paste,
+    switchToHex: s.switchToHex,
+    switchToText: s.switchToText,
   };
 }

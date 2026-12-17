@@ -93,6 +93,8 @@ export interface InitMsg {
   /** User zoom in px; 0 = follow the theme's editor font size. */
   fontSize: number;
   strings: WebviewStrings;
+  /** Viewport byte offset to restore after a mode-switch replacement. */
+  initialByteOffset?: number;
 }
 export interface LinesMsg {
   type: 'lines';
@@ -114,6 +116,8 @@ export interface ScanProgressMsg {
   totalLines: number;
   /** Longest line content so far in bytes — wrap-mode row sizing. */
   maxLineBytes: number;
+  /** True on the final progress report when the background scan finished. */
+  scanDone?: boolean;
 }
 export interface SearchProgressMsg {
   type: 'searchProgress';
@@ -182,6 +186,8 @@ export interface ConfigMsg {
   language: string;
   wordWrap: boolean;
   wrapLines: number;
+  /** Viewport byte offset to restore (mode-switch replacement; init also carries it). */
+  initialByteOffset?: number;
 }
 export interface ToastMsg {
   type: 'toast';
@@ -211,7 +217,15 @@ export type HostToWebviewMsg =
   /** Explicit zoom from the host (0 = follow the theme editor font size). */
   | { type: 'fontSize'; size: number }
   /** Step the current size by ±1 px — the webview owns the baseline. */
-  | { type: 'fontSizeStep'; dir: 1 | -1 };
+  | { type: 'fontSizeStep'; dir: 1 | -1 }
+  /** T12a: host command asks the webview to report its viewport byte offset
+   * and dirty flag via a `toggleMode` reply (target omitted = flip mode). */
+  | RequestModeSwitchMsg;
+
+export interface RequestModeSwitchMsg {
+  type: 'requestModeSwitch';
+  target?: 'text' | 'binary';
+}
 
 // ---- webview → host ----
 export interface ReqLinesMsg {
@@ -260,6 +274,15 @@ export interface SetFontSizeMsg {
   size: number;
 }
 
+/** T12a: toolbar button / host mode-switch request reports the current mode
+ * target, the top visible row's start byte offset, and the webview dirty flag. */
+export interface ToggleModeMsg {
+  type: 'toggleMode';
+  target: 'text' | 'binary';
+  topByteOffset: number;
+  dirty: boolean;
+}
+
 export type WebviewToHostMsg =
   | { type: 'ready' }
   | ReqLinesMsg
@@ -273,4 +296,5 @@ export type WebviewToHostMsg =
   | SetEncodingMsg
   | GotoLineRequestMsg
   | SetWordWrapMsg
-  | SetFontSizeMsg;
+  | SetFontSizeMsg
+  | ToggleModeMsg;

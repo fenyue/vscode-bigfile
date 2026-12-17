@@ -151,6 +151,9 @@ const COMMAND_IDS = [
   'viewbigfile.zoomIn',
   'viewbigfile.zoomOut',
   'viewbigfile.zoomReset',
+  'viewbigfile.toggleMode',
+  'viewbigfile.switchToText',
+  'viewbigfile.switchToBinary',
 ];
 
 const mkCtx = (): {
@@ -166,7 +169,7 @@ const mkCtx = (): {
   },
 });
 
-test('activate registers all 13 viewbigfile commands and subscribes to document opens', () => {
+test('activate registers all 16 viewbigfile commands and subscribes to document opens', () => {
   ext.activate(mkCtx());
   const calls = stub.__calls as { commands: string[]; docOpenHandler?: (doc: { uri: { scheme: string; fsPath: string } }) => void };
   const unique = [...new Set(calls.commands)];

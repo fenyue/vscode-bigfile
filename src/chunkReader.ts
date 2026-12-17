@@ -52,6 +52,11 @@ export class ChunkReader implements RandomReadFile {
     return this.cache.size;
   }
 
+  /** True once close() released the descriptor. */
+  get isClosed(): boolean {
+    return this.fd < 0;
+  }
+
   close(): void {
     if (this.fd >= 0) {
       const fd = this.fd;

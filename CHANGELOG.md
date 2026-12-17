@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.4 — 2026-12-17
+
+### Added
+
+- **文本 ⇄ 十六进制模式切换（T12a）**：工具栏在 Search 按钮之前新增切换按钮（文本模式显示「十六进制 / Hex」，二进制模式显示「文本 / Text」），点击后在同一 viewColumn 内以另一模式重新打开同一文件（面板标题随模式为 `HEX — 文件名` / `文件名`），并按顶部行字节偏移保持阅读位置：文本行首偏移 → 十六进制行 `floor(offset / bytesPerRow)`；十六进制行首偏移 → 文本中含该偏移的行（首批行到达后二分查找；后台索引未完成时先按已扫描部分定位，扫描完成后若用户未滚动（`interactionGen` 未变）再校正一次）。未保存修改（文本 `session` 或二进制 `hexEdits`）切换前弹出三选确认（保存并切换 / 放弃修改并切换 / 取消），保存失败或取消不切换。旧面板确定性释放 indexer、reader、监听与缓存，同一文件只保留一个面板。命令面板新增 `viewbigfile.toggleMode`、`viewbigfile.switchToText`、`viewbigfile.switchToBinary`（非 bigfile 面板激活时忽略）。协议只增不改：新增 webview→host `toggleMode{ target, topByteOffset, dirty }`、host→webview `requestModeSwitch`，`init`/`config` 增加可选 `initialByteOffset`，`scanProgress` 增加可选 `scanDone`。新增纯函数单测（`lineForByteOffset` / `byteOffsetOfRow`）与集成用例 `mode-switch PASS`。
+
 ## 0.4.3 — 2026-12-16
 
 ### Fixed

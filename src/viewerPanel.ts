@@ -191,6 +191,20 @@ export interface TextProbeSnapshot {
 export interface BigFileViewerPanel {
   probeWebviewForTest(timeoutMs?: number, setScrollLeft?: number): Promise<WebviewProbeMsg>;
   probeTextForTest(req: TextProbeRequest, timeoutMs?: number): Promise<TextProbeSnapshot>;
+  viewColumnForTest(): number;
+  resourceStatsForTest(): {
+    panels: number;
+    disposed: boolean;
+    readerClosed: boolean;
+    disposables: number;
+    active: boolean;
+  };
+  setModeSwitchPromptForTest(
+    fn:
+      | ((title: string, detail: string, options: string[]) => string | undefined | Promise<string | undefined>)
+      | undefined,
+  ): void;
+  nextPanelForTest(): BigFileViewerPanel | undefined;
 }
 
 interface SearchHit {
@@ -270,6 +284,8 @@ export function createOrShow(
   context: vscode.ExtensionContext,
   config: ViewerConfig,
   binary = false,
+  initialByteOffset?: number,
+  viewColumn?: vscode.ViewColumn,
 ): BigFileViewerPanel {
   const key = uri.toString();
   const existing = panels.get(key);
@@ -281,7 +297,7 @@ export function createOrShow(
     existing.dispose();
     panels.delete(key); // disposeInternal may land on a later tick
   }
-  const panel = new BigFileViewerPanel(uri, context, config, binary);
+  const panel = new BigFileViewerPanel(uri, context, config, binary, initialByteOffset, viewColumn);
   if (!panel.disposed) panels.set(key, panel); // ctor disposes itself on open failure
   return panel;
 }
@@ -302,6 +318,8 @@ body { display: flex; flex-direction: column;
   background: var(--vscode-button-background, #0e639c); border: none; padding: 2px 8px; cursor: pointer; }
 #toolbar button.secondary { color: var(--vscode-button-secondaryForeground, #ccc);
   background: var(--vscode-button-secondaryBackground, #3a3d41); }
+#toolbar button.mode-toggle { color: var(--vscode-button-secondaryForeground, #ccc);
+  background: var(--vscode-button-secondaryBackground, #3a3d41); border-radius: 2px; }
 #toolbar button.dirty { outline: 2px solid var(--vscode-editorWarning-foreground, #cca700); }
 #toolbar button.on { outline: 2px solid var(--vscode-button-background, #0e639c); }
 #toolbar button.wrap.on { outline: none; font-weight: 600;
@@ -546,6 +564,11 @@ export class BigFileViewerPanel {
    * re-entrant saves must wait, or they interleave with the patch snapshot,
    * the session clear and the reopen — a torn file lands on disk. */
   private saveBusy = false;
+  /** Serialized inline line commits: a mode switch waits for them before
+   * judging dirty/saving, so it cannot run ahead of the last editLine. */
+  private editChain: Promise<void> = Promise.resolve();
+  /** Mode-switch replacement viewport offset (init carries it to the webview). */
+  private readonly initialByteOffset: number | undefined;
   /** Original-coordinate offsets of hits already replaced (idempotency). */
   private readonly replacedOffsets = new Set<number>();
   /** Line → cumulative char delta replace patches contributed to the overlay
@@ -560,11 +583,24 @@ export class BigFileViewerPanel {
   /** T11a text probe waiters live on the dev-only prototype hook so production
    * bundles keep no probe state fields at all. */
 
-  constructor(uri: vscode.Uri, context: vscode.ExtensionContext, config: ViewerConfig, binary = false) {
+  constructor(
+    uri: vscode.Uri,
+    context: vscode.ExtensionContext,
+    config: ViewerConfig,
+    binary = false,
+    initialByteOffset?: number,
+    viewColumn?: vscode.ViewColumn,
+  ) {
     this.uri = uri;
     this.context = context;
     this.config = config;
     this.binaryMode = binary;
+    this.initialByteOffset =
+      typeof initialByteOffset === 'number' &&
+      Number.isFinite(initialByteOffset) &&
+      initialByteOffset >= 0
+        ? Math.floor(initialByteOffset)
+        : undefined;
     this.bytesPerRow = config.binaryBytesPerRow;
     this.bytesPerGroup = parseBytesPerGroup(config.binaryBytesPerGroup);
     this.syntaxHighlight = config.syntaxHighlight !== false;
@@ -586,7 +622,7 @@ export class BigFileViewerPanel {
     this.panel = vscode.window.createWebviewPanel(
       'viewbigfile.viewer',
       this.binaryMode ? this.S.binaryTitle(path.basename(uri.fsPath)) : path.basename(uri.fsPath),
-      vscode.ViewColumn.Active,
+      viewColumn ?? vscode.ViewColumn.Active,
       { enableScripts: true, retainContextWhenHidden: true },
     );
     this.disposables.push(
@@ -722,6 +758,7 @@ export class BigFileViewerPanel {
       lines: p.lines,
       totalLines: this.indexer.totalLines,
       maxLineBytes: p.maxLineBytes,
+      scanDone: this.indexer.scanDone,
     });
   }
 
@@ -892,27 +929,13 @@ export class BigFileViewerPanel {
         void this.toggleEdit();
         break;
       case 'editLine':
-        void this.handleEditLine(m.line, m.newContent).catch(async (err) => {
-          // Roll the row back in the webview: the commit already replaced the
-          // DOM text, but nothing was applied to the session.
-          const prev = this.overlay.get(m.line);
-          if (prev !== undefined) {
-            this.post({ type: 'lineUpdated', line: m.line, text: this.clipText(prev), total: prev.length });
-          } else {
-            try {
-              const r = await this.indexer.getLines(m.line, 1, this.maxChars());
-              if (r.lines.length > 0) {
-                this.post({ type: 'lineUpdated', line: m.line, text: r.lines[0], total: r.totals[0] });
-              }
-            } catch {
-              /* reader may be mid-save; the next fetch repaints the row */
-            }
-          }
-          void vscode.window.showErrorMessage(this.S.editFailed(String(err)));
-        });
+        this.queueEditLine(m.line, m.newContent);
         break;
       case 'save':
         void this.handleSave();
+        break;
+      case 'toggleMode':
+        void this.handleToggleModeRequest(m.target, m.topByteOffset, m.dirty === true);
         break;
       case 'copyText':
         // webview clipboard access is unreliable — always via the host
@@ -979,6 +1002,7 @@ export class BigFileViewerPanel {
       dirty: this.session.dirty,
       fontSize: this.userFontPx,
       strings: webviewStrings(this.S),
+      ...(this.initialByteOffset !== undefined ? { initialByteOffset: this.initialByteOffset } : {}),
       ...this.binaryExtras(),
     } as InitMsg;
   }
@@ -1412,6 +1436,31 @@ export class BigFileViewerPanel {
     this.editEnabled = v;
     void vscode.commands.executeCommand('setContext', 'viewbigfileEditable', v);
     this.post({ type: 'editMode', enabled: v });
+  }
+
+  /** Serialize inline line commits and keep the rollback contract: the webview
+   * already replaced the DOM text, but a rejected commit applies nothing. */
+  private queueEditLine(line: number, newContent: string): void {
+    this.editChain = this.editChain.then(async () => {
+      try {
+        await this.handleEditLine(line, newContent);
+      } catch (err) {
+        const prev = this.overlay.get(line);
+        if (prev !== undefined) {
+          this.post({ type: 'lineUpdated', line, text: this.clipText(prev), total: prev.length });
+        } else {
+          try {
+            const r = await this.indexer.getLines(line, 1, this.maxChars());
+            if (r.lines.length > 0) {
+              this.post({ type: 'lineUpdated', line, text: r.lines[0], total: r.totals[0] });
+            }
+          } catch {
+            /* reader may be mid-save; the next fetch repaints the row */
+          }
+        }
+        void vscode.window.showErrorMessage(this.S.editFailed(String(err)));
+      }
+    });
   }
 
   private async handleEditLine(line: number, newContent: string): Promise<void> {
@@ -1927,6 +1976,104 @@ export class BigFileViewerPanel {
     return { ok: true };
   }
 
+  // ---- mode switch (T12a) ----
+
+  /** Command/toolbar entry: the webview reports top byte offset + dirty via
+   * `toggleMode` (the host does not track scroll position). */
+  requestModeSwitch(target?: 'text' | 'binary'): void {
+    if (this.disposed || !this.webviewReady) return;
+    const want = target ?? (this.binaryMode ? 'text' : 'binary');
+    if ((want === 'binary') === this.binaryMode) return;
+    this.post({ type: 'requestModeSwitch', target: want });
+  }
+
+  private async handleToggleModeRequest(
+    target: unknown,
+    topByteOffset: unknown,
+    webviewDirty: boolean,
+  ): Promise<void> {
+    if (target !== 'text' && target !== 'binary') return; // fail-closed
+    const offset = typeof topByteOffset === 'number' && Number.isFinite(topByteOffset) ? topByteOffset : 0;
+    await this.switchMode(target, offset, webviewDirty);
+  }
+
+  /** Confirm (when dirty), dispose this panel, and open the other mode in the
+   * same view column at the viewport's byte offset. */
+  private async switchMode(target: 'text' | 'binary', topByteOffset: number, webviewDirty: boolean): Promise<void> {
+    if (this.disposed) return;
+    const targetBinary = target === 'binary';
+    if (targetBinary === this.binaryMode) return;
+    // Inline edits travel asynchronously: wait for the last one before judging
+    // dirty state or running the save path.
+    await this.editChain;
+    if (this.disposed) return;
+    const hostDirty = this.binaryMode ? this.binaryDirty() : this.session.dirty;
+    if (hostDirty || webviewDirty) {
+      const choice = await this.confirmModeSwitchDirty();
+      if (this.disposed || choice === 'cancel') return;
+      if (choice === 'save') {
+        const res = await this.handleSave(); // routes binary to handleBinarySave
+        if (!res.ok || this.disposed) return;
+      } else {
+        this.clearPendingEdits();
+      }
+    }
+    if (this.disposed) return;
+    const offset = Number.isFinite(topByteOffset) && topByteOffset > 0 ? Math.floor(topByteOffset) : 0;
+    const column = this.panel.viewColumn;
+    const next = createOrShow(this.uri, this.context, this.config, targetBinary, offset, column);
+    if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+      (this as unknown as { __nextPanelForTest?: BigFileViewerPanel }).__nextPanelForTest = next;
+    }
+    if (next !== this && !next.disposed) next.reveal();
+  }
+
+  /** Modal three-way dirty confirmation; dismissal or any unknown answer is cancel. */
+  private async confirmModeSwitchDirty(): Promise<'save' | 'discard' | 'cancel'> {
+    const title = this.S.modeSwitchDirtyTitle;
+    const detail = this.S.modeSwitchDirtyDetail;
+    const options = [this.S.modeSwitchSave, this.S.modeSwitchDiscard, this.S.cancel];
+    let pick: string | undefined;
+    let handled = false;
+    if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+      const hook = (
+        this as unknown as {
+          __modeSwitchPromptForTest?: (
+            title: string,
+            detail: string,
+            options: string[],
+          ) => string | undefined | Promise<string | undefined>;
+        }
+      ).__modeSwitchPromptForTest;
+      if (hook) {
+        pick = await hook(title, detail, options.slice());
+        handled = true;
+      }
+    }
+    if (!handled) {
+      pick = await vscode.window.showWarningMessage(title, { modal: true, detail }, ...options);
+    }
+    if (pick === this.S.modeSwitchSave) return 'save';
+    if (pick === this.S.modeSwitchDiscard) return 'discard';
+    return 'cancel';
+  }
+
+  /** Drop unsaved session edits (explicit discard before switching mode). */
+  private clearPendingEdits(): void {
+    if (this.binaryMode) {
+      this.hexEdits.clear();
+      this.hexSelection = undefined;
+      return;
+    }
+    this.session.clear();
+    this.overlay.clear();
+    this.linePatchOffset.clear();
+    this.replacedOffsets.clear();
+    this.replaceLineDelta.clear();
+    this.hits = [];
+    this.hitsTruncated = false;
+  }
+
   // ---- command surface ----
 
   saveFromCommand(): void {
@@ -2319,5 +2466,46 @@ if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
       pending.set(seq, { resolve, reject, timer });
       self.post({ type: 'textProbe', seq, ...req });
     });
+  };
+  BigFileViewerPanel.prototype.viewColumnForTest = function (this: BigFileViewerPanel): number {
+    return (this as unknown as { panel: vscode.WebviewPanel }).panel.viewColumn ?? -1;
+  };
+  BigFileViewerPanel.prototype.resourceStatsForTest = function (this: BigFileViewerPanel): {
+    panels: number;
+    disposed: boolean;
+    readerClosed: boolean;
+    disposables: number;
+    active: boolean;
+  } {
+    const raw = this as unknown as {
+      disposed: boolean;
+      reader?: ChunkReader;
+      disposables: { dispose(): void }[];
+      panel: vscode.WebviewPanel;
+    };
+    return {
+      panels: panels.size,
+      disposed: raw.disposed,
+      readerClosed: raw.reader ? raw.reader.isClosed : true,
+      disposables: raw.disposables.length,
+      active: raw.disposed ? false : raw.panel.active,
+    };
+  };
+  BigFileViewerPanel.prototype.setModeSwitchPromptForTest = function (
+    this: BigFileViewerPanel,
+    fn:
+      | ((title: string, detail: string, options: string[]) => string | undefined | Promise<string | undefined>)
+      | undefined,
+  ): void {
+    (
+      this as unknown as {
+        __modeSwitchPromptForTest?: typeof fn;
+      }
+    ).__modeSwitchPromptForTest = fn;
+  };
+  BigFileViewerPanel.prototype.nextPanelForTest = function (
+    this: BigFileViewerPanel,
+  ): BigFileViewerPanel | undefined {
+    return (this as unknown as { __nextPanelForTest?: BigFileViewerPanel }).__nextPanelForTest;
   };
 }

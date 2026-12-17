@@ -646,6 +646,14 @@ export class LineIndexer {
     this.totalExact = lineNo;
     this.completedLines = lineNo;
     this.scanDoneFlag = true;
+    // Final progress report: carries scanDone=true so listeners can observe
+    // the exact line count without issuing another lines request.
+    this.progressCb?.({
+      bytesDone: this.reader.size - this.dataStart,
+      totalBytes: Math.max(1, this.reader.size - this.dataStart),
+      lines: lineNo,
+      maxLineBytes: this.maxContentBytes,
+    });
   }
 
   private noteLineLength(bytes: number): void {

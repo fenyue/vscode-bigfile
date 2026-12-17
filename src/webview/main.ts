@@ -48,8 +48,10 @@ import {
 import type { Token } from './highlight.js';
 import { highlightLine } from './highlight.js';
 import {
+  byteOffsetOfRow,
   firstMissingRowRun,
   hasGroupGap,
+  lineForByteOffset,
   offsetWidthFor,
   parseBytesPerGroup,
   reanchorRow,
@@ -77,6 +79,8 @@ import type {
   SearchHitJson,
   EncodingOptionJson,
   EncodingSetting,
+  LinesMsg,
+  ToggleModeMsg,
 } from '../protocol.js';
 
 declare function acquireVsCodeApi(): { postMessage(msg: unknown): void };
@@ -115,6 +119,8 @@ type WebviewStringsEx = WebviewStrings & {
   copyByteString: string;
   cut: string;
   paste: string;
+  switchToHex: string;
+  switchToText: string;
 };
 
 const ROW_H = 18;
@@ -225,6 +231,8 @@ let STR: WebviewStringsEx = {
   copyByteString: 'Copy byte string',
   cut: 'Cut',
   paste: 'Paste',
+  switchToHex: 'Hex',
+  switchToText: 'Text',
 };
 
 let totalLines = 0;
@@ -429,6 +437,16 @@ let pendingReloadWrapAnchor: PendingWrapNav | null = null;
 /** Far gotoLine/gotoOffset target not yet materialized in rowTops: re-anchor
  * once the batch that materializes its slot lands (estimate drift guard). */
 let pendingWrapJumpLine: PendingWrapNav | null = null;
+/** Mode-switch location: byte offset carried by init; resolved from the first
+ * lines batch that proves the containing line, then verified once after the
+ * background scan finishes while the user has not interacted (interactionGen). */
+interface PendingInitialLocate {
+  offset: number;
+  gen: number;
+  located: boolean;
+  correcting: boolean;
+}
+let pendingInitialLocate: PendingInitialLocate | null = null;
 let pendingSelRestore: SavedSel | null = null;
 /** User-initiated scroll/goto supersedes any queued wrap re-anchor. */
 function invalidatePendingWrapNavigation(): void {
@@ -483,6 +501,7 @@ hexBytesBox.type = 'checkbox';
 const hexBytesText = document.createElement('span');
 hexBytesLabel.append(hexBytesBox, hexBytesText);
 
+const modeToggleBtn = mkBtn('', 'secondary mode-toggle');
 const searchBtn = mkBtn('', 'secondary');
 const editBtn = mkBtn('', 'secondary');
 const saveBtn = mkBtn('', 'secondary');
@@ -503,6 +522,7 @@ for (const el of [copyHexBtn, copyTextBtn, encodingLabel, modeLabel, hexBytesLab
   el.style.display = 'none';
 }
 toolbar.append(
+  modeToggleBtn,
   searchBtn,
   editBtn,
   saveBtn,
@@ -634,6 +654,7 @@ function applyStrings(): void {
   closeBtn.textContent = STR.close;
   searchBtn.textContent = STR.search;
   editBtn.textContent = STR.edit;
+  modeToggleBtn.textContent = binaryMode ? STR.switchToText : STR.switchToHex;
   saveBtn.textContent = STR.save;
   copyHexBtn.textContent = STR.copyHex;
   copyTextBtn.textContent = STR.copyText;
@@ -652,6 +673,110 @@ function applyStrings(): void {
 }
 
 // ---- toolbar wiring ----
+/** Top visible row's start byte offset: hex row × bytesPerRow, or the top
+ * text line's start (loaded cache wins, then the wrap offset table). */
+function topByteOffsetForSwitch(): number {
+  const first = Math.max(0, firstVisible());
+  if (binaryMode) return byteOffsetOfRow(first, bytesPerRow);
+  const cached = lineCache.get(first)?.offset;
+  if (typeof cached === 'number' && Number.isFinite(cached) && cached >= 0) return cached;
+  const tracked = first < lineOffsets.length ? lineOffsets[first] : -1;
+  return tracked >= 0 ? tracked : 0;
+}
+
+/** Toolbar button + host command entry: commit any open inline edit first so
+ * the host sees it, then report target/offset/dirty via toggleMode. */
+function requestModeSwitch(target: 'text' | 'binary'): void {
+  const wasEditing = editingLine >= 0;
+  if (wasEditing) commitEdit();
+  const dirty = dirtyFlag || wasEditing;
+  const msg: ToggleModeMsg = {
+    type: 'toggleMode',
+    target,
+    topByteOffset: topByteOffsetForSwitch(),
+    dirty,
+  };
+  vscode.postMessage(msg);
+}
+
+/** True when a batch's offsets prove `offset` starts inside line `idx` of the
+ * batch (not merely beyond the last known line of a partial window). */
+function batchContainsOffset(msg: LinesMsg, idx: number, offset: number): boolean {
+  if (idx < 0 || idx >= msg.offsets.length) return false;
+  const start = msg.offsets[idx];
+  if (!(typeof start === 'number' && Number.isFinite(start) && start >= 0 && start <= offset)) return false;
+  if (idx < msg.offsets.length - 1) {
+    const next = msg.offsets[idx + 1];
+    return typeof next === 'number' && Number.isFinite(next) && next > offset;
+  }
+  return (
+    msg.offsets.length === 1 ||
+    (msg.scanDone && msg.firstLine + msg.offsets.length >= msg.totalLines)
+  );
+}
+
+function requestInitialCorrection(p: PendingInitialLocate): void {
+  p.correcting = true;
+  vscode.postMessage({ type: 'reqLinesAtOffset', offset: p.offset, count: 60 });
+}
+
+/** Binary-search the restored text viewport offset in a processed lines batch. */
+function advancePendingInitialLocate(msg: LinesMsg): void {
+  const p = pendingInitialLocate;
+  if (!p) return;
+  if (p.gen !== interactionGen) {
+    pendingInitialLocate = null;
+    return;
+  }
+  if (!p.located) {
+    const idx = lineForByteOffset(msg.offsets, p.offset);
+    if (!batchContainsOffset(msg, idx, p.offset)) return;
+    const line = msg.firstLine + idx;
+    p.located = true;
+    updateSpacerHeight();
+    scroller.scrollTop = scrollToY(line);
+    pendingReloadWrapAnchor = null;
+    pendingWrapJumpLine =
+      wrapPerLine() && line < WRAP_TRACK_MAX && line >= rowTops.length
+        ? { line, gen: p.gen, frac: 0 }
+        : null;
+    if (msg.scanDone) pendingInitialLocate = null;
+    return;
+  }
+  if (!p.correcting) {
+    if (msg.scanDone) requestInitialCorrection(p);
+    return;
+  }
+  // Correction reply starts at the offset's line: the first span must contain it.
+  const first = msg.offsets[0];
+  const next = msg.offsets.length > 1 ? msg.offsets[1] : Infinity;
+  if (typeof first === 'number' && first >= 0 && first <= p.offset && p.offset < next) {
+    updateSpacerHeight();
+    scroller.scrollTop = scrollToY(msg.firstLine);
+    pendingReloadWrapAnchor = null;
+    pendingWrapJumpLine = null;
+    pendingInitialLocate = null;
+  }
+}
+
+/** All lines are cached in fullWrap: binary-search the line containing offset. */
+function fullWrapLineForOffset(offset: number): number {
+  let lo = 0;
+  let hi = Math.max(0, totalLines - 1);
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const entry = lineCache.get(mid);
+    if (entry && entry.offset <= offset) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return found < 0 ? 0 : found;
+}
+
 let searchTimer = 0;
 searchInput.addEventListener('input', () => {
   window.clearTimeout(searchTimer);
@@ -729,6 +854,7 @@ replaceInput.addEventListener('keydown', (e: KeyboardEvent) => {
   }
 });
 searchBtn.addEventListener('click', () => openDialog('find'));
+modeToggleBtn.addEventListener('click', () => requestModeSwitch(binaryMode ? 'text' : 'binary'));
 editBtn.addEventListener('click', () => vscode.postMessage({ type: 'editToggle' }));
 saveBtn.addEventListener('click', () => vscode.postMessage({ type: 'save' }));
 copyHexBtn.addEventListener('click', () => vscode.postMessage({ type: 'copyRequest', format: 'hex' }));
@@ -3603,6 +3729,8 @@ function updateStatus(): void {
 
 function updateToolbar(): void {
   if (binaryMode) binaryGridGeomDirty = true;
+  modeToggleBtn.textContent = binaryMode ? STR.switchToText : STR.switchToHex;
+  modeToggleBtn.style.display = '';
   saveBtn.classList.toggle('dirty', dirtyFlag);
   editBtn.classList.toggle('on', editMode);
   if (!binaryMode) wrapBtn.classList.toggle('on', wordWrap);
@@ -4156,7 +4284,7 @@ function handleWebviewProbe(req: ProbeWebviewMsg): void {
     bodyClass: document.body.className,
     statusText: statusBar.textContent ?? '',
     binary: binaryMode,
-    topByte: binaryMode && totalRows > 0 ? (rowCache.get(firstRowIdx)?.offset ?? firstRowIdx * bytesPerRow) : -1,
+    topByte: binaryMode && totalRows > 0 ? (rowCache.get(firstRowIdx)?.offset ?? firstRowIdx * bytesPerRow) : binaryMode ? -1 : topByteOffsetForSwitch(),
     firstRowGapCount: binaryMode && topRow ? topRow.ct.querySelectorAll('.cell.gap').length : 0,
     rowContentWidth,
     scrollWidth: scroller.scrollWidth,
@@ -4205,7 +4333,17 @@ window.addEventListener('message', (ev: MessageEvent) => {
         mode?: 'text' | 'binary';
         bytesPerRow?: number;
         bytesPerGroup?: number;
+        initialByteOffset?: number;
       };
+      pendingInitialLocate = null;
+      pendingReloadWrapAnchor = null;
+      pendingWrapJumpLine = null;
+      const initOffset =
+        typeof ex.initialByteOffset === 'number' &&
+        Number.isFinite(ex.initialByteOffset) &&
+        ex.initialByteOffset >= 0
+          ? Math.floor(ex.initialByteOffset)
+          : undefined;
       STR = m.strings as WebviewStringsEx;
       binaryMode = ex.mode === 'binary';
       document.body.classList.toggle('binary', binaryMode);
@@ -4246,13 +4384,38 @@ window.addEventListener('message', (ev: MessageEvent) => {
         searchFinished = false;
         fullWrap = false;
       }
+      let initialBinaryRow: number | undefined;
+      if (initOffset !== undefined) {
+        if (binaryMode) {
+          if (totalRows > 0) {
+            initialBinaryRow = Math.min(totalRows - 1, rowOfByte(initOffset, bytesPerRow));
+          }
+        } else {
+          pendingInitialLocate = {
+            offset: initOffset,
+            gen: interactionGen,
+            located: false,
+            correcting: false,
+          };
+        }
+      }
       resetTokenCache();
       applyStrings();
       applyRowMetrics();
       resetContentWidth();
       if (!binaryMode) updateFullWrapMode();
+      if (initialBinaryRow !== undefined) {
+        updateSpacerHeight(); // scrollToY reads the current capped spacer height
+        scroller.scrollTop = scrollToY(initialBinaryRow);
+      }
       relayout();
       applyFontSize(m.fontSize); // persisted zoom lands before the first paint
+      if (pendingInitialLocate !== null && !fullWrap) {
+        // Ask for the batch starting at the line containing the offset; the
+        // lines handler binary-searches it and re-anchors before painting.
+        // fullWrap loads every line anyway and resolves the offset from cache.
+        vscode.postMessage({ type: 'reqLinesAtOffset', offset: pendingInitialLocate.offset, count: 60 });
+      }
       break;
     }
     case 'fontSize':
@@ -4345,6 +4508,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       // Feed the per-line wrap layout before any relayout/render so spacer,
       // scroll mapping and row tops all see the same refreshed prefix sums.
       ingestWrapOffsets(m.firstLine, m.offsets);
+      if (!binaryMode && pendingInitialLocate && !fullWrap) advancePendingInitialLocate(m);
       if (fullWrap) {
         if (m.firstLine === fullNextLine) {
           fullLoading = false;
@@ -4353,6 +4517,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
         if (fullNextLine < totalLines) loadAllLines();
         else {
           fullLinesReady = true;
+          if (!binaryMode && pendingInitialLocate) {
+            const p = pendingInitialLocate;
+            if (p.gen !== interactionGen) pendingInitialLocate = null;
+            else {
+              fullPendingTop = fullWrapLineForOffset(p.offset);
+              pendingInitialLocate = null;
+            }
+          }
           renderFullWrap();
         }
         updateToolbar();
@@ -4395,9 +4567,20 @@ window.addEventListener('message', (ev: MessageEvent) => {
       // materialized prefix never re-layouts — nothing re-anchors here, so
       // progressive discovery cannot jump the viewport.
       totalLines = m.totalLines;
+      if (typeof m.scanDone === 'boolean') scanDone = m.scanDone;
       indexPct = m.totalBytes > 0 ? Math.floor((m.bytesDone / m.totalBytes) * 100) : 0;
       relayout();
       updateToolbar();
+      if (
+        scanDone &&
+        !binaryMode &&
+        pendingInitialLocate &&
+        pendingInitialLocate.gen === interactionGen &&
+        pendingInitialLocate.located &&
+        !pendingInitialLocate.correcting
+      ) {
+        requestInitialCorrection(pendingInitialLocate);
+      }
       break;
     case 'searchProgress':
       searchPct = m.totalBytes > 0 ? Math.floor((m.bytesDone / m.totalBytes) * 100) : 0;
@@ -4684,6 +4867,11 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'toast':
       showToast(m.text, m.kind);
       break;
+    case 'requestModeSwitch': {
+      const target = m.target === 'text' || m.target === 'binary' ? m.target : binaryMode ? 'text' : 'binary';
+      requestModeSwitch(target);
+      break;
+    }
     case 'openSearch':
       openDialog('find');
       break;
@@ -5599,6 +5787,18 @@ window.addEventListener('message', (ev: MessageEvent) => {
         case 'stickyGutter':
           data = await binaryProbeStickyGutter(params ?? {});
           break;
+        case 'clickModeToggle': {
+          // Reply first, then click on the next task: the host disposes this
+          // webview when it processes toggleMode, so the reply must not race it.
+          const label = modeToggleBtn.textContent ?? '';
+          data = {
+            binary: binaryMode,
+            label,
+            toolbarFirst: toolbar.firstElementChild === modeToggleBtn,
+          };
+          window.setTimeout(() => modeToggleBtn.click(), 0);
+          break;
+        }
         default:
           throw new Error(`unknown binary probe action ${action}`);
       }

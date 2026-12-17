@@ -90,6 +90,22 @@ interface PanelBridge {
   editByteForTest(offset: number, value: number): void;
   undoForTest(): void;
   editPromptForTest(): { title: string; detail: string };
+  /** T12a mode-switch bridge: dispose state + guarded test hooks. */
+  readonly disposed: boolean;
+  setModeSwitchPromptForTest(
+    fn:
+      | ((title: string, detail: string, options: string[]) => string | undefined | Promise<string | undefined>)
+      | undefined,
+  ): void;
+  nextPanelForTest(): PanelBridge | undefined;
+  viewColumnForTest(): number;
+  resourceStatsForTest(): {
+    panels: number;
+    disposed: boolean;
+    readerClosed: boolean;
+    disposables: number;
+    active: boolean;
+  };
   reveal(): void;
   dispose(): void;
 }
@@ -1543,6 +1559,7 @@ export async function run(): Promise<void> {
   }
 
   await runT11aTextChecks();
+  await runModeSwitchChecks();
 
   console.log(`INTEGRATION PASS: viewbigfile @${vscode.env.language}`);
 }
@@ -2266,6 +2283,286 @@ async function runT11aDragCheck(label: string, file: string, wrap: boolean): Pro
     await sleep(150);
   }
   return failures;
+}
+
+// ---- T12a: text <-> hex mode switch, position preservation, dirty confirm ----
+
+async function waitUntil(
+  cond: () => boolean | Promise<boolean>,
+  what: string,
+  timeoutMs = 6000,
+  intervalMs = 50,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await cond()) return;
+    await sleep(intervalMs);
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+async function waitNextModePanel(oldPanel: PanelBridge, timeoutMs = 6000): Promise<PanelBridge> {
+  let error: unknown;
+  await waitUntil(() => {
+    try {
+      return oldPanel.nextPanelForTest() !== undefined;
+    } catch (e) {
+      error = e;
+      return false;
+    }
+  }, `mode-switch replacement panel${error ? ` (${String(error)})` : ''}`, timeoutMs);
+  const next = oldPanel.nextPanelForTest();
+  assert.ok(next, 'mode switch must expose its replacement panel through the guarded test hook');
+  return next;
+}
+
+async function waitPanelReleased(
+  oldPanel: PanelBridge,
+  label: string,
+): Promise<{ panels: number; disposed: boolean; readerClosed: boolean; disposables: number; active: boolean }> {
+  let stats = oldPanel.resourceStatsForTest();
+  await waitUntil(() => {
+    stats = oldPanel.resourceStatsForTest();
+    return oldPanel.disposed && stats.readerClosed && stats.disposables === 0 && stats.panels === 1;
+  }, `${label}: old panel resources released`, 4000);
+  return stats;
+}
+
+async function runModeSwitchChecks(): Promise<void> {
+  const LINE_BYTES = 64; // 63 content chars + LF: every line starts on a 64-byte boundary
+  const lineCount = 5000; // 5000 × 64 = 320 KB > fullWrap budget -> virtual wrap path
+  const lines: string[] = [];
+  for (let i = 0; i < lineCount; i++) lines.push(`${String(i).padStart(5, '0')}:${'x'.repeat(57)}`);
+  const fMode = makeFile('mode-switch-fixture.log', lines.join('\n') + '\n');
+  const fTextDirty = makeFile(
+    'mode-switch-dirty-text.log',
+    Array.from({ length: 200 }, (_, i) => `dirty-text-${i}-payload`).join('\n') + '\n',
+  );
+  const binDirtyOriginal = Buffer.from(Array.from({ length: 512 }, (_, i) => (i * 37) & 0xff));
+  const fBinDirty = makeFile('mode-switch-dirty-bin.dat', binDirtyOriginal);
+  const probes: BinaryProbeHost[] = [];
+  const created: PanelBridge[] = [];
+  try {
+    // A. Text -> binary via the toolbar button: same viewColumn, HEX title,
+    //    byte offset preserved within one hex row.
+    const p0 = await openPanel(fMode);
+    created.push(p0);
+    p0.reveal();
+    const column0 = p0.viewColumnForTest();
+    await sleep(200);
+    await waitScanDone(p0, lineCount);
+    await sleep(220);
+    p0.gotoLine(1000);
+    const beforeText = await waitProbe(
+      p0,
+      (q) =>
+        !q.binary &&
+        Math.abs(q.firstLine - 1000) <= 1 &&
+        q.topByte >= 0 &&
+        q.topByte === q.firstLine * LINE_BYTES,
+      'T12a text fixture at line 1000',
+      8000,
+    );
+    const beforeTop = beforeText.topByte;
+    assert.ok(beforeTop > 0, `T12a fixture must scroll past byte 0 (got ${beforeTop})`);
+    const probe0 = attachBinaryProbe(p0);
+    probes.push(probe0);
+    const click0 = await probe0.send('clickModeToggle');
+    assert.equal(click0.binary, false, 'first click runs in text mode');
+    assert.equal(click0.toolbarFirst, true, 'mode toggle button sits before Search in the toolbar');
+    assert.match(String(click0.label), /hex|十六进制/i, `text-mode toggle label must offer hex (got "${click0.label}")`);
+    const p1 = await waitNextModePanel(p0);
+    created.push(p1);
+    await p1.getReady();
+    await sleep(160);
+    assert.notEqual(p1, p0, 'mode switch must replace the panel instance');
+    assert.equal(p1.isBinaryMode(), true, 'replacement panel must render binary rows');
+    assert.equal(p1.viewColumnForTest(), column0, 'switch must stay in the same viewColumn');
+    assert.match(p1.panelTitleForTest(), /HEX/, `binary title must carry HEX (got "${p1.panelTitleForTest()}")`);
+    const column1 = p1.viewColumnForTest();
+    await waitPanelReleased(p0, 'text->binary');
+    const bpr = p1.bytesPerRowForTest();
+    const expectedRowByte = Math.floor(beforeTop / bpr) * bpr;
+    const afterBinary = await waitProbe(
+      p1,
+      (q) => q.binary && q.topByte === expectedRowByte && q.bodyClass.split(/\s+/).includes('binary'),
+      `binary view at byte ${expectedRowByte}`,
+      6000,
+    );
+    assert.ok(
+      afterBinary.topByte <= beforeTop && beforeTop - afterBinary.topByte < bpr,
+      `text->binary top byte must stay within one row (before=${beforeTop}, after=${afterBinary.topByte}, bpr=${bpr})`,
+    );
+    assert.equal(afterBinary.firstLine, Math.floor(beforeTop / bpr), 'binary first row derives from byte offset');
+
+    // B. Binary -> text via the same button: restored within one text line.
+    const probe1 = attachBinaryProbe(p1);
+    probes.push(probe1);
+    const click1 = await probe1.send('clickModeToggle');
+    assert.equal(click1.binary, true, 'second click runs in binary mode');
+    assert.match(String(click1.label), /text|文本/i, `binary-mode toggle label must offer text (got "${click1.label}")`);
+    const p2 = await waitNextModePanel(p1);
+    created.push(p2);
+    await p2.getReady();
+    await sleep(200);
+    assert.equal(p2.isBinaryMode(), false, 'replacement panel must render text lines');
+    assert.equal(p2.viewColumnForTest(), column1, 'switch back keeps the same viewColumn');
+    assert.doesNotMatch(p2.panelTitleForTest(), /HEX/, 'text panel title must drop the HEX prefix');
+    await waitPanelReleased(p1, 'binary->text');
+    const afterBinaryTop = afterBinary.topByte;
+    const afterText = await waitProbe(
+      p2,
+      (q) =>
+        !q.binary &&
+        q.topByte >= 0 &&
+        q.topByte === q.firstLine * LINE_BYTES &&
+        q.topByte <= afterBinaryTop &&
+        afterBinaryTop - q.topByte < LINE_BYTES,
+      `text view within one line of byte ${afterBinaryTop}`,
+      8000,
+    );
+    console.log(
+      `T12a-MEASURE|mode-switch|text-bin-text|beforeText=${beforeTop}|binTop=${afterBinary.topByte}|textTop=${afterText.topByte}|lineBytes=${LINE_BYTES}|bpr=${bpr}`,
+    );
+
+    // C. Repeated switches: every old panel releases reader/listeners and the
+    //    singleton map never holds more than one panel for the uri.
+    let prev = p2;
+    let switches = 2;
+    for (let i = 0; i < 4; i++) {
+      const probe = attachBinaryProbe(prev);
+      probes.push(probe);
+      await probe.send('clickModeToggle');
+      const next = await waitNextModePanel(prev);
+      created.push(next);
+      await next.getReady();
+      await sleep(120);
+      const stats = await waitPanelReleased(prev, `repeat switch ${switches + 1}`);
+      assert.equal(stats.panels, 1, `switch ${switches + 1}: exactly one panel registered`);
+      assert.equal(next.isBinaryMode(), !prev.isBinaryMode(), `switch ${switches + 1}: mode flipped`);
+      assert.notEqual(next.viewColumnForTest(), -1, `switch ${switches + 1}: live viewColumn`);
+      prev = next;
+      switches++;
+    }
+    await waitProbe(prev, (q) => q.topByte >= 0, 'final panel after repeated mode switches');
+    console.log(`T12a-MEASURE|mode-switch|repeat|switches=${switches}|panels=1|oldReleases=all`);
+    prev.dispose();
+    await waitUntil(() => {
+      const st = prev.resourceStatsForTest();
+      return st.disposed && st.readerClosed && st.disposables === 0 && st.panels === 0;
+    }, 'repeat fixture panel released before dirty checks', 4000);
+
+    // D. Dirty binary edit: cancel keeps the panel + edit; discard switches cleanly.
+    const bp0 = (await vscode.commands.executeCommand(
+      'viewbigfile.openAsBinary',
+      vscode.Uri.file(fBinDirty),
+    )) as PanelBridge | undefined;
+    assert.ok(bp0, 'openAsBinary must return the dirty-binary fixture panel');
+    created.push(bp0);
+    bp0.reveal();
+    await bp0.getReady();
+    await sleep(200);
+    bp0.enableEditForTest();
+    bp0.editByteForTest(4, 0x5a);
+    assert.equal(bp0.getState().dirty, true, 'binary edit must mark the session dirty');
+    const promptCalls: { title: string; detail: string; options: string[] }[] = [];
+    bp0.setModeSwitchPromptForTest((title, detail, options) => {
+      promptCalls.push({ title, detail, options: options.slice() });
+      return options[2]; // cancel
+    });
+    const bprobe0 = attachBinaryProbe(bp0);
+    probes.push(bprobe0);
+    await bprobe0.send('clickModeToggle');
+    await waitUntil(() => promptCalls.length === 1, 'dirty binary mode-switch prompt (cancel branch)');
+    await sleep(260);
+    assert.equal(promptCalls[0].options.length, 3, 'dirty prompt must offer save/discard/cancel');
+    assert.equal(bp0.disposed, false, 'choosing cancel must keep the binary panel open');
+    assert.equal(bp0.isBinaryMode(), true, 'cancel must not switch mode');
+    assert.equal(bp0.nextPanelForTest(), undefined, 'cancel must not create a replacement panel');
+    assert.equal(bp0.getState().dirty, true, 'cancel must keep pending binary edits');
+    const binaryCancelKept = bp0.disposed === false && bp0.isBinaryMode();
+    bp0.setModeSwitchPromptForTest((title, detail, options) => {
+      promptCalls.push({ title, detail, options: options.slice() });
+      return options[1]; // discard
+    });
+    await bprobe0.send('clickModeToggle');
+    await waitUntil(() => promptCalls.length === 2, 'dirty binary mode-switch prompt (discard branch)');
+    const bp1 = await waitNextModePanel(bp0);
+    created.push(bp1);
+    await bp1.getReady();
+    await sleep(160);
+    assert.equal(bp1.isBinaryMode(), false, 'discard-and-switch must land in text mode');
+    assert.equal(bp1.getState().dirty, false, 'replacement panel must start with no dirty residue');
+    assert.equal(bp1.nextPanelForTest(), undefined, 'fresh replacement has not switched again');
+    await waitPanelReleased(bp0, 'dirty binary discard');
+    assert.equal(
+      fs.readFileSync(fBinDirty)[4],
+      binDirtyOriginal[4],
+      'discarded binary edit must not be written to disk',
+    );
+
+    // E. Dirty text edit: cancel branch keeps the panel and the unsaved line.
+    const tp0 = await openPanel(fTextDirty);
+    created.push(tp0);
+    tp0.reveal();
+    await sleep(200);
+    await waitScanDone(tp0, 200);
+    tp0.enableEditForTest();
+    await tp0.editLineForTest(10, 'edited-line-for-mode-switch');
+    assert.equal(tp0.getState().dirty, true, 'text line edit must mark the session dirty');
+    let textPromptCalls = 0;
+    tp0.setModeSwitchPromptForTest((_title, _detail, options) => {
+      textPromptCalls++;
+      return options[2]; // cancel
+    });
+    const tprobe = attachBinaryProbe(tp0);
+    probes.push(tprobe);
+    await tprobe.send('clickModeToggle');
+    await waitUntil(() => textPromptCalls === 1, 'dirty text mode-switch prompt (cancel branch)');
+    await sleep(260);
+    assert.equal(tp0.disposed, false, 'text cancel must keep the panel open');
+    assert.equal(tp0.isBinaryMode(), false, 'text cancel must not switch mode');
+    assert.equal(tp0.nextPanelForTest(), undefined, 'text cancel must not create a replacement panel');
+    assert.equal(tp0.getState().dirty, true, 'text cancel must keep the unsaved edit');
+    assert.equal(
+      fs.readFileSync(fTextDirty, 'utf8').split('\n')[10],
+      'dirty-text-10-payload',
+      'cancel must not write the text edit to disk',
+    );
+    console.log(
+      `T12a-MEASURE|mode-switch|dirty|binaryCancelKept=${binaryCancelKept}|binaryDiscardSwitched=${bp1.isBinaryMode() === false}|textCancelKept=${tp0.disposed === false}`,
+    );
+    console.log(
+      'mode-switch PASS: button toggles text<->hex in the same viewColumn, preserves byte offset within one row/line, confirms dirty edits, disposes old panels',
+    );
+  } finally {
+    for (const h of probes) h.dispose();
+    for (const p of created) {
+      try {
+        if (!p.disposed) p.dispose();
+      } catch (e) {
+        console.log(`T12a cleanup warning: dispose failed: ${String(e)}`);
+      }
+    }
+    if (created.length > 0) {
+      await waitUntil(
+        () =>
+          created.every((p) => {
+            const st = p.resourceStatsForTest();
+            return st.disposed && st.readerClosed && st.disposables === 0;
+          }),
+        'all T12a test panels released',
+        5000,
+      ).catch((e: unknown) => {
+        console.log(`T12a cleanup warning: panels not fully released: ${String(e)}`);
+      });
+    }
+    BigFileViewerPanel.disposeAll();
+    await sleep(200);
+    rm(fMode);
+    rm(fTextDirty);
+    rm(fBinDirty);
+  }
 }
 
 export async function main(): Promise<void> {
