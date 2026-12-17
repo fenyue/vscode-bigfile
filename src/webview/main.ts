@@ -357,7 +357,12 @@ const SLICE_REPEAT_REQUEST_LIMIT = 3;
 const sliceRepeat = new Map<number, { start: number; end: number; count: number; toasted: boolean }>();
 /** Per line, how many slice replies were dropped because they could not cover
  * the live selection; past SLICE_SEL_DROP_LIMIT the reply is applied anyway
- * (viewport keeps updating; the oversized selection is released with a toast). */
+ * (viewport keeps updating; the oversized selection is released with a toast).
+ * Ordering vs the request brake (sliceRepeat): the brake fires FIRST on a
+ * stable window (3rd identical request is swallowed before any reply drops),
+ * so this apply-anyway path is only reachable when the window ALTERNATES
+ * (e.g. viewport and selection pull in different directions). Both limits
+ * must stay below any plausible retry cadence or the loop can reopen. */
 const SLICE_SEL_DROP_LIMIT = 2;
 const sliceSelDrops = new Map<number, number>();
 /** Probe-visible count of applied lineSlice replies (test synchronization). */
@@ -2941,23 +2946,42 @@ function lineCharForLocalOffset(ct: HTMLElement, local: number): number {
   return Math.max(0, local) + (entry?.sliced ? entry.sliceStart ?? 0 : 0);
 }
 
+/** Text length of an element's children before child index `offset`. */
+function sumChildrenTextBefore(el: Element, offset: number): number {
+  const kids = el.childNodes;
+  let sum = 0;
+  for (let i = 0; i < offset && i < kids.length; i++) {
+    sum += kids[i].textContent?.length ?? 0;
+  }
+  return sum;
+}
+
 /**
  * Text offset of (node, offset) inside ct, counted as the sum of text-node
  * lengths along the way. Range.toString() would materialize a string as long
  * as the covered text — per drag-move that is O(selection) allocation on the
  * selection hot path (fatal item 4); length summing allocates nothing.
- * Returns null when node is not inside ct (callers fall back).
+ * Element endpoints (token spans, <mark>, the .ct container) carry a child
+ * index: sum the text before that child plus the text before the element —
+ * returning null here made captureTextSelection give up entirely, so a slice
+ * rebuild lost the restore info (rev4-ds). Returns null when node is not
+ * inside ct (callers fall back).
  */
 function textOffsetInRow(ct: HTMLElement, node: Node, offset: number): number | null {
   if (node === ct) {
-    // Element endpoints carry a child index, not a text offset: sum the
-    // children before it (token spans only — never proportional to the line).
-    const kids = ct.childNodes;
+    return sumChildrenTextBefore(ct, offset);
+  }
+  if (node.nodeType === Node.ELEMENT_NODE && ct.contains(node)) {
+    // Locate the element in ct's text stream (document order, counting only
+    // text nodes — each is visited exactly once, no double count), then add
+    // the child-index offset inside it.
+    const walker = document.createTreeWalker(ct, NodeFilter.SHOW_ALL);
     let sum = 0;
-    for (let i = 0; i < offset && i < kids.length; i++) {
-      sum += kids[i].textContent?.length ?? 0;
+    for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+      if (cur === node) return sum + sumChildrenTextBefore(node as Element, offset);
+      if (cur.nodeType === Node.TEXT_NODE) sum += cur.nodeValue?.length ?? 0;
     }
-    return sum;
+    return null;
   }
   const walker = document.createTreeWalker(ct, NodeFilter.SHOW_TEXT);
   let sum = 0;
@@ -3299,6 +3323,27 @@ function virtualRowAtContentY(contentY: number): number | null {
   return bestLine >= 0 ? bestLine : null;
 }
 
+/**
+ * For a caret hit on a sliced row's container (not its text): when the point
+ * lies OUTSIDE the rendered slice band, the child-index resolution would be
+ * slice char 0 — return the nearest slice text edge instead (below the band:
+ * last char; above: first char). Returns null when the point is inside the
+ * band, i.e. the container hit is genuine and child index applies.
+ */
+function blankBandSliceEndpoint(
+  target: { ct: HTMLElement },
+  entry: LineEntry,
+  cy: number,
+): number | null {
+  const sl = target.ct.querySelector('.sl') as HTMLElement | null;
+  if (!sl) return null;
+  const sr = sl.getBoundingClientRect(); // container hits are rare; one rect read is fine
+  if (!(sr.bottom > sr.top)) return null;
+  if (cy > sr.bottom) return target.ct.textContent?.length ?? 0;
+  if (cy < sr.top) return 0;
+  return null;
+}
+
 function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: number } | null {
   if (fullWrap || !lastRenderGeom) return resolveTextDragEndpointFull(x, y);
   if (rowEls.size === 0) return null;
@@ -3344,20 +3389,30 @@ function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: nu
   const cy = Math.min(Math.max(safeY, top), Math.max(top, bottom - 1));
   const cr = document.caretRangeFromPoint(cx, cy);
   if (cr && (cr.startContainer === target.ct || target.ct.contains(cr.startContainer))) {
+    const root = target.ct.closest?.('.row') as HTMLElement | null;
+    const rowLine = root ? rowLineByRoot.get(root) : undefined;
+    const rowEntry = rowLine !== undefined ? lineCache.get(rowLine) : undefined;
     if (cr.startContainer.nodeType === Node.TEXT_NODE) {
       // Already a text node with a local offset; normalize through cellPositionAt
       // only when the row is sliced so offsets stay in full-line coordinates.
-      const root = target.ct.closest?.('.row') as HTMLElement | null;
-      const line = root ? rowLineByRoot.get(root) : undefined;
-      const entry = line !== undefined ? lineCache.get(line) : undefined;
-      if (!entry?.sliced) return { node: cr.startContainer, offset: cr.startOffset };
+      if (!rowEntry?.sliced) return { node: cr.startContainer, offset: cr.startOffset };
       const local = localOffsetInRow(target.ct, cr.startContainer, cr.startOffset);
       if (local !== null) {
         const pos = textNodePositionInRow(target.ct, local);
         if (pos) return pos;
       }
     } else {
-      const local = localOffsetInRow(target.ct, cr.startContainer, cr.startOffset);
+      let local = localOffsetInRow(target.ct, cr.startContainer, cr.startOffset);
+      // A container hit over blank row space — the rendered slice does not
+      // cover this band yet — resolves by child index to slice char 0, and
+      // writing that as the drag extent REWOUND an in-flight selection to the
+      // row's first chars (rev4 full-1m sliced drag: anchor@5 + focus@0 =
+      // selLen=5 with no blur/interruption). Clamp a container hit by geometry
+      // instead: below the slice band -> its last char, above -> its first.
+      if (local !== null && local === 0 && rowEntry?.sliced === true) {
+        const clamped = blankBandSliceEndpoint(target, rowEntry, cy);
+        if (clamped !== null) local = clamped;
+      }
       if (local !== null) {
         const pos = textNodePositionInRow(target.ct, local);
         if (pos) return pos;
@@ -8655,6 +8710,24 @@ async function textPerfSlicedDrag(params: Record<string, unknown>): Promise<Reco
       });
       if (interrupted > 0) break;
       if (!rowEls.get(line)) missedTargets++;
+      // Synchronize the gesture with the slice feed: the next pointermove
+      // hit-tests at the CURRENT scroll position, and until the slice reply
+      // covering that band lands, caretRangeFromPoint falls on blank row
+      // space and the clamped endpoint degenerates (pre-fix production wrote
+      // slice char 0 here, collapsing the drag to the anchor's 5 chars).
+      // Wait (bounded, outside the measured frame) until the rendered slice
+      // actually covers the hit point; covered-hit moves keep the benchmark
+      // representative of a real feed-paced drag.
+      const hitCovered = (): boolean => {
+        const rNow = rowEls.get(line);
+        const slNow = rNow ? (rNow.ct.querySelector('.sl') as HTMLElement | null) : null;
+        if (!slNow || (slNow.textContent ?? '').length === 0) return false;
+        const sr = slNow.getBoundingClientRect();
+        const px = viewportClientLeft + viewportW - 2; // clamped caret x (right-1 zone)
+        const py = viewportClientTop + Math.floor(viewportH * 0.5);
+        return py >= sr.top - 1 && py <= sr.bottom + 1 && px <= sr.right + 1;
+      };
+      for (let g = 0; g < 300 && !hitCovered(); g++) await probeRaf();
     }
     window.dispatchEvent(
       new PointerEvent('pointerup', {

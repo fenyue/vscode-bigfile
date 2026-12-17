@@ -4512,9 +4512,10 @@ function t12bMkFixturesInner(): T12bFixtures {
   // 8. Tail-anchor keep fixtures (T12b P0-3): one 30MB line alone (no
   // terminator → totalLines === 1) and the same line as the LAST of 20 lines.
   // 30MB keeps the wrapped height under the 8M px wrap spacer cap in the
-  // test-host viewport (~6.3M px at ~90 chars/line), so the bottom-of-file
-  // assertions run in the native regime as P1-13 requires; the review's 60MB
-  // shape would cross the cap (compressed regime = documented limitation).
+  // test-host viewport (~6.3M px at ~90 chars/line, hard-asserted in the
+  // tail-anchor check), so the bottom-of-file assertions run in the native
+  // regime as P1-13 requires; the review's 60MB shape would cross the cap
+  // (compressed regime = documented limitation).
   const soloBig = path.join(dir, 'solo-30m.bin');
   const lastBig = path.join(dir, 'last-long-30m.bin');
   const big30 = t12bPattern(30 * 1024 * 1024, 0x5e6f);
@@ -4525,7 +4526,9 @@ function t12bMkFixturesInner(): T12bFixtures {
     head.push(big30);
     t12bWriteFile(lastBig, head);
   }
-  const headBytes = 19 * ('short-tail-0-'.length + 40 + 1);
+  // 19 head lines: prefixes are 13 chars for i=0..9 ('short-tail-0-') and 14
+  // chars for i=10..18 ('short-tail-10-') — 10*54 + 9*55 = 1035 bytes.
+  const headBytes = 10 * ('short-tail-0-'.length + 40 + 1) + 9 * ('short-tail-10-'.length + 40 + 1);
   return {
     dir,
     warm,
@@ -4952,6 +4955,12 @@ async function runT12bNewIsoSelect(fx: T12bFixtures): Promise<{ failures: string
       failures.push(`iso-select drag must run on genuinely sliced long rows (slicedLinesInSelection=${grow.slicedLinesInSelection})`);
     }
     if (!(Number(grow.renderCount) >= 5)) failures.push(`iso-select too few renders measured (${grow.renderCount})`);
+    // T12b P1-6: the re-arm counter must be a reported, finite field — a real
+    // window blur re-arms (rearmed>0, the retry loop above re-measures); any
+    // other deactivation surfaces as interrupted>0 and fails below.
+    if (!(Number.isFinite(Number(grow.rearmed)) && Number(grow.rearmed) >= 0)) {
+      failures.push(`iso-select dragGrow rearmed field missing/invalid (${String(grow.rearmed)})`);
+    }
     // T12b P0-1: the original acceptance line, restored verbatim. renderP95
     // measures renderCore only (caliber=renderCoreOnly above): the post-render
     // measureRenderedSlicesAndCorrect / wheel refreshViewportMetrics passes are
@@ -5239,6 +5248,11 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
         );
         if (!(Number(sdrag.steps) >= 10)) failures.push(`${label} sliced drag steps=${sdrag.steps} < 10`);
         if (!(Number(sdrag.slicedLinesInSelection) >= 1)) failures.push(`${label} drag selection not on a sliced row`);
+        // T12b P1-6: rearmed must be a reported, finite counter (real blur
+        // re-arms are legitimate; non-blur deactivation fails below).
+        if (!(Number.isFinite(Number(sdrag.rearmed)) && Number(sdrag.rearmed) >= 0)) {
+          failures.push(`${label} sliced drag rearmed field missing/invalid (${String(sdrag.rearmed)})`);
+        }
         // T12b P1-6: retained runs hold ~19,300 chars (12 steps × 280px ≈ 176
         // visual lines); the old `> 0` assert let a collapsed selLen=5 outlier
         // pass. A real (non-blur) interruption must surface, not be re-armed away.
@@ -5381,6 +5395,13 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
             console.log(
               `T12b-MEASURE|full-line|tail-anchor|${spec.name}|lastLine=${spec.last}|spacerH=${Math.round(spacerH)}|scrollTop=${Math.round(top2)}|maxScroll=${Math.round(maxScroll)}|isTail=${String(row2?.isTail ?? row1?.isTail)}|tailGapPx=${row2?.tailGapPx ?? row1?.tailGapPx}|tailTextOk=${String(tailOk)}`,
             );
+            // Non-compressed premise, made hard (T12b P1-13): these bottom
+            // anchors only assert meaningfully in the native regime — a
+            // narrower test viewport must fail loudly here, not silently
+            // exercise the compressed limitation.
+            if (!(spacerH > 0 && spacerH < 8 << 20)) {
+              failures.push(`${spec.name} fixture crossed the 8M px wrap spacer cap (spacerH=${Math.round(spacerH)}) — bottom-anchor assertions are only valid non-compressed`);
+            }
             if (!row2 && !row1) failures.push(`${spec.name} last-line row missing at the bottom`);
             else if (!((row2 ?? row1).isTail === true)) failures.push(`${spec.name} bottom slice is not the tail slice (isTail=${(row2 ?? row1).isTail})`);
             if (!(top2 >= maxScroll * 0.9)) failures.push(`${spec.name} scrollTop pulled back from the bottom: ${Math.round(top2)} vs maxScroll ${Math.round(maxScroll)}`);
@@ -5716,7 +5737,7 @@ async function runT12bChecks(): Promise<void> {
         } else if (g.name === 'iso-select') {
           console.log(
             partial
-              ? 'iso-select PASS with PARTIAL: 30-row drag on sliced rows — 0 forced layout reads / frame work p95 <=16ms / 0 long tasks / 0 non-blur interruptions; render p95 target <=8ms unmet (see PARTIAL line, renderCore-only caliber); selection survives slice rebuild; copy prefix/copy guard/toasts; viewport move refresh; edge drag independent of DOM rows'
+              ? 'iso-select PARTIAL-ACCEPTED: 30-row drag on sliced rows — 0 forced layout reads / frame work p95 <=16ms / 0 long tasks / 0 non-blur interruptions; render p95 target <=8ms unmet (see PARTIAL line, renderCore-only caliber); selection survives slice rebuild; copy prefix/copy guard/toasts; viewport move refresh; edge drag independent of DOM rows'
               : 'iso-select PASS: 30-row drag on sliced rows render p95 <=8ms (renderCore-only caliber) / 0 forced layout reads / frame work p95 <=16ms / 0 long tasks / 0 non-blur interruptions; selection survives slice rebuild; copy prefix/copy guard/toasts; viewport move refresh; edge drag independent of DOM rows',
           );
         } else {

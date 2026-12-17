@@ -201,13 +201,16 @@ reply and DOM fill, then records a double-`requestAnimationFrame` paint and
 render loops). Fixtures are generated at test runtime under `os.tmpdir()`
 (2.14 GB ISO-class file of 7,600 lines, 512 MB UTF-16LE file of 1,024 × 256K
 wide characters, 1 MB / 16 MB single lines, 30 × 40 KB sliced lines, etc.) and
-deleted afterwards. Ranges cover repeated full integration runs.
+deleted afterwards. Ranges below are rg-extracted min/max over **all 13
+retained full-integration runs** (round-2 finals, round-3 runs, round-4 review
+reruns; warm-cache runs sit at the low end, cold first runs of the day at the
+top).
 
 | Case | Measured range (target) |
 | --- | --- |
-| 2.14 GB ISO-class, first screen | paint 149–157 ms (≤200 ms), 0 long tasks, 1 `reqLines` request `lines:0:55`, 100% viewport coverage / 0 gaps; webview first fill 53–78 ms |
-| 2.14 GB ISO-class, jump to 50% | paint 33–37 ms (≤100 ms), 1 serve event / 1 lines batch, 2.65 MiB read (≤16 MB), lands on line 3800, 0 long tasks |
-| 512 MB UTF-16LE wide chars, first screen | cold paint 714–777 ms (target ≤200 ms, **unmet — known limitation**, PARTIAL line printed; 1 wide-char shaping long task) |
+| 2.14 GB ISO-class, first screen | paint 123–169 ms (≤200 ms), 0 long tasks, 1 `reqLines` request `lines:0:55`, 100% viewport coverage / 0 gaps; webview first fill 53–78 ms |
+| 2.14 GB ISO-class, jump to 50% | paint 32–37 ms (≤100 ms), 1 serve event / 1 lines batch, 2.65 MiB read (≤16 MB), lands on line 3800, 0 long tasks |
+| 512 MB UTF-16LE wide chars, first screen | cold paint 337–777 ms (target ≤200 ms, **unmet — known limitation**, PARTIAL line printed; 1 wide-char shaping long task) |
 | 512 MB UTF-16LE, jump to 50% | paint 23–35 ms (≤150 ms), 1 serve event / 1 lines batch, 0.21 MiB read, line 512 visible (webview + probe assert) |
 | 1 MB / 16 MB single line, first screen | paint 83–105 / 79–97 ms (≤300 ms), 0 long tasks, DOM holds a 5,660-char slice, no truncation hint |
 | 1 MB / 16 MB long-line scroll | render p95 0.8–1.3 ms, frame work p95 0.5–1.0 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks |
@@ -223,8 +226,9 @@ work / long-task budgets instead.
 
 For the 512 MB UTF-16LE fixture, Chromium's text shaping of the first visible
 slice (about 3.1K random wide CJK code points) blocks the cold first paint for
-714–777 ms on this machine (one long task of several hundred ms), so the 200 ms
-goal is not met. The suite prints `iso-load PARTIAL: utf16 first-paint/jump ...`
+337–777 ms across retained runs on this machine (one long task of several
+hundred ms), so the 200 ms goal is not met — warm-cache runs land at the low
+end of the range. The suite prints `iso-load PARTIAL: utf16 first-paint/jump ...`
 instead of claiming the target; layout, fill coverage, exact first-line landing
 and the jump target are still asserted. Host serve timings are not used as paint
 numbers.
@@ -237,7 +241,12 @@ of such a compressed region can leave the last screen blank (the rows nearest
 the bottom cannot all be materialized inside the capped spacer). This is the
 deliberate trade-off that keeps 40M-line files scrollable at all; integration
 assertions for bottom-of-file behavior therefore run only on non-compressed
-fixtures (natural height under the cap).
+fixtures (natural height under the cap, hard-asserted).
+
+A related nowrap cap: in unlimited mode a single line above roughly 80M
+characters (~670M px at default font metrics) needs a compression factor below
+the 0.05 floor, clamps there, and its tail becomes unreachable — no test
+fixture approaches this size.
 
 Long-line slicing and the per-line layout are documented in "How it stays fast"
 below.
