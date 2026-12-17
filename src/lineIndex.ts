@@ -57,6 +57,16 @@ export interface LineSpan {
   terminatorBytes: number;
 }
 
+/** Sparse char↔byte checkpoints for one variable-width line. `offsets[i]` is
+ * the byte position (relative to the line's content start) of char
+ * `chars[i]`; both endpoints sit on complete-character boundaries. */
+interface LineCharMap {
+  offsets: number[];
+  chars: number[];
+  totalChars: number;
+  contentBytes: number;
+}
+
 export interface LinesResult {
   firstLine: number;
   lines: string[];
@@ -70,6 +80,9 @@ export interface LinesResult {
 export interface SlicedLinesResult extends LinesResult {
   partial: boolean[];
   contentBytes: number[];
+  /** True when totals[i] is a byte-ratio estimate (multibyte lines); the webview
+   * treats it as correctable and recomputes layout when an exact slice lands. */
+  totalEstimated?: boolean[];
 }
 
 export interface ScanProgress {
@@ -105,11 +118,16 @@ export const DIRECT_LINE_BYTES = 32 * 1024;
 /** Whole files up to this size use the natural-flow wrap view, so every line
  * can be delivered in full (keeps sliced rendering out of the full-wrap path). */
 const FULL_RELOAD_DIRECT_BYTES = 256 * 1024;
-/** Prefix chars delivered with a sliced line batch (covers a first screen;
- * bounded so a viewport of random UTF-16 wide chars shapes quickly). */
-export const INITIAL_SLICE_CHARS = 2048;
-/** Bounded decoded-line cache for variable-width encodings in getLineSlice. */
-const LINE_TEXT_CACHE_CHARS = 16 * 1024 * 1024;
+/** Fallback prefix chars when a caller does not pass a viewport-sized budget. */
+export const DEFAULT_INITIAL_SLICE_CHARS = 8192;
+/** Window bytes fetched per checkpoint while building a variable-width line's
+ * char↔byte map. Keeps every slice read bounded and yields between chunks. */
+const CHAR_MAP_CHUNK_BYTES = 64 * 1024;
+/** Per-line char↔byte checkpoint caches kept for variable-width slicing. */
+const CHAR_MAP_LINE_LIMIT = 8;
+const CHAR_MAP_CHECKPOINT_LIMIT = 4096;
+/** Byte window fast path for a slice that starts at char 0 (first paint). */
+const PREFIX_SLICE_MAX_CHARS = 16 * 1024;
 
 function yieldEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -122,6 +140,22 @@ function greatestSampleLineIndex(sampleLines: ArrayLike<number>, n: number, line
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
     if (sampleLines[mid] <= line) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function greatestCheckpointAtOrBefore(map: LineCharMap, char: number): number {
+  let lo = 0;
+  let hi = map.chars.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (map.chars[mid] <= char) {
       best = mid;
       lo = mid + 1;
     } else {
@@ -380,9 +414,10 @@ export class LineIndexer {
   private progressCb?: (p: ScanProgress) => void;
   /** Longest line content in bytes (used to size wrap-mode rows). */
   private maxContentBytes = 0;
-  /** Bounded decoded-line cache for variable-width encodings (slice service). */
-  private lineTextCache = new Map<number, { text: string }>();
-  private lineTextCacheChars = 0;
+  /** Sparse char↔byte checkpoints for variable-width line slicing. No decoded
+   * line text is retained: a slice reads only its byte window. */
+  private charMaps = new Map<number, LineCharMap>();
+  private charMapCheckpoints = 0;
   /** Set by cancel(): an abandoned scanner stops at the next chunk boundary. */
   private cancelled = false;
 
@@ -430,8 +465,7 @@ export class LineIndexer {
   updateEncoding(encoding: TextEncoding): boolean {
     if (!scanCompatible(this.encoding, encoding)) return false;
     this.encoding = encoding;
-    this.lineTextCache.clear();
-    this.lineTextCacheChars = 0;
+    this.clearTextCaches();
     return true;
   }
 
@@ -499,7 +533,7 @@ export class LineIndexer {
   async getLinesSliced(
     startLine: number,
     count: number,
-    initialChars = INITIAL_SLICE_CHARS,
+    initialChars = DEFAULT_INITIAL_SLICE_CHARS,
   ): Promise<SlicedLinesResult> {
     count = Math.max(0, Math.min(500, Math.floor(count)));
     await this.ensureAvailable(startLine, count);
@@ -511,7 +545,7 @@ export class LineIndexer {
   async getLinesAtOffsetSliced(
     offset: number,
     count: number,
-    initialChars = INITIAL_SLICE_CHARS,
+    initialChars = DEFAULT_INITIAL_SLICE_CHARS,
   ): Promise<SlicedLinesResult> {
     count = Math.max(0, Math.min(500, Math.floor(count)));
     this.ensureScanStarted();
@@ -535,6 +569,7 @@ export class LineIndexer {
     const offsets: number[] = [];
     const partial: boolean[] = [];
     const contentBytes: number[] = [];
+    const totalEstimated: boolean[] = [];
     let first = -1;
     for await (const e of this.spansFrom(fromLine)) {
       const end = e.span.offset + e.span.contentBytes + e.span.terminatorBytes;
@@ -542,21 +577,47 @@ export class LineIndexer {
       if (!started && e.span.offset > o) break;
       if (started) {
         if (first < 0) first = e.line;
-        await this.pushLineSliced(e.span, initialChars, out, totals, offsets, partial, contentBytes);
+        await this.pushLineSliced(
+          e.span,
+          initialChars,
+          out,
+          totals,
+          offsets,
+          partial,
+          contentBytes,
+          totalEstimated,
+        );
         if (out.length >= count) break;
       }
     }
-    return { firstLine: first < 0 ? 0 : first, lines: out, totals, offsets, partial, contentBytes };
+    return {
+      firstLine: first < 0 ? 0 : first,
+      lines: out,
+      totals,
+      offsets,
+      partial,
+      contentBytes,
+      totalEstimated,
+    };
   }
 
   /** On-demand text slice of one line (char offsets are UTF-16 code units of
    * the decoded line). Chunked reads yield between chunks so one call cannot
-   * block the host event loop for long (long lines: K1/R6). */
+   * block the host event loop for long (long lines: K1/R6). Multibyte lines
+   * read a byte window around the requested char range; no decoded line text
+   * is cached (only a sparse char↔byte checkpoint table). */
   async getLineSlice(
     line: number,
     charStart: number,
     charCount: number,
-  ): Promise<{ line: number; charStart: number; text: string; total: number; done: boolean }> {
+  ): Promise<{
+    line: number;
+    charStart: number;
+    text: string;
+    total: number;
+    done: boolean;
+    totalEstimated?: boolean;
+  }> {
     const start = Math.max(0, Math.floor(Number.isFinite(charStart) ? charStart : 0));
     const count = Number.isFinite(charCount) ? Math.max(0, Math.floor(charCount)) : Number.MAX_SAFE_INTEGER;
     await this.ensureAvailable(line, 1);
@@ -580,18 +641,65 @@ export class LineIndexer {
       const text = this.decodeBytes(raw.subarray(0, Math.min(raw.length, want * unit))).slice(0, want);
       return { line, charStart: s, text, total, done: s + text.length >= total };
     }
-    const full = await this.fullLineText(line, span);
-    const total = full.length;
+    // Variable-width encodings: first paint asks for a slice starting at char
+    // 0. Read a bounded byte window and decode only complete characters; the
+    // total char count is a correctable ratio estimate (a later exact slice
+    // reply carries the exact total from the char↔byte checkpoint table).
+    if (start === 0 && count <= PREFIX_SLICE_MAX_CHARS && span.contentBytes > 0) {
+      const maxBytes = Math.min(span.contentBytes, Math.max(64, count * 4 + 64));
+      const raw = await this.readBytes(span.offset, maxBytes);
+      const whole = raw.length >= span.contentBytes;
+      if (whole) {
+        const text = this.decodeBytes(raw);
+        return {
+          line,
+          charStart: 0,
+          text: text.slice(0, count),
+          total: text.length,
+          done: text.length <= count,
+          totalEstimated: false,
+        };
+      }
+      const d = this.decodeChunkExact(raw, this.encoding);
+      const decodedChars = d.text.length;
+      const bpc =
+        decodedChars > 0 ? d.completeBytes / decodedChars : this.fallbackBytesPerChar();
+      const total = Math.max(decodedChars, Math.round(span.contentBytes / Math.max(0.25, bpc)));
+      return {
+        line,
+        charStart: 0,
+        text: d.text.slice(0, Math.min(count, total)),
+        total,
+        done: false,
+        totalEstimated: true,
+      };
+    }
+    const map = await this.getCharMap(line, span);
+    const total = map.totalChars;
     const s = Math.min(start, total);
     const e = count === Number.MAX_SAFE_INTEGER ? total : Math.min(total, s + count);
-    const text = full.slice(s, e);
+    if (e <= s) return { line, charStart: s, text: '', total, done: e >= total };
+    const cp = greatestCheckpointAtOrBefore(map, s);
+    const cpChar = map.chars[cp];
+    const cpOff = map.offsets[cp];
+    let endOff = span.contentBytes;
+    for (let k = cp + 1; k < map.chars.length; k++) {
+      if (map.chars[k] >= e) {
+        endOff = map.offsets[k];
+        break;
+      }
+    }
+    const raw = await this.readBytes(span.offset + cpOff, Math.max(0, endOff - cpOff));
+    const windowText = this.decodeBytes(raw);
+    const localStart = s - cpChar;
+    const text = windowText.slice(localStart, localStart + (e - s));
     return { line, charStart: s, text, total, done: e >= total };
   }
 
-  /** Invalidate the decoded-line cache (used by tests / encoding swaps). */
+  /** Invalidate decoded-line caches (used by tests / encoding swaps). */
   clearTextCaches(): void {
-    this.lineTextCache.clear();
-    this.lineTextCacheChars = 0;
+    this.charMaps.clear();
+    this.charMapCheckpoints = 0;
   }
 
   /** Exact byte span of one line (edit patches are built from it). */
@@ -746,17 +854,35 @@ export class LineIndexer {
     const offsets: number[] = [];
     const partial: boolean[] = [];
     const contentBytes: number[] = [];
+    const totalEstimated: boolean[] = [];
     if (count === 0) {
-      return { firstLine: begin, lines: out, totals, offsets, partial, contentBytes };
+      return { firstLine: begin, lines: out, totals, offsets, partial, contentBytes, totalEstimated };
     }
     let first = -1;
     for await (const e of this.spansFrom(begin)) {
       if (e.line < begin) continue;
       if (first < 0) first = e.line;
-      await this.pushLineSliced(e.span, initialChars, out, totals, offsets, partial, contentBytes);
+      await this.pushLineSliced(
+        e.span,
+        initialChars,
+        out,
+        totals,
+        offsets,
+        partial,
+        contentBytes,
+        totalEstimated,
+      );
       if (out.length >= count) break;
     }
-    return { firstLine: first < 0 ? begin : first, lines: out, totals, offsets, partial, contentBytes };
+    return {
+      firstLine: first < 0 ? begin : first,
+      lines: out,
+      totals,
+      offsets,
+      partial,
+      contentBytes,
+      totalEstimated,
+    };
   }
 
   private async pushLine(
@@ -787,6 +913,7 @@ export class LineIndexer {
     offsets: number[],
     partial: boolean[],
     contentBytes: number[],
+    totalEstimated: boolean[],
   ): Promise<void> {
     offsets.push(span.offset);
     contentBytes.push(span.contentBytes);
@@ -794,12 +921,14 @@ export class LineIndexer {
       const decoded = await this.decodeSpanChunked(span, span.contentBytes, Infinity);
       partial.push(false);
       totals.push(decoded.text.length);
+      totalEstimated.push(false);
       out.push(decoded.text);
       return;
     }
     const pref = await this.readLinePrefixText(span, Math.max(1, initialChars));
     partial.push(true);
-    totals.push(pref.total === null ? -1 : pref.total);
+    totals.push(pref.total);
+    totalEstimated.push(pref.estimated);
     out.push(pref.text);
   }
 
@@ -899,45 +1028,144 @@ export class LineIndexer {
     return { text: Number.isFinite(maxChars) ? text.slice(0, maxChars) : text, consumedBytes: pos };
   }
 
-  /** Bounded prefix decode for unlimited display batches. */
+  /** Bounded prefix decode for unlimited display batches. Fixed-width codecs
+   * report exact char counts; multibyte codecs report a byte-ratio estimate
+   * (`estimated: true`) that a later exact slice can correct. */
   private async readLinePrefixText(
     span: LineSpan,
     maxChars: number,
-  ): Promise<{ text: string; total: number | null }> {
+  ): Promise<{ text: string; total: number; estimated: boolean }> {
     const unit = this.fixedCharBytes();
     if (unit !== null) {
       const total = Math.floor(span.contentBytes / unit);
       const want = Math.min(total, maxChars);
-      if (want <= 0) return { text: '', total };
+      if (want <= 0) return { text: '', total, estimated: false };
       const raw = await this.readBytes(span.offset, want * unit);
       const text = this.decodeBytes(raw.subarray(0, Math.min(raw.length, want * unit))).slice(0, want);
-      return { text, total };
+      return { text, total, estimated: false };
     }
     const maxBytes = Math.min(span.contentBytes, maxChars * 4 + 64);
     const raw = await this.readBytes(span.offset, maxBytes);
-    const text = this.decodeBytes(raw).slice(0, maxChars);
-    return { text, total: null };
+    if (raw.length >= span.contentBytes) {
+      const full = this.decodeBytes(raw);
+      return {
+        text: full.slice(0, maxChars),
+        total: full.length,
+        estimated: false,
+      };
+    }
+    const d = this.decodeChunkExact(raw, this.encoding);
+    const chars = d.text.length;
+    const bpc = chars > 0 ? d.completeBytes / chars : this.fallbackBytesPerChar();
+    const total = Math.max(chars, Math.round(span.contentBytes / Math.max(0.25, bpc)));
+    return { text: d.text.slice(0, Math.min(maxChars, total)), total, estimated: true };
   }
 
-  /** Cached full decoded line for variable-width encodings (line slice service). */
-  private async fullLineText(line: number, span: LineSpan): Promise<string> {
-    const hit = this.lineTextCache.get(line);
-    if (hit) {
-      this.lineTextCache.delete(line);
-      this.lineTextCache.set(line, hit);
-      return hit.text;
+  /** Decodes one raw chunk and reports how many leading bytes form complete
+   * characters. The streaming decoder holds at most 3 trailing bytes of an
+   * unfinished multibyte sequence; a fresh non-streaming decode of shorter
+   * prefixes identifies the exact boundary without corrupting any character. */
+  private decodeChunkExact(raw: Buffer, enc: TextEncoding): { text: string; completeBytes: number } {
+    if (raw.length === 0) return { text: '', completeBytes: 0 };
+    const label = textDecoderLabel(enc);
+    const streamed = new TextDecoder(label, { fatal: false }).decode(raw, { stream: true });
+    const maxDrop = Math.min(3, raw.length);
+    for (let drop = 0; drop <= maxDrop; drop++) {
+      const slice = drop === 0 ? raw : raw.subarray(0, raw.length - drop);
+      try {
+        const cand = new TextDecoder(label, { fatal: false }).decode(slice);
+        if (cand === streamed) return { text: streamed, completeBytes: raw.length - drop };
+      } catch {
+        /* try the next boundary */
+      }
     }
-    const { text } = await this.decodeSpanChunked(span, span.contentBytes, Infinity);
-    this.lineTextCache.set(line, { text });
-    this.lineTextCacheChars += text.length;
-    while (this.lineTextCacheChars > LINE_TEXT_CACHE_CHARS && this.lineTextCache.size > 1) {
-      const oldest = this.lineTextCache.keys().next().value as number | undefined;
-      if (oldest === undefined) break;
-      const old = this.lineTextCache.get(oldest);
-      this.lineTextCache.delete(oldest);
-      if (old) this.lineTextCacheChars -= old.text.length;
+    // Pathological invalid tail: keep every byte rather than looping.
+    const dec = new TextDecoder(label, { fatal: false });
+    const full = dec.decode(raw);
+    return { text: full, completeBytes: raw.length };
+  }
+
+  private fallbackBytesPerChar(): number {
+    if (this.fixedCharBytes() !== null) return this.fixedCharBytes() as number;
+    return 2;
+  }
+
+  /** Builds (once per line, bounded LRU) the sparse char↔byte checkpoint table
+   * for a variable-width line. Decoded text is discarded chunk by chunk. */
+  private async buildCharMap(line: number, span: LineSpan): Promise<LineCharMap> {
+    const offsets: number[] = [0];
+    const chars: number[] = [0];
+    let bytePos = 0;
+    let charPos = 0;
+    let checkpointGap = CHAR_MAP_CHUNK_BYTES;
+    while (bytePos < span.contentBytes) {
+      const take = Math.min(CHAR_MAP_CHUNK_BYTES, span.contentBytes - bytePos);
+      const raw = await this.reader.read(span.offset + bytePos, take);
+      if (raw.length === 0) break;
+      let text: string;
+      let consumed: number;
+      if (bytePos + raw.length >= span.contentBytes) {
+        text = this.decodeBytes(raw);
+        consumed = raw.length;
+      } else {
+        const d = this.decodeChunkExact(raw, this.encoding);
+        text = d.text;
+        consumed = d.completeBytes;
+      }
+      if (consumed <= 0) {
+        // Defensive progress guarantee for a pathological malformed tail.
+        text = this.decodeBytes(raw);
+        consumed = raw.length;
+      }
+      charPos += text.length;
+      bytePos += consumed;
+      if (bytePos < span.contentBytes) {
+        const lastOff = offsets[offsets.length - 1];
+        const since = bytePos - lastOff;
+        if (offsets.length < CHAR_MAP_CHECKPOINT_LIMIT) {
+          offsets.push(bytePos);
+          chars.push(charPos);
+        } else if (since >= checkpointGap) {
+          // Beyond the checkpoint budget, widen the stride exponentially so
+          // even a multi-GB line keeps bounded checkpoints and bounded slice
+          // read windows.
+          offsets.push(bytePos);
+          chars.push(charPos);
+          checkpointGap = Math.min(1 << 24, checkpointGap * 2);
+        }
+      }
+      if (bytePos < span.contentBytes) await yieldEventLoop();
     }
-    return text;
+    return { offsets, chars, totalChars: charPos, contentBytes: span.contentBytes };
+  }
+
+  private async getCharMap(line: number, span: LineSpan): Promise<LineCharMap> {
+    const hit = this.charMaps.get(line);
+    if (hit && hit.contentBytes === span.contentBytes) {
+      this.charMaps.delete(line);
+      this.charMaps.set(line, hit);
+      return hit;
+    }
+    const old = this.charMaps.get(line);
+    const map = await this.buildCharMap(line, span);
+    if (old) this.charMapCheckpoints -= old.chars.length;
+    this.charMaps.delete(line);
+    this.charMaps.set(line, map);
+    this.charMapCheckpoints += map.chars.length;
+    // Always keep the newest map alive even when its adaptive checkpoint
+    // table slightly exceeds the soft budget (huge lines).
+    while (
+      this.charMaps.size > 1 &&
+      (this.charMaps.size > CHAR_MAP_LINE_LIMIT ||
+        this.charMapCheckpoints > CHAR_MAP_CHECKPOINT_LIMIT)
+    ) {
+      const oldest = this.charMaps.keys().next().value as number | undefined;
+      if (oldest === undefined || oldest === line) break;
+      const prev = this.charMaps.get(oldest);
+      this.charMaps.delete(oldest);
+      if (prev) this.charMapCheckpoints -= prev.chars.length;
+    }
+    return map;
   }
 
   /** Walks line spans starting at the nearest sample ≤ startLine. Cached spans

@@ -54,6 +54,8 @@ export interface WebviewStrings {
   readonly editHint: string;
   /** Shown when a truncated line is clicked in edit mode (text is not the full line). */
   readonly editTruncated: string;
+  /** Shown when an unlimited-display sliced line is clicked in edit mode. */
+  readonly editSliced?: string;
   readonly goto: string;
   readonly gotoTitle: string;
   readonly go: string;
@@ -113,8 +115,13 @@ export interface LinesMsg {
   /** Unlimited display: true when lines[i] is only a slice of the line and the
    * rest must be requested through reqLineSlice. */
   partial?: boolean[];
+  /** True when totals[i] is a correctable byte-ratio estimate (multibyte). */
+  totalEstimated?: boolean[];
   /** Content bytes per line (excluding terminator), for wrap layout estimates. */
   contentBytes?: number[];
+  /** Failure text when the host could not serve this batch (webview clears its
+   * in-flight window and retries instead of staying blank). */
+  error?: string;
 }
 export interface ScanProgressMsg {
   type: 'scanProgress';
@@ -228,6 +235,13 @@ export interface LineSliceMsg {
   total: number;
   /** True when this slice reaches the end of the line. */
   done: boolean;
+  /** Webview data generation echo: replies from a reset/encoding/mode epoch
+   * are ignored so a stale slice cannot overwrite fresh state. */
+  gen?: number;
+  /** True when `total` is a byte-ratio estimate rather than an exact count. */
+  totalEstimated?: boolean;
+  /** Failure text: the webview clears the in-flight record and retries. */
+  error?: string;
 }
 
 export type HostToWebviewMsg =
@@ -270,6 +284,8 @@ export interface ReqLinesMsg {
   type: 'reqLines';
   firstLine: number;
   count: number;
+  /** Optional viewport-sized initial slice budget (chars) for long lines. */
+  sliceChars?: number;
   /** Optional mode stamp: a stale webview's request cannot be served in the
    * other mode. Omitted by older webviews (host falls back to its own mode). */
   mode?: 'text' | 'binary';
@@ -278,6 +294,8 @@ export interface ReqLinesAtOffsetMsg {
   type: 'reqLinesAtOffset';
   offset: number;
   count: number;
+  /** Optional viewport-sized initial slice budget (chars) for long lines. */
+  sliceChars?: number;
   /** True only for mode-switch initial locate/correction requests: lets the
    * host answer with an estimate instead of awaiting the whole scan. */
   initialLocate?: boolean;
@@ -334,6 +352,8 @@ export interface ReqLineSliceMsg {
   line: number;
   charStart: number;
   charCount: number;
+  /** Webview data generation (resetCache/encoding epoch guard). */
+  gen?: number;
   mode?: 'text' | 'binary';
 }
 

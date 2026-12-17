@@ -27,6 +27,9 @@ export interface BigFileStrings extends WebviewStrings {
   openFailed(err: string): string;
   editFailed(err: string): string;
   searchFailed(err: string): string;
+  readonly editSliced: string;
+  copyFailed(err: string): string;
+  copyTruncated(max: number): string;
   /** Shown when save/replace collides with a running replace-all. */
   readonly replaceInProgress: string;
   /** Shown when a replace or a second save lands while a save (its backup
@@ -164,6 +167,9 @@ const en: BigFileStrings = {
   searchingFmt: 'searching {p}%',
   editHint: 'Click a line to edit it. Enter commits and moves down, Esc cancels.',
   editTruncated: 'This line is display-truncated — editing it would drop the rest. Increase viewbigfile.maxLineDisplayChars or edit it in the built-in editor.',
+  editSliced: 'This line is shown in slices — editing it here would drop the rest. Use the built-in editor to change it.',
+  copyFailed: (err) => `Copy failed: ${err}`,
+  copyTruncated: (max) => `Selection exceeds the ${max}-character copy cap — copied the first ${max} characters`,
   goto: 'Go to',
   gotoTitle: 'Go to line',
   go: 'Go',
@@ -277,6 +283,9 @@ const zh: BigFileStrings = {
   searchingFmt: '搜索中 {p}%',
   editHint: '点击行即可编辑。Enter 提交并下移，Esc 取消。',
   editTruncated: '该行已按显示上限截断，编辑会丢失剩余内容。请调大 viewbigfile.maxLineDisplayChars，或改用内置编辑器。',
+  editSliced: '该行当前按切片显示，在此编辑会丢失剩余内容。请改用内置编辑器修改。',
+  copyFailed: (err) => `复制失败: ${err}`,
+  copyTruncated: (max) => `选区超过复制上限（${max} 字符），已只复制前 ${max} 个字符`,
   goto: '跳转',
   gotoTitle: '跳转到行',
   go: '跳转',
@@ -404,6 +413,7 @@ export function webviewStrings(
     searchingFmt: s.searchingFmt,
     editHint: s.editHint,
     editTruncated: s.editTruncated,
+    editSliced: s.editSliced,
     goto: s.goto,
     gotoTitle: s.gotoTitle,
     go: s.go,

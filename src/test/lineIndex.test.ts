@@ -870,6 +870,97 @@ test('getLinesSliced / getLineSlice: long single-byte and UTF-16 lines slice exa
   }
 });
 
+test('getLineSlice: UTF-8 mixed CJK/ASCII long line slices by byte window with exact corrected total', async () => {
+  const full = 'a汉b'.repeat(80000) + 'end';
+  const lineBuf = Buffer.from(full, 'utf8');
+  assert.ok(lineBuf.length > 256 * 1024, 'UTF-8 mixed fixture must exceed the 256KB full-decode ceiling');
+  const content = Buffer.concat([lineBuf, Buffer.from('\n'), Buffer.from('tail\n')]);
+  const file = tmpFile(content);
+  const reader = new CountingReader(new ChunkReader(file));
+  const indexer = new LineIndexer(reader, 'utf8', { sampleEvery: 1024, bomLength: 0 });
+  try {
+    await indexer.startScan();
+    assert.equal(indexer.totalLines, 2);
+    const sliced = await indexer.getLinesSliced(0, 2, 300);
+    assert.equal(sliced.partial[0], true);
+    assert.equal(sliced.lines[0], full.slice(0, 300));
+    assert.equal(sliced.partial[1], false);
+    assert.equal(sliced.lines[1], 'tail');
+    assert.equal(sliced.totalEstimated?.[0], true, 'prefix reply carries a correctable ratio estimate');
+    assert.ok(sliced.totals[0] > 0 && Math.abs(sliced.totals[0] - full.length) < full.length * 0.2);
+
+    // Small prefix request must stay a bounded byte window, not decode the line.
+    reader.bytes = 0;
+    reader.reads = 0;
+    const prefix = await indexer.getLineSlice(0, 0, 256);
+    assert.equal(prefix.text, full.slice(0, 256));
+    assert.equal(prefix.totalEstimated, true);
+    assert.ok(!prefix.text.includes('\uFFFD'), 'prefix boundary must not split a multibyte sequence');
+    assert.ok(reader.bytes <= 256 * 4 + 1024, `prefix read ${reader.bytes} bytes (expected bounded window)`);
+
+    // Exact map-backed slices across every boundary kind, including the tail.
+    const exactHead = await indexer.getLineSlice(0, 0, 20000);
+    assert.equal(exactHead.total, full.length);
+    assert.notEqual(exactHead.totalEstimated, true);
+    assert.equal(exactHead.text, full.slice(0, 20000));
+    const starts = [1, 2, 3, 7, 299, 12345, full.length - 5, full.length - 1, full.length];
+    for (const start of starts) {
+      const r = await indexer.getLineSlice(0, start, 500);
+      assert.equal(r.charStart, Math.min(start, full.length));
+      assert.equal(r.total, full.length, `total must be exact at start=${start}`);
+      const want = full.slice(Math.min(start, full.length), Math.min(start, full.length) + 500);
+      assert.equal(r.text, want, `slice text mismatch at start=${start}`);
+      assert.ok(!r.text.includes('\uFFFD'), `no broken multibyte sequence at start=${start}`);
+      assert.equal(r.done, Math.min(start, full.length) + want.length >= full.length);
+    }
+    const tail = await indexer.getLineSlice(0, full.length - 5, 100);
+    assert.equal(tail.text, full.slice(-5));
+    assert.equal(tail.done, true);
+    assert.equal(tail.total, full.length);
+    // The last cached map is the only retained structure; no decoded full line.
+    const maps = (indexer as unknown as { charMaps: Map<number, { text?: string }> }).charMaps;
+    assert.ok(maps.size <= 1);
+    for (const m of maps.values()) assert.equal(m.text, undefined, 'no decoded whole-line cache');
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('getLineSlice: GBK long line slices by byte window without splitting double-byte characters', async () => {
+  const pat = Buffer.from([0x61, 0x62, 0xc4, 0xe3, 0xba, 0xc3, 0xd6, 0xd0, 0xce, 0xc4]);
+  const lineBuf = Buffer.concat(Array.from({ length: 30000 }, () => pat));
+  const full = decodeTextRaw(lineBuf, 'gbk');
+  assert.ok(lineBuf.length > 256 * 1024, 'GBK fixture must exceed the 256KB full-decode ceiling');
+  assert.ok(full.length > 100000);
+  const { indexer, reader, file } = await makeIndex(
+    Buffer.concat([lineBuf, Buffer.from('\n'), Buffer.from('tail-gbk\n')]),
+    { encoding: 'gbk', sampleEvery: 1024 },
+  );
+  try {
+    const sliced = await indexer.getLinesSliced(0, 2, 400);
+    assert.equal(sliced.partial[0], true);
+    assert.equal(sliced.lines[0], full.slice(0, 400));
+    assert.equal(sliced.totalEstimated?.[0], true, 'GBK prefix total is a correctable estimate');
+    for (const start of [1, 2, 3, 399, 400, 401, 12345, full.length - 7, full.length]) {
+      const r = await indexer.getLineSlice(0, start, 600);
+      assert.equal(r.charStart, Math.min(start, full.length));
+      assert.equal(r.total, full.length);
+      const want = full.slice(Math.min(start, full.length), Math.min(start, full.length) + 600);
+      assert.equal(r.text, want, `GBK slice mismatch at start=${start}`);
+      assert.ok(!r.text.includes('\uFFFD'), `GBK boundary corrupt at start=${start}`);
+      assert.equal(r.done, Math.min(start, full.length) + want.length >= full.length);
+    }
+    const tail = await indexer.getLineSlice(0, full.length - 4, 50);
+    assert.equal(tail.text, full.slice(-4));
+    assert.equal(tail.done, true);
+    assert.equal(tail.total, full.length);
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
 test('adaptive scan span index: CRLF and lone CR terminators stay exact', async () => {
   const content = Buffer.from('aa\r\nbb\rcc\nlast');
   const file = tmpFile(content);

@@ -25,7 +25,6 @@ import {
   pickEvictionLines,
   scrollToLine,
   shouldUseFullWrap,
-  sliceRangeForVisualBand,
   spacerHeight,
   textColumns,
   topOfLine,
@@ -143,12 +142,25 @@ const SPACER_MAX = 1 << 20;
 const WRAP_SPACER_MAX = 8 << 20;
 /** Character budget for cached line text: long entries leave first (R6). */
 const LINE_CACHE_CHAR_LIMIT = 12 * 1024 * 1024;
-/** Sliced-line window request sizing (chars; keeps DOM text bounded).
- * The first slice only needs the visible visual band: rendering several
- * thousand off-screen complex-script characters costs browser layout time
- * before a jump can run (T12b UTF-16 ISO jump latency). */
-const SLICE_REQ_CHARS = 2048;
+/** Sliced-line window request sizing (chars; keeps DOM text bounded). The
+ * first batch is sized from the viewport (see initialSliceCharsBudget); later
+ * windows carry a small visual-line margin so scrolling never shows a blank
+ * strip at the band edge. */
+const SLICE_MIN_REQ_CHARS = 128;
 const SLICE_MARGIN_CHARS = 512;
+const SLICE_MARGIN_VIS_LINES = 4;
+const INITIAL_SLICE_MARGIN_CHARS = 256;
+const MAX_SLICE_REQUEST_CHARS = 262144;
+/** Minimum rows asked for on the first screen even before the reveal resize. */
+const FIRST_SCREEN_MIN_ROWS = 55;
+/** Retry delay after a failed lines/slice reply (never permanent blank). */
+const LINES_RETRY_MS = 250;
+/** Horizontal content width cap for very long lines in nowrap mode. Keeps the
+ * spacer below Chromium's ~33.5M px limit; beyond it scrollLeft maps
+ * proportionally onto the full line so the tail stays reachable. */
+const HSCROLL_MAX_CONTENT_PX = 32 * 1024 * 1024;
+/** Tolerance when deciding whether a measured slice aligns with its row box. */
+const SLICE_ALIGN_TOLERANCE_PX = 2;
 /** Cap on tracked wrap-layout lines (lineOffsets/rowTops): bounds memory no
  * matter how far a search hit or goto jumps ahead of the viewport. Lines
  * beyond the cap stay in the estimate segment — no worse than the old uniform
@@ -199,6 +211,22 @@ interface LineEntry {
   sliceEnd?: number;
   contentBytes?: number;
   sliceRev?: number;
+  /** Prefix-derived display columns per character (clamped 0.25..4). */
+  colsPerChar?: number;
+  /** Average content bytes per char used for total/layout estimates. */
+  bytesPerChar?: number;
+  /** True while `total` is a correctable byte-ratio estimate (multibyte). */
+  totalEstimated?: boolean;
+  /** Visual line of the slice's first char (wrap layout placement). */
+  sliceTopVis?: number;
+  /** Measured visual lines of the last applied slice (correction/coverage). */
+  sliceMeasuredLines?: number;
+  /** sliceRev the measurement belongs to. */
+  sliceMeasuredRev?: number;
+  /** Empirical chars per visual line measured from the last slice. */
+  sliceCharsPerVis?: number;
+  /** Measured total visual lines for a tail slice (bottom-aligned row box). */
+  tailVis?: number;
 }
 
 interface Mark {
@@ -232,7 +260,8 @@ let STR: WebviewStringsEx = {
   indexingFmt: 'indexing {p}%',
   searchingFmt: 'searching {p}%',
   editHint: 'Click a line to edit it. Enter commits and moves down, Esc cancels.',
-  editTruncated: 'This line is display-truncated — editing it would drop the rest.',
+  editTruncated: 'This line exceeds the display limit — editing it would drop the rest. Increase viewbigfile.maxLineDisplayChars or edit it in the built-in editor.',
+  editSliced: 'This line is shown in slices — editing it here would drop the rest. Use the built-in editor to change it.',
   goto: 'Go to',
   gotoTitle: 'Go to line',
   go: 'Go',
@@ -300,48 +329,52 @@ let viewportW = 800;
 /** Cached scroller document rect geometry (refreshed with viewport metrics). */
 let viewportClientLeft = 0;
 let viewportClientTop = 0;
-let viewportCacheDirty = true;
 /** True once the host init message landed (block pre-init resize renders). */
 let initReceived = false;
-/** Last requested lines window (dedupe identical/in-flight requests, K1-c). */
-let lastReqRange: { lo: number; hi: number } | null = null;
+/** Data generation: bumped on every resetCache so stale slice/lines replies
+ * from an older encoding/config/mode epoch are ignored. */
+let dataGen = 0;
 /** In-flight reqLines ranges (dedupe identical/covered windows, K1-c). */
 let pendingTextReqs: { lo: number; hi: number }[] = [];
 /** True once the very first lines window was requested (init gate). */
 let initialLinesRequested = false;
 /** Text slices for long lines: pending requests and request ids (R6). */
 let sliceSeq = 0;
-const sliceInflight = new Map<number, { id: number; start: number; end: number }>();
+const sliceInflight = new Map<
+  number,
+  { id: number; start: number; end: number; startVis: number; gen: number }
+>();
+/** Probe-visible count of applied lineSlice replies (test synchronization). */
+let sliceRepliesApplied = 0;
+/** Retry timer after a failed lines/slice reply (cleared on reset). */
+let linesRetryTimer = 0;
+/** True once any sliced (partial) long line was delivered: enables the mixed
+ * wrap layout so sliced rows keep full virtual height even when wrapLines>0. */
+let hasSlicedLines = false;
 /** Total cached line text chars across lineCache (bounded, R6). */
 let lineCacheChars = 0;
 /** Optional render timing hook (set only by the test probe block). */
 let renderProfiler: { begin(): number; end(token: number, ms: number): void } | undefined;
-/** Hold follow-up slice expansion briefly after the first long-line batch:
- * a viewport of random UTF-16 characters takes Chromium ~0.6s to shape/
- * layout, and immediately expanding to the full visible band would queue a
- * second layout pass that blocks any jump arriving in the meantime (T12b).
- * Cleared by real user input; the timer retries the fetch after it settles. */
-const SLICE_EXPAND_HOLD_MS = 1000;
-let sliceExpandHoldArmed = false;
-let sliceExpandHoldUntil = 0;
-let sliceExpandHoldTimer = 0;
-function armSliceExpandHold(): void {
-  if (sliceExpandHoldArmed) return;
-  sliceExpandHoldArmed = true;
-  sliceExpandHoldUntil = Date.now() + SLICE_EXPAND_HOLD_MS;
-  sliceExpandHoldTimer = window.setTimeout(() => {
-    sliceExpandHoldTimer = 0;
-    sliceExpandHoldUntil = 0;
-    render();
-  }, SLICE_EXPAND_HOLD_MS);
-}
-function clearSliceExpandHold(): void {
-  if (sliceExpandHoldTimer !== 0) {
-    window.clearTimeout(sliceExpandHoldTimer);
-    sliceExpandHoldTimer = 0;
+/** Optional post-render hook (test probe first-paint timeline); undefined in prod. */
+let probeRenderHook: ((renderMs: number) => void) | undefined;
+/** Pending search-hit reveal inside a sliced line (gotoOffset undisplayed tail). */
+let pendingHitReveal: { line: number; start: number; end: number; gen: number } | null = null;
+/** Worst-case estimated display columns over all loaded lines, used to give
+ * nowrap mode the full horizontal scroll range on the first render (no growth
+ * by repeatedly scrolling right, T12b item 3). */
+let maxKnownLineCols = 0;
+function noteEntryWidth(entry: LineEntry): void {
+  let cols: number;
+  if (entry.sliced) {
+    cols = entrySliceStats(entry).totalCols;
+  } else {
+    cols = textColumns(entry.text + entrySuffixText(entry), wideColsPerChar, tabSize);
   }
-  sliceExpandHoldUntil = 0;
+  if (Number.isFinite(cols) && cols > maxKnownLineCols) maxKnownLineCols = cols;
 }
+
+/** Cached gutter width (px) used for nowrap full-line width estimates. */
+let gutterWidthPx = DEFAULT_GUTTER_PX;
 /** Scroll top used by the current render (gotoLine switches it to the target
  * before writing scroller.scrollTop, so the lines request is posted before a
  * layout flush on a still-unpainted large row — T12b K1/K2). */
@@ -531,7 +564,6 @@ interface RowRenderSig {
   sliceStart: number;
   sliceEnd: number;
   sliceRev: number;
-  slicePos: number;
 }
 const rowRenderSig = new WeakMap<HTMLElement, RowRenderSig>();
 /** Text-selection drag/layout deferral (content width + scrollLeft wait for pointerup). */
@@ -572,6 +604,9 @@ interface PendingModeLocate {
 }
 let pendingModeLocate: PendingModeLocate | null = null;
 let pendingSelRestore: SavedSel | null = null;
+let probeReadyAt = -1;
+let probeInitAt = -1;
+let probeFirstLinesAt = -1;
 /** User-initiated scroll/goto supersedes any queued wrap re-anchor. */
 function invalidatePendingWrapNavigation(): void {
   bumpInteractionGen();
@@ -641,7 +676,6 @@ function refreshViewportMetrics(): void {
   const r = scroller.getBoundingClientRect();
   viewportClientLeft = r.left;
   viewportClientTop = r.top;
-  viewportCacheDirty = false;
 }
 
 const searchInput = document.createElement('input');
@@ -962,13 +996,15 @@ function batchContainsOffset(msg: LinesMsg, idx: number, offset: number): boolea
 
 function requestInitialCorrection(p: PendingInitialLocate): void {
   p.correcting = true;
-  vscode.postMessage({
+  const msg: Record<string, unknown> = {
     type: 'reqLinesAtOffset',
     offset: p.offset,
     count: LOCATE_LINES_BATCH,
     initialLocate: true,
     mode: 'text',
-  });
+  };
+  appendSliceCharsFields(msg);
+  vscode.postMessage(msg);
 }
 
 /** Position the viewport on a located line (programmatic write, wrap anchor). */
@@ -1396,8 +1432,11 @@ function computeRowH(): number {
 }
 
 // ---- per-line wrap layout (auto wrapLines, virtual branch) ----
+/** Manual wrapLines keeps uniform fixed-row drawing, except when the file
+ * contains sliced long lines: those rows always get their full virtual wrap
+ * height so their tail stays reachable (T12b item 4). */
 function wrapPerLine(): boolean {
-  return wordWrap && !fullWrap && wrapLines === 0;
+  return wordWrap && !fullWrap && (wrapLines === 0 || hasSlicedLines);
 }
 
 /** Display columns available per visual line (same column unit everywhere). */
@@ -1418,6 +1457,7 @@ function visForDisplayCols(displayCols: number): number {
  * paths. Uses the running sample average (running during rebuild, global
  * otherwise) and falls back to the maxChars display budget until samples land. */
 function unknownVisEstimate(): number {
+  if (wrapLines > 0) return Math.max(1, Math.min(100, wrapLines));
   if (visCount > 0) return Math.max(1, Math.round(visSum / visCount));
   return Math.max(1, visForDisplayCols(maxDisplayLength()));
 }
@@ -1451,6 +1491,88 @@ function sampleColsPerChar(): number {
   return layoutSampleColsPerChar;
 }
 
+type CharEncodingFamily = 'single' | 'utf16' | 'multibyte';
+
+function encodingFamily(): CharEncodingFamily {
+  if (encoding === 'windows-1252' || encoding === 'iso-8859-1' || encoding === 'ascii') {
+    return 'single';
+  }
+  if (encoding === 'utf16le' || encoding === 'utf16be') return 'utf16';
+  return 'multibyte';
+}
+
+interface SliceStats {
+  totalChars: number;
+  totalCols: number;
+  colsPerChar: number;
+  bytesPerChar: number;
+}
+
+/** Consistent char/column/byte estimates for a sliced entry. Fixed-width codecs
+ * derive exact char counts from contentBytes; multibyte codecs use the host's
+ * correctable total estimate and the delivered prefix's measured glyph width
+ * (removes the ~1.5× UTF-8 heuristic bias). */
+function entrySliceStats(entry: LineEntry): SliceStats {
+  const fam = encodingFamily();
+  const bytes = Math.max(0, entry.contentBytes ?? 0);
+  let colsPerChar = entry.colsPerChar;
+  if (entry.text.length > 0) {
+    const measured = textColumns(entry.text, wideColsPerChar, tabSize) / entry.text.length;
+    if (Number.isFinite(measured) && measured > 0) {
+      colsPerChar = Math.max(0.25, Math.min(4, measured));
+    }
+  }
+  if (colsPerChar === undefined) {
+    colsPerChar =
+      fam === 'single'
+        ? 1
+        : fam === 'utf16'
+          ? Math.max(1, Math.min(2, wideColsPerChar || 2))
+          : Math.max(1, Math.min(2, sampleColsPerChar()));
+  }
+  let totalChars: number;
+  if (fam === 'single') {
+    totalChars = bytes > 0 ? bytes : Math.max(0, entry.total);
+  } else if (fam === 'utf16') {
+    totalChars = Math.floor(bytes / 2);
+    if (totalChars <= 0 && entry.total > 0) totalChars = entry.total;
+  } else if (entry.total >= 0) {
+    totalChars = entry.total;
+  } else if (bytes > 0 && entry.text.length > 0) {
+    const bpc = Math.max(0.25, entry.bytesPerChar ?? sampleBytesPerChar());
+    totalChars = Math.max(entry.text.length, Math.round(bytes / bpc));
+  } else {
+    totalChars = Math.max(0, entry.total);
+  }
+  if (!(totalChars > 0)) totalChars = Math.max(1, entry.text.length);
+  const bytesPerChar =
+    bytes > 0 && totalChars > 0
+      ? bytes / totalChars
+      : entry.bytesPerChar ?? (fam === 'single' ? 1 : fam === 'utf16' ? 2 : sampleBytesPerChar());
+  return {
+    totalChars,
+    totalCols: Math.max(0, totalChars * colsPerChar),
+    colsPerChar,
+    bytesPerChar,
+  };
+}
+
+/** Freeze the prefix-derived glyph/byte stats onto an entry (called when a
+ * slice batch/reply lands, never per render). */
+function refreshEntrySliceStats(entry: LineEntry): void {
+  if (!entry.sliced) return;
+  const st = entrySliceStats(entry);
+  entry.colsPerChar = st.colsPerChar;
+  entry.bytesPerChar = st.bytesPerChar;
+  delete entry.cols;
+}
+
+function entryTotalVis(entry: LineEntry): number {
+  if (entry.tailVis !== undefined && entry.tailVis > 0) return Math.max(1, entry.tailVis);
+  const st = entrySliceStats(entry);
+  return Math.max(1, visForDisplayCols(st.totalCols));
+}
+
 /** Suffix rendered after truncated lines (same text fillRow appends). */
 function entrySuffixText(entry: LineEntry): string {
   if (entry.sliced || maxChars === 0) return '';
@@ -1466,12 +1588,7 @@ function entrySuffixText(entry: LineEntry): string {
 function displayedColumnsOfEntry(i: number, entry: LineEntry): number {
   if (entry.cols !== undefined) return entry.cols;
   if (entry.sliced) {
-    const span = rawSpanBytesAt(i);
-    const bytes =
-      span >= 0
-        ? span
-        : (entry.contentBytes ?? 0) + (encoding === 'utf16le' || encoding === 'utf16be' ? 2 : 1);
-    const cols = displayLengthOfLine(bytes, 0, encoding, sampleBytesPerChar(), sampleColsPerChar());
+    const cols = entrySliceStats(entry).totalCols;
     entry.cols = cols;
     return cols;
   }
@@ -1530,7 +1647,8 @@ function estimatedVisForEntry(entry: LineEntry): number {
  * lines when the line was rendered, otherwise the column/encoding estimator. */
 function baseVisForLine(i: number): number {
   const entry = lineCache.get(i);
-  if (entry?.sliced) return visForDisplayCols(displayedColumnsOfEntry(i, entry));
+  if (entry?.sliced) return entryTotalVis(entry);
+  if (wrapLines > 0) return Math.max(1, Math.min(100, wrapLines));
   if (entry?.measuredLines !== undefined) return Math.max(1, entry.measuredLines);
   if (entry) return estimatedVisForEntry(entry);
   const len = lineDisplayLengthAt(i);
@@ -2228,22 +2346,26 @@ function applyContentWidth(): void {
     restoreContentLeft();
     return;
   }
+  // Full-line estimate (total chars/columns × cell width + gutter), not the
+  // currently rendered slice width: the scrollbar covers the whole line on the
+  // first frame and never grows step-by-step as the user drags right (T12b 3).
   let measured = 0;
-  let measuredRows = 0;
-  for (const [line, r] of rowEls) {
-    // reload clears the line cache before the first frame: placeholder rows
-    // carry no text yet, so measuring them would look like a 0-width layout
-    // and consume pendingScrollLeft too early.
-    if (!lineCache.has(line)) continue;
-    measuredRows++;
-    // scrollWidth == clientWidth means the current width already fits; only an
-    // actual overflow earns the trailing padding (otherwise every render would
-    // add 12px and the scrollbar would creep wider forever).
-    const pad = r.ct.scrollWidth > r.ct.clientWidth ? 12 : 0;
-    measured = Math.max(measured, r.ln.offsetWidth + r.ct.scrollWidth + pad);
+  if (maxKnownLineCols > 0) {
+    measured = gutterWidthPx + maxKnownLineCols * Math.max(1, asciiCellPx) + HSCROLL_PAD_PX;
   }
-  if (measuredRows === 0) return; // keep pendingScrollLeft until content lands
-  const target = Math.max(scroller.clientWidth, measured);
+  if (!(measured > 0)) {
+    for (const [line, r] of rowEls) {
+      const entry = lineCache.get(line);
+      if (!entry) continue;
+      const hm = horizontalMetrics(entry);
+      measured = Math.max(measured, hm.naturalPx);
+    }
+  }
+  if (!(measured > 0)) return; // keep pendingScrollLeft until content lands
+  const target = Math.min(
+    HSCROLL_MAX_CONTENT_PX,
+    Math.max(scroller.clientWidth, measured),
+  );
   if (target > contentWidth) contentWidth = target;
   if (contentWidth > 0 && contentWidthApplied !== contentWidth) {
     contentWidthApplied = contentWidth;
@@ -2391,7 +2513,10 @@ function renderFullWrap(): void {
     pendingSelRestore = null;
     restoreTextSelectionIfNeeded(capturedSel);
   } else if (pendingSelRestore) {
-    if (restoreTextSelection(pendingSelRestore)) pendingSelRestore = null;
+    const need =
+      selectionEndpointNeedsRestore(pendingSelRestore.anchor) ||
+      selectionEndpointNeedsRestore(pendingSelRestore.focus);
+    if (!need || restoreTextSelection(pendingSelRestore)) pendingSelRestore = null;
   } else if (savedSel) {
     restoreTextSelectionIfNeeded(savedSel);
   }
@@ -2452,17 +2577,24 @@ function relayout(): void {
 }
 
 scroller.addEventListener('wheel', () => {
-  clearSliceExpandHold();
+  // Panel/toolbar moves since the last layout must refresh the cached scroller
+  // box before coordinate math uses it (T12b item 11). Binary hit-testing
+  // reads binaryGridGeom (refreshed on render), and its pointer path must do
+  // zero layout reads (T11c probe invariant), so never read layout there.
+  if (!binaryMode) refreshViewportMetrics();
   invalidatePendingWrapNavigation();
 }, { passive: true });
 scroller.addEventListener('touchstart', () => {
-  clearSliceExpandHold();
   invalidatePendingWrapNavigation();
 }, { passive: true });
 scroller.addEventListener(
   'pointerdown',
   (e) => {
-    clearSliceExpandHold();
+    // A pointer interaction starts from the current panel geometry: refresh
+    // the cached scroller box so panel moves / clientLeft/Top changes are
+    // picked up (T12b item 11). Binary pointer paths must stay layout-read
+    // free (T11c probe invariant); binary uses its own render-time geometry.
+    if (!binaryMode) refreshViewportMetrics();
     // A press inside the rendered rows is a text/hex interaction (selection,
     // edit cursor) — not a scroll — and must not cancel a pending post-scan
     // correction. Only scrollbar/blank-area presses invalidate.
@@ -2486,7 +2618,6 @@ window.addEventListener(
     if (!USER_SCROLL_KEYS.has(e.key)) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (isEditableKeyTarget(e.target)) return;
-    clearSliceExpandHold();
     invalidatePendingWrapNavigation();
   },
   true,
@@ -2555,7 +2686,6 @@ scroller.addEventListener('keydown', (e: KeyboardEvent) => {
 });
 
 window.addEventListener('resize', () => {
-  viewportCacheDirty = true;
   refreshViewportMetrics();
   // Before init the file has no lines yet: a pre-init resize must not trigger
   // the first-screen render/reqLines (T12b K1-c).
@@ -2587,7 +2717,6 @@ if (typeof ResizeObserver !== 'undefined') {
     const changed = w !== observedW || h !== observedH;
     observedW = w;
     observedH = h;
-    viewportCacheDirty = true;
     refreshViewportMetrics();
     if (!changed || !initReceived) return;
     render();
@@ -2614,8 +2743,14 @@ function visibleRange(): { lo: number; hi: number } {
     return { lo: Math.max(0, first - os), hi: Math.min(totalLines, first + visible + os) };
   }
   const budget = vh + OVERSCAN_PX;
+  // `first` is the line whose top band contains scrollTop; when the viewport is
+  // near the bottom of a tall (sliced) row, that row's remaining height is
+  // smaller than its full box. Subtract the intra-row offset so following
+  // rows are still rendered instead of leaving a blank viewport (T12b P0-2).
+  const firstTop = scrollToY(first);
+  const intra = Math.max(0, Math.min(rowBoxH(first), effectiveScrollTop() - firstTop));
+  let y = -intra;
   let hi = first;
-  let y = 0;
   while (hi < totalLines && y < budget) {
     y += rowBoxH(hi);
     hi++;
@@ -2643,6 +2778,10 @@ function overscanRows(): number {
 interface SavedSelPoint {
   line: number;
   char: number;
+  /** DOM endpoint node at capture time (detect detachment on row rebuild). */
+  node?: Node | null;
+  /** Row root element at capture time (detect row recreation). */
+  rowEl?: HTMLElement | null;
 }
 interface SavedSel {
   anchor: SavedSelPoint;
@@ -2727,6 +2866,29 @@ function cellPositionAt(ct: HTMLElement, charOff: number): { node: Node; offset:
   return null;
 }
 
+function lineCharForLocalOffset(ct: HTMLElement, local: number): number {
+  const root = ct.closest?.('.row') as HTMLElement | null;
+  const line = root ? rowLineByRoot.get(root) : undefined;
+  const entry = line !== undefined ? lineCache.get(line) : undefined;
+  return Math.max(0, local) + (entry?.sliced ? entry.sliceStart ?? 0 : 0);
+}
+
+function localOffsetInRow(ct: HTMLElement, node: Node, offset: number): number | null {
+  try {
+    const rr = document.createRange();
+    rr.setStart(ct, 0);
+    rr.setEnd(node, offset);
+    return rr.toString().length;
+  } catch {
+    degradationCounts.charOffset++;
+    return null;
+  }
+}
+
+function textNodePositionInRow(ct: HTMLElement, local: number): { node: Node; offset: number } | null {
+  return cellPositionAt(ct, lineCharForLocalOffset(ct, local));
+}
+
 function textRowLineOfNode(node: Node): number | null {
   const el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
   const root = el?.closest?.('.row') as HTMLElement | null;
@@ -2752,17 +2914,6 @@ function charOffsetInRowNode(node: Node, offset: number, line: number): number |
   }
 }
 
-/** Line span of the live DOM selection without Range.toString (layout-free;
- * used while a drag is active so render never forces layout, T12b K2-a). */
-function currentSelectionLineSpan(): { lo: number; hi: number } | null {
-  const sel = window.getSelection();
-  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
-  const a = sel.anchorNode ? textRowLineOfNode(sel.anchorNode) : null;
-  const f = sel.focusNode ? textRowLineOfNode(sel.focusNode) : null;
-  if (a === null || f === null) return null;
-  return { lo: Math.min(a, f), hi: Math.max(a, f) };
-}
-
 /** Capture a non-empty DOM selection as (line, char offset) pairs. */
 function captureTextSelection(): SavedSel | null {
   const sel = window.getSelection();
@@ -2776,18 +2927,44 @@ function captureTextSelection(): SavedSel | null {
   const ac = charOffsetInRowNode(a, sel.anchorOffset, al);
   const fc = charOffsetInRowNode(f, sel.focusOffset, fl);
   if (ac === null || fc === null) return null;
-  return { anchor: { line: al, char: ac }, focus: { line: fl, char: fc } };
+  return {
+    anchor: { line: al, char: ac, node: a, rowEl: rowEls.get(al)?.root ?? null },
+    focus: { line: fl, char: fc, node: f, rowEl: rowEls.get(fl)?.root ?? null },
+  };
 }
 
-function selectionPointsEqual(a: SavedSel | null, b: SavedSel | null): boolean {
-  return (
-    !!a &&
-    !!b &&
-    a.anchor.line === b.anchor.line &&
-    a.anchor.char === b.anchor.char &&
-    a.focus.line === b.focus.line &&
-    a.focus.char === b.focus.char
-  );
+/** Char offsets of the live selection endpoints that lie on `line`, when the
+ * selection currently touches it (used to keep a slice rebuild covering the
+ * endpoint instead of collapsing the selection, T12b item 9). */
+function liveSelectionCharRangeForLine(line: number): { min: number; max: number } | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  const a = sel.anchorNode;
+  const f = sel.focusNode;
+  if (!a || !f || !a.isConnected || !f.isConnected) return null;
+  const al = textRowLineOfNode(a);
+  const fl = textRowLineOfNode(f);
+  if (al !== line && fl !== line) return null;
+  const ac = al === line ? charOffsetInRowNode(a, sel.anchorOffset, line) : null;
+  const fc = fl === line ? charOffsetInRowNode(f, sel.focusOffset, line) : null;
+  const vals: number[] = [];
+  if (ac !== null) vals.push(ac);
+  if (fc !== null) vals.push(fc);
+  if (vals.length === 0) return null;
+  return { min: Math.min(...vals), max: Math.max(...vals) };
+}
+
+/** Saved selection endpoints on `line` (pendingSelRestore survives the moment
+ * a render detaches the old row before ensureSlice runs) — keeps slice
+ * windows covering a live drag selection across slice replies (T12b item 9). */
+function pendingSelectionCharRangeForLine(line: number): { min: number; max: number } | null {
+  const s = pendingSelRestore;
+  if (!s) return null;
+  const vals: number[] = [];
+  if (s.anchor.line === line) vals.push(s.anchor.char);
+  if (s.focus.line === line) vals.push(s.focus.char);
+  if (vals.length === 0) return null;
+  return { min: Math.min(...vals), max: Math.max(...vals) };
 }
 
 /** True when any line spanned by the selection renders a sliced long line. */
@@ -2810,9 +2987,11 @@ function copySelectionFromSaved(saved: SavedSel): void {
     a = f;
     f = t;
   }
-  const ea = lineCache.get(a.line);
   const ef = lineCache.get(f.line);
-  const expandFrom = !!(ea?.sliced && a.char <= (ea.sliceStart ?? 0));
+  // Only a selection that truly starts at char 0 of the line carries the full
+  // line prefix; selecting from the visible slice start onward must not pull
+  // in millions of undisplayed preceding characters (T12b item 7).
+  const expandFrom = a.char <= 0;
   const expandTo = !!(ef?.sliced && f.char >= (ef.sliceEnd ?? Number.POSITIVE_INFINITY));
   vscode.postMessage({
     type: 'copyRangeText',
@@ -2835,6 +3014,9 @@ function copyCurrentSelectionToHost(): boolean {
 // Ctrl+C on a sliced row must copy the full line, not only the DOM slice.
 window.addEventListener('copy', (e: ClipboardEvent) => {
   if (binaryMode) return;
+  // Never hijack copy inside an input/textarea/contentEditable or dialog.
+  if (isEditableKeyTarget(e.target) || isEditableKeyTarget(document.activeElement)) return;
+  if (e.target instanceof Node && dialogLayer.contains(e.target)) return;
   const saved = captureTextSelection();
   if (!saved) return;
   if (!selectionTouchesSliced(saved)) return;
@@ -2860,11 +3042,28 @@ function restoreTextSelection(saved: SavedSel): boolean {
   }
 }
 
-/** Re-apply a saved selection only when DOM changes moved/broke it. */
+/** Literal fatal-item-5 rule: a saved selection is restored only when a
+ * recorded endpoint node actually detached from the DOM or its row root was
+ * recreated; connected endpoints are left untouched so a native drag is never
+ * interrupted by render/restore. */
+function selectionEndpointNeedsRestore(pt: SavedSelPoint): boolean {
+  if (!pt.node) return true;
+  if (!pt.node.isConnected) return true;
+  if (pt.rowEl) {
+    const cur = rowEls.get(pt.line);
+    if (!cur || cur.root !== pt.rowEl) return true;
+  }
+  return false;
+}
+
 function restoreTextSelectionIfNeeded(saved: SavedSel | null): void {
   if (!saved) return;
-  const cur = captureTextSelection();
-  if (cur && selectionPointsEqual(cur, saved)) return;
+  if (
+    !selectionEndpointNeedsRestore(saved.anchor) &&
+    !selectionEndpointNeedsRestore(saved.focus)
+  ) {
+    return;
+  }
   void restoreTextSelection(saved);
 }
 
@@ -3012,12 +3211,12 @@ function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: nu
     const r = rowEls.get(maxLine);
     if (!r) return null;
     const len = r.ct.textContent?.length ?? 0;
-    return cellPositionAt(r.ct, len);
+    return textNodePositionInRow(r.ct, len);
   }
   if (contentY < minTop) {
     const r = rowEls.get(minLine);
     if (!r) return null;
-    return cellPositionAt(r.ct, 0);
+    return textNodePositionInRow(r.ct, 0);
   }
   const targetLine = virtualRowAtContentY(contentY);
   if (targetLine === null) return null;
@@ -3038,13 +3237,31 @@ function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: nu
   const cy = Math.min(Math.max(safeY, top), Math.max(top, bottom - 1));
   const cr = document.caretRangeFromPoint(cx, cy);
   if (cr && (cr.startContainer === target.ct || target.ct.contains(cr.startContainer))) {
-    return { node: cr.startContainer, offset: cr.startOffset };
+    if (cr.startContainer.nodeType === Node.TEXT_NODE) {
+      // Already a text node with a local offset; normalize through cellPositionAt
+      // only when the row is sliced so offsets stay in full-line coordinates.
+      const root = target.ct.closest?.('.row') as HTMLElement | null;
+      const line = root ? rowLineByRoot.get(root) : undefined;
+      const entry = line !== undefined ? lineCache.get(line) : undefined;
+      if (!entry?.sliced) return { node: cr.startContainer, offset: cr.startOffset };
+      const local = localOffsetInRow(target.ct, cr.startContainer, cr.startOffset);
+      if (local !== null) {
+        const pos = textNodePositionInRow(target.ct, local);
+        if (pos) return pos;
+      }
+    } else {
+      const local = localOffsetInRow(target.ct, cr.startContainer, cr.startOffset);
+      if (local !== null) {
+        const pos = textNodePositionInRow(target.ct, local);
+        if (pos) return pos;
+      }
+    }
   }
   // Fallback: clamp to the nearest visual line boundary by the visible
   // content-width right edge (left of the cell -> line start, right -> line end).
   const textLen = target.ct.textContent?.length ?? 0;
   const nearRight = x >= right - 1 || cx >= right - 1;
-  return cellPositionAt(target.ct, nearRight ? textLen : 0);
+  return textNodePositionInRow(target.ct, nearRight ? textLen : 0);
 }
 
 function applyClampedTextSelection(x: number, y: number): boolean {
@@ -3133,14 +3350,21 @@ window.addEventListener('pointercancel', endTextDrag, true);
 window.addEventListener('blur', endTextDrag, true);
 
 function render(): void {
+  let ms = 0;
   if (renderProfiler) {
     const token = renderProfiler.begin();
     const t0 = performance.now();
     renderCore();
-    renderProfiler.end(token, performance.now() - t0);
-    return;
+    ms = performance.now() - t0;
+    renderProfiler.end(token, ms);
+  } else {
+    const t0 = performance.now();
+    renderCore();
+    ms = performance.now() - t0;
   }
-  renderCore();
+  measureRenderedSlicesAndCorrect();
+  maybeRevealPendingHit();
+  if (probeRenderHook) probeRenderHook(ms);
 }
 
 /** Bump the cached line text char total together with every cache mutation. */
@@ -3149,6 +3373,7 @@ function cacheLineEntry(line: number, entry: LineEntry): void {
   if (prev) lineCacheChars -= prev.text.length;
   lineCache.set(line, entry);
   lineCacheChars += entry.text.length;
+  noteEntryWidth(entry);
 }
 
 function removeCachedLine(line: number): void {
@@ -3169,13 +3394,18 @@ function requestLinesRange(lo: number, hi: number): void {
     if (lo < r.hi && hi > r.lo) return;
   }
   pendingTextReqs.push({ lo, hi });
-  lastReqRange = { lo, hi };
-  vscode.postMessage({ type: 'reqLines', firstLine: lo, count: hi - lo, mode: 'text' });
+  const msg: Record<string, unknown> = {
+    type: 'reqLines',
+    firstLine: lo,
+    count: hi - lo,
+    mode: 'text',
+  };
+  appendSliceCharsFields(msg);
+  vscode.postMessage(msg);
 }
 
 function clearPendingTextReqs(): void {
   pendingTextReqs = [];
-  lastReqRange = null;
 }
 
 /** Release pending reqLines windows covered by a landed batch. */
@@ -3192,24 +3422,103 @@ function releasePendingTextReqs(firstLine: number, count: number, scanDone: bool
 interface SliceLayout {
   totalChars: number;
   totalVis: number;
+  colsPerChar: number;
 }
 
 function sliceLayoutForLine(line: number, entry: LineEntry): SliceLayout {
-  const cols = displayedColumnsOfEntry(line, entry);
-  const totalVis = Math.max(1, visForDisplayCols(cols));
-  let totalChars = entry.total >= 0 ? entry.total : 0;
-  if (!(totalChars > 0)) {
-    totalChars = Math.max(1, Math.floor((entry.contentBytes ?? 0) / Math.max(1, sampleBytesPerChar())));
-  }
-  return { totalChars, totalVis };
+  const st = entrySliceStats(entry);
+  return {
+    totalChars: st.totalChars,
+    totalVis: entryTotalVis(entry),
+    colsPerChar: st.colsPerChar,
+  };
 }
 
-/** Visual-line top (wrap) or left offset (nowrap) of the slice's first char. */
-function slicedSliceTopPx(line: number, entry: LineEntry): number {
-  const { totalChars, totalVis } = sliceLayoutForLine(line, entry);
+/** Visual line of the slice's first char (stored from the request mapping so
+ * layout changes never re-derive a drifted fraction). */
+function sliceTopVisForEntry(line: number, entry: LineEntry): number {
+  const { totalChars, totalVis, colsPerChar } = sliceLayoutForLine(line, entry);
   const start = Math.max(0, Math.min(totalChars, entry.sliceStart ?? 0));
-  const startVis = Math.floor((start / Math.max(1, totalChars)) * totalVis);
-  return startVis * unitRowH;
+  if (entry.sliceTopVis !== undefined) {
+    return Math.max(0, Math.min(Math.max(0, totalVis - 1), entry.sliceTopVis));
+  }
+  const vis = Math.floor((start * colsPerChar) / Math.max(1, effectiveChars));
+  return Math.max(0, Math.min(Math.max(0, totalVis - 1), vis));
+}
+
+/** Visual-line top of the slice's first char in wrap layout, px. */
+function slicedSliceTopPx(line: number, entry: LineEntry): number {
+  return sliceTopVisForEntry(line, entry) * unitRowH;
+}
+
+interface HScrollMetrics {
+  colsPerChar: number;
+  charWidthPx: number;
+  naturalPx: number;
+  effectivePx: number;
+  scale: number;
+}
+
+const HSCROLL_PAD_PX = 12;
+
+/** Horizontal geometry of one line in nowrap mode. Lines whose natural width
+ * exceeds the browser-safe cap are proportionally compressed; scrollLeft maps
+ * linearly onto the full line either way (tail always reachable). */
+function horizontalMetrics(entry: LineEntry): HScrollMetrics {
+  const st = entrySliceStats(entry);
+  const colsPerChar = Math.max(0.25, st.colsPerChar);
+  const charWidthPx = Math.max(1, asciiCellPx) * colsPerChar;
+  const naturalPx = gutterWidthPx + st.totalChars * charWidthPx + HSCROLL_PAD_PX;
+  const effectivePx = Math.min(naturalPx, HSCROLL_MAX_CONTENT_PX);
+  const scale = naturalPx > 0 ? effectivePx / naturalPx : 1;
+  return { colsPerChar, charWidthPx, naturalPx, effectivePx, scale };
+}
+
+function sliceLeftPxForEntry(entry: LineEntry): number {
+  const hm = horizontalMetrics(entry);
+  return Math.max(0, (entry.sliceStart ?? 0) * hm.charWidthPx * hm.scale);
+}
+
+/** Viewport-derived first-batch slice budget: enough chars to fill the visible
+ * band plus margin, with no fixed 2048-char prefix and no hold timer (T12b P0-1). */
+function initialSliceCharsBudget(): number {
+  if (!wordWrap) {
+    const cell = Math.max(1, asciiCellPx);
+    return Math.min(
+      MAX_SLICE_REQUEST_CHARS,
+      Math.ceil(viewportW / cell) + 2 * SLICE_MARGIN_CHARS + INITIAL_SLICE_MARGIN_CHARS,
+    );
+  }
+  const rows = Math.ceil((viewportH + OVERSCAN_PX) / Math.max(1, unitRowH)) + 1;
+  let colsPerChar = 1;
+  if (encodingFamily() === 'utf16') colsPerChar = 2;
+  else if (encodingFamily() === 'multibyte') colsPerChar = Math.max(1, Math.min(2, wideColsPerChar || 2));
+  const eff =
+    effectiveChars > 0
+      ? effectiveChars
+      : Math.max(
+          MIN_EFFECTIVE_CHARS,
+          Math.floor((viewportW - gutterWidthPx) / Math.max(1, asciiCellPx)),
+        );
+  const charsPerLine = Math.max(8, Math.ceil(eff / colsPerChar));
+  return Math.min(
+    MAX_SLICE_REQUEST_CHARS,
+    Math.max(
+      256,
+      rows * charsPerLine + 2 * INITIAL_SLICE_MARGIN_CHARS,
+    ),
+  );
+}
+
+function appendSliceCharsFields(msg: Record<string, unknown>): void {
+  msg.sliceChars = initialSliceCharsBudget();
+}
+
+interface DesiredSliceWindow {
+  start: number;
+  end: number;
+  total: number;
+  startVis: number;
 }
 
 function desiredSliceWindow(
@@ -3218,27 +3527,105 @@ function desiredSliceWindow(
   first: number,
   baseTop: number,
   translateY: number,
-): { start: number; end: number; total: number } | null {
+): DesiredSliceWindow | null {
   if (maxChars > 0) return null;
-  const { totalChars, totalVis } = sliceLayoutForLine(line, entry);
+  const st = entrySliceStats(entry);
+  const totalChars = st.totalChars;
+  const totalVis = entryTotalVis(entry);
+  const hit =
+    pendingHitReveal && pendingHitReveal.line === line && pendingHitReveal.gen === interactionGen
+      ? pendingHitReveal
+      : null;
   if (wordWrap) {
     const rowTop = translateY + topRelativeToFirst(line, first, baseTop);
     const boxH = rowBoxH(line);
     const rowViewTop = rowTop - effectiveScrollTop();
     const localTop = Math.max(0, -rowViewTop);
     const localBottom = Math.min(boxH, viewportH - rowViewTop);
-    if (localBottom <= localTop) return null;
+    if (localBottom <= localTop && !hit) return null;
     const firstVis = localTop / Math.max(1, unitRowH);
     const lastVis = localBottom / Math.max(1, unitRowH);
-    const range = sliceRangeForVisualBand(totalChars, totalVis, firstVis, lastVis, SLICE_MARGIN_CHARS);
-    return { start: range.start, end: range.end, total: totalChars };
+    let startVisTarget = Math.max(0, Math.floor(firstVis) - SLICE_MARGIN_VIS_LINES);
+    let endVisTarget = Math.min(totalVis, Math.ceil(lastVis) + SLICE_MARGIN_VIS_LINES);
+    if (hit) {
+      const hs = Math.max(0, hit.start);
+      const he = Math.max(hs + 1, hit.end);
+      const hitVis = Math.floor((hs * st.colsPerChar) / Math.max(1, effectiveChars));
+      // A hit far outside the visible band gets its own viewport-sized band
+      // (a single slice cannot span from the visible band to a million-char
+      // distant hit); the hit is then scrolled into view by maybeRevealPendingHit.
+      if (hitVis < firstVis - 1 || hitVis > lastVis + 1) {
+        const viewVis = Math.max(1, Math.ceil(viewportH / Math.max(1, unitRowH)) + 1);
+        const centeredTop = Math.max(0, Math.min(totalVis - 1, hitVis - Math.floor(viewVis * 0.35)));
+        startVisTarget = Math.max(0, centeredTop - SLICE_MARGIN_VIS_LINES);
+        endVisTarget = Math.min(totalVis, centeredTop + viewVis + SLICE_MARGIN_VIS_LINES);
+      }
+      const hStartVis = Math.floor((hs * st.colsPerChar) / Math.max(1, effectiveChars));
+      const hEndVis = Math.ceil((he * st.colsPerChar) / Math.max(1, effectiveChars));
+      startVisTarget = Math.min(startVisTarget, Math.max(0, hStartVis - SLICE_MARGIN_VIS_LINES));
+      endVisTarget = Math.max(endVisTarget, Math.min(totalVis, hEndVis + SLICE_MARGIN_VIS_LINES));
+    }
+    const colsPerVis = Math.max(0.25, st.colsPerChar);
+    const charsPerVis = Math.max(1, effectiveChars / colsPerVis);
+    let start = Math.max(0, Math.floor(startVisTarget * charsPerVis));
+    let end = Math.min(totalChars, Math.ceil(endVisTarget * charsPerVis));
+    if (hit) {
+      start = Math.min(start, Math.max(0, hit.start - SLICE_MARGIN_CHARS));
+      end = Math.max(end, Math.min(totalChars, hit.end + SLICE_MARGIN_CHARS));
+    }
+    const selRange = liveSelectionCharRangeForLine(line) ?? pendingSelectionCharRangeForLine(line);
+    if (selRange) {
+      start = Math.min(start, Math.max(0, selRange.min - SLICE_MARGIN_CHARS));
+      end = Math.max(end, Math.min(totalChars, selRange.max + SLICE_MARGIN_CHARS));
+    }
+    if (endVisTarget >= totalVis - 1) end = totalChars;
+    if (!(end > start)) return null;
+    // Placement always follows the same global column model as the height
+    // mapping so startChar ↔ startVis stay consistent after unions.
+    let startVis = Math.floor((start * Math.max(0.25, st.colsPerChar)) / Math.max(1, effectiveChars));
+    startVis = Math.max(0, Math.min(Math.max(0, totalVis - 1), startVis));
+    return { start, end, total: totalChars, startVis };
   }
-  const cell = Math.max(1, asciiCellPx);
-  const firstChar = Math.floor(Math.max(0, effectiveScrollLeft()) / cell);
-  const visChars = Math.ceil(viewportW / cell);
-  const start = Math.max(0, firstChar - SLICE_MARGIN_CHARS);
-  const end = Math.min(totalChars, firstChar + visChars + SLICE_MARGIN_CHARS);
-  return { start, end: Math.max(start, end), total: totalChars };
+  const hm = horizontalMetrics(entry);
+  const pxPerChar = Math.max(0.05, hm.charWidthPx * hm.scale);
+  const firstChar = Math.floor(Math.max(0, effectiveScrollLeft()) / pxPerChar);
+  const visChars = Math.ceil(viewportW / pxPerChar) + 1;
+  let start = Math.max(0, firstChar - SLICE_MARGIN_CHARS);
+  let end = Math.min(totalChars, firstChar + visChars + SLICE_MARGIN_CHARS);
+  if (hit) {
+    start = Math.min(start, Math.max(0, hit.start - SLICE_MARGIN_CHARS));
+    end = Math.max(end, Math.min(totalChars, hit.end + SLICE_MARGIN_CHARS));
+  }
+  const selRange = liveSelectionCharRangeForLine(line) ?? pendingSelectionCharRangeForLine(line);
+  if (selRange) {
+    start = Math.min(start, Math.max(0, selRange.min - SLICE_MARGIN_CHARS));
+    end = Math.max(end, Math.min(totalChars, selRange.max + SLICE_MARGIN_CHARS));
+  }
+  if (!(end > start)) return null;
+  return { start, end, total: totalChars, startVis: 0 };
+}
+
+/** True when the last measured slice still covers the visible vertical band
+ * (random-byte wrap ratios can differ from the column model). */
+function sliceCoversVisibleBand(
+  line: number,
+  entry: LineEntry,
+  first: number,
+  baseTop: number,
+  translateY: number,
+): boolean {
+  if (!wordWrap) return true;
+  if (entry.sliceMeasuredLines === undefined || entry.sliceMeasuredRev !== entry.sliceRev) return true;
+  const rowTop = translateY + topRelativeToFirst(line, first, baseTop);
+  const boxH = rowBoxH(line);
+  const rowViewTop = rowTop - effectiveScrollTop();
+  const localTop = Math.max(0, -rowViewTop);
+  const localBottom = Math.min(boxH, viewportH - rowViewTop);
+  if (localBottom <= localTop) return true;
+  const firstVis = localTop / Math.max(1, unitRowH);
+  const lastVis = localBottom / Math.max(1, unitRowH);
+  const topVis = sliceTopVisForEntry(line, entry);
+  return topVis <= firstVis + 0.5 && topVis + entry.sliceMeasuredLines >= lastVis - 0.5;
 }
 
 function ensureSliceForLine(
@@ -3249,7 +3636,6 @@ function ensureSliceForLine(
   translateY: number,
 ): void {
   if (!entry || !entry.sliced || maxChars > 0) return;
-  if (sliceExpandHoldUntil > 0 && Date.now() < sliceExpandHoldUntil) return;
   const want = desiredSliceWindow(line, entry, first, baseTop, translateY);
   if (!want) return;
   const totalKnown = entry.total >= 0;
@@ -3260,32 +3646,297 @@ function ensureSliceForLine(
   if (wantEnd <= wantStart) return;
   const curStart = entry.sliceStart ?? 0;
   const curEnd = entry.sliceEnd ?? entry.text.length;
-  if (curStart <= wantStart && curEnd >= wantEnd) return;
+  if (
+    curStart <= wantStart &&
+    curEnd >= wantEnd &&
+    sliceCoversVisibleBand(line, entry, first, baseTop, translateY)
+  ) {
+    return;
+  }
   const inflight = sliceInflight.get(line);
   if (inflight) return; // wait for the in-flight slice; its reply re-renders
   const id = ++sliceSeq;
-  const reqStart = Math.max(0, wantStart);
-  // desiredSliceWindow already includes SLICE_MARGIN_CHARS on both sides.
-  const reqCountDesired = Math.max(SLICE_REQ_CHARS, wantEnd - reqStart);
-  const reqEnd = totalKnown ? Math.min(total, reqStart + reqCountDesired) : reqStart + reqCountDesired;
+  const reqStart = wantStart;
+  const reqEnd = Math.min(wantEnd, reqStart + MAX_SLICE_REQUEST_CHARS);
   const reqCount = Math.max(1, reqEnd - reqStart);
-  sliceInflight.set(line, { id, start: reqStart, end: reqStart + reqCount });
-  vscode.postMessage({ type: 'reqLineSlice', id, line, charStart: reqStart, charCount: reqCount, mode: 'text' });
+  sliceInflight.set(line, {
+    id,
+    start: reqStart,
+    end: reqStart + reqCount,
+    startVis: want.startVis,
+    gen: dataGen,
+  });
+  vscode.postMessage({
+    type: 'reqLineSlice',
+    id,
+    line,
+    charStart: reqStart,
+    charCount: reqCount,
+    gen: dataGen,
+    mode: 'text',
+  });
 }
 
-function applyLineSliceMessage(line: number, id: number, charStart: number, text: string, total: number): void {
+function scheduleLinesRetry(): void {
+  if (linesRetryTimer !== 0) return;
+  linesRetryTimer = window.setTimeout(() => {
+    linesRetryTimer = 0;
+    if (!initReceived || binaryMode) return;
+    render();
+  }, LINES_RETRY_MS);
+}
+
+function clearLinesRetry(): void {
+  if (linesRetryTimer !== 0) {
+    window.clearTimeout(linesRetryTimer);
+    linesRetryTimer = 0;
+  }
+}
+
+function applyLineSliceMessage(
+  line: number,
+  id: number,
+  charStart: number,
+  text: string,
+  total: number,
+  totalEstimated?: boolean,
+  gen?: number,
+): void {
+  if (gen !== undefined && gen !== dataGen) return; // stale epoch reply
   const pending = sliceInflight.get(line);
-  if (pending && pending.id !== id) return; // stale reply for a superseded window
-  if (pending && pending.id === id) sliceInflight.delete(line);
+  if (!pending || pending.id !== id) return; // stale/unmatched reply
+  const startVis = pending.startVis;
+  sliceInflight.delete(line);
   const entry = lineCache.get(line);
   if (!entry || !entry.sliced) return;
-  lineCacheChars += text.length - entry.text.length;
-  entry.text = text;
-  entry.sliceStart = Math.max(0, charStart);
-  entry.sliceEnd = Math.max(0, charStart) + text.length;
-  if (total >= 0) entry.total = total;
-  entry.sliceRev = (entry.sliceRev ?? 0) + 1;
+  const oldText = entry.text;
+  const oldStart = entry.sliceStart ?? 0;
+  const oldEnd = entry.sliceEnd ?? oldText.length;
+  // Capture the selection against the OLD sliceStart before mutating the
+  // entry; otherwise a moved window would remap old DOM offsets with the
+  // new start and shift the saved logical selection (T12b item 9).
+  const preSel = captureTextSelection();
+  if (preSel) pendingSelRestore = preSel;
+  const selRange = liveSelectionCharRangeForLine(line) ?? pendingSelectionCharRangeForLine(line);
+  let newStart = Math.max(0, charStart);
+  let newEnd = newStart + text.length;
+  let newText = text;
+  let mergedSlice = false;
+  if (selRange && !(newStart <= selRange.min && newEnd >= selRange.max)) {
+    const oldCovers = oldStart <= selRange.min && oldEnd >= selRange.max;
+    if (oldCovers) {
+      const mStart = Math.min(oldStart, newStart);
+      const mEnd = Math.max(oldEnd, newEnd);
+      // Overlapping/touching slices can be merged locally so the selected
+      // characters stay in the DOM instead of clamping to a collapsed caret.
+      if (newStart <= oldEnd && oldStart <= newEnd && mEnd - mStart <= MAX_SLICE_REQUEST_CHARS) {
+        const parts: string[] = [];
+        let s = mStart;
+        while (s < mEnd) {
+          if (s >= oldStart && s < oldEnd) {
+            const take = Math.min(oldEnd, mEnd) - s;
+            parts.push(oldText.slice(s - oldStart, s - oldStart + take));
+            s += take;
+          } else if (s >= newStart && s < newEnd) {
+            const take = Math.min(newEnd, mEnd) - s;
+            parts.push(text.slice(s - newStart, s - newStart + take));
+            s += take;
+          } else {
+            break;
+          }
+        }
+        if (s === mEnd) {
+          newStart = mStart;
+          newEnd = mEnd;
+          newText = parts.join('');
+          mergedSlice = mStart !== Math.max(0, charStart) || mEnd !== Math.max(0, charStart) + text.length;
+        }
+      }
+    }
+    if (!(newStart <= selRange.min && newEnd >= selRange.max)) {
+      // Cannot keep the selection in one slice: drop this reply and let the
+      // next render request a selection-aware window instead of collapsing.
+      render();
+      return;
+    }
+  }
+  const contentChanged = oldText !== newText || oldStart !== newStart || oldEnd !== newEnd;
+  let totalChanged = false;
+  if (total >= 0) {
+    const est = totalEstimated === true;
+    if (entry.total !== total || entry.totalEstimated !== est) {
+      entry.total = total;
+      entry.totalEstimated = est;
+      totalChanged = true;
+    }
+  }
+  if (contentChanged) {
+    lineCacheChars += newText.length - entry.text.length;
+    entry.text = newText;
+    entry.sliceStart = newStart;
+    entry.sliceEnd = newEnd;
+    const derivedVis = Math.floor(
+      (newStart * (entry.colsPerChar ?? (encodingFamily() === 'utf16' ? 2 : 1))) /
+        Math.max(1, effectiveChars),
+    );
+    entry.sliceTopVis = mergedSlice || startVis === undefined ? derivedVis : startVis;
+    entry.sliceRev = (entry.sliceRev ?? 0) + 1;
+    delete entry.sliceMeasuredRev;
+    delete entry.sliceMeasuredLines;
+    delete entry.sliceCharsPerVis;
+    delete entry.tailVis;
+  } else if (startVis !== undefined && entry.sliceTopVis === undefined) {
+    entry.sliceTopVis = startVis;
+  }
+  if (contentChanged || totalChanged) {
+    refreshEntrySliceStats(entry);
+    noteEntryWidth(entry);
+    if (totalChanged && !contentChanged) {
+      // A corrected total can change the row's whole virtual height: rebuild
+      // the suffix while keeping the reader on the same top line.
+      delete entry.tailVis;
+      delete entry.sliceMeasuredRev;
+      delete entry.sliceMeasuredLines;
+    }
+    if (wrapPerLine() && totalChanged) {
+      const anchor = captureScrollAnchor();
+      if (line < lineOffsets.length) rewriteWrapTopsSuffix(line);
+      updateSpacerHeight();
+      restoreScrollAnchor(anchor);
+    }
+  }
+  sliceRepliesApplied++;
   render();
+}
+
+function applyLineSliceError(line: number, id: number, gen?: number): void {
+  if (gen !== undefined && gen !== dataGen) return;
+  const pending = sliceInflight.get(line);
+  if (!pending || pending.id !== id) return;
+  sliceInflight.delete(line);
+  scheduleLinesRetry();
+}
+
+let sliceMeasureActive = false;
+
+/** Measure the actual rendered line count of freshly applied slices and correct
+ * the row layout: random-byte wrap ratios differ from the column model, and a
+ * tail slice's measured height must end exactly at the row box bottom (T12b
+ * P0-2: no overflow, no blank gap). */
+function measureRenderedSlicesAndCorrect(): void {
+  if (sliceMeasureActive || textDragActive || !wrapPerLine() || !wordWrap) return;
+  const candidates: { line: number; entry: LineEntry; r: { root: HTMLElement; ct: HTMLElement } }[] = [];
+  for (const [line, r] of rowEls) {
+    const entry = lineCache.get(line);
+    if (!entry?.sliced) continue;
+    if (entry.sliceMeasuredRev !== entry.sliceRev) {
+      candidates.push({ line, entry, r });
+    }
+  }
+  if (candidates.length === 0) return;
+  sliceMeasureActive = true;
+  try {
+    let minChanged = Infinity;
+    let layoutChanged = false;
+    for (const { line, entry, r } of candidates) {
+      const sl = r.ct.querySelector('.sl') as HTMLElement | null;
+      if (!sl) continue;
+      const lines = measureRenderedSliceLines(sl);
+      if (lines <= 0) continue;
+      entry.sliceMeasuredRev = entry.sliceRev ?? 0;
+      entry.sliceMeasuredLines = lines;
+      entry.sliceCharsPerVis = Math.max(
+        1,
+        ((entry.sliceEnd ?? 0) - (entry.sliceStart ?? 0)) / lines,
+      );
+      const st = entrySliceStats(entry);
+      const isTail = (entry.sliceEnd ?? 0) >= st.totalChars;
+      if (isTail) {
+        const topVis = entry.sliceTopVis ?? sliceTopVisForEntry(line, entry);
+        const newTailVis = Math.max(1, topVis + lines);
+        if (entry.tailVis !== newTailVis) {
+          entry.tailVis = newTailVis;
+          layoutChanged = true;
+          if (line < minChanged) minChanged = line;
+        }
+      }
+    }
+    if (layoutChanged && minChanged < lineOffsets.length) {
+      const anchor = captureScrollAnchor();
+      rewriteWrapTopsSuffix(minChanged);
+      updateSpacerHeight();
+      restoreScrollAnchor(anchor);
+      render();
+    }
+  } finally {
+    sliceMeasureActive = false;
+  }
+}
+
+function measureRenderedSliceLines(sl: HTMLElement): number {
+  try {
+    const rect = sl.getBoundingClientRect();
+    if (rect.height <= 0) return 0;
+    return Math.max(1, Math.round(rect.height / Math.max(1, unitRowH)));
+  } catch {
+    degradationCounts.wrapMeasure++;
+    return 0;
+  }
+}
+
+/** Scroll a search hit that lies inside a sliced line's undisplayed segment
+ * into view once a slice carrying it has landed (T12b item 8). */
+function maybeRevealPendingHit(): void {
+  const target = pendingHitReveal;
+  if (!target) return;
+  if (target.gen !== interactionGen) {
+    pendingHitReveal = null;
+    return;
+  }
+  const entry = lineCache.get(target.line);
+  if (!entry) return;
+  if (!entry.sliced) {
+    pendingHitReveal = null;
+    return;
+  }
+  const sliceStart = entry.sliceStart ?? 0;
+  const sliceEnd = entry.sliceEnd ?? sliceStart + entry.text.length;
+  if (!(sliceStart <= target.start && sliceEnd >= target.end)) return; // slice request in flight
+  const st = entrySliceStats(entry);
+  if (wordWrap) {
+    const charsPerVis =
+      entry.sliceCharsPerVis && entry.sliceCharsPerVis > 0
+        ? entry.sliceCharsPerVis
+        : Math.max(0.25, effectiveChars / Math.max(0.25, st.colsPerChar));
+    const hitVis = Math.floor(
+      (Math.max(0, target.start) * Math.max(0.25, st.colsPerChar)) / Math.max(1, effectiveChars),
+    );
+    const lineTop = scrollToY(target.line);
+    const hitTop = lineTop + hitVis * Math.max(1, unitRowH);
+    const viewTop = effectiveScrollTop();
+    const targetTop = Math.floor(viewportH * 0.35);
+    const desiredTop = Math.max(0, hitTop - targetTop);
+    const marginTop = unitRowH * 1.5;
+    const marginBottom = unitRowH * 2;
+    if (hitTop < viewTop + marginTop || hitTop > viewTop + viewportH - marginBottom) {
+      if (Math.abs(desiredTop - viewTop) > unitRowH * 0.5) {
+        setScrollerTop(desiredTop);
+        render();
+      }
+      return;
+    }
+  } else {
+    const hm = horizontalMetrics(entry);
+    const x = Math.max(0, target.start) * hm.charWidthPx * hm.scale;
+    const viewLeft = effectiveScrollLeft();
+    const charPx = Math.max(1, hm.charWidthPx * hm.scale);
+    if (x < viewLeft || x > viewLeft + viewportW - charPx * 4) {
+      setScrollerLeft(Math.max(0, x - Math.floor(viewportW * 0.2)));
+      render();
+      return;
+    }
+  }
+  pendingHitReveal = null;
 }
 
 function renderCore(): void {
@@ -3326,19 +3977,18 @@ function renderCoreImpl(): void {
   }
   const first = firstVisible();
   const { lo, hi } = visibleRange();
-  // Active text drag: keep endpoint/intermediate rows alive by line span only
-  // and leave the native selection untouched (no Range.toString / restore —
-  // those force layout inside render and stall drag frames, T12b K2-a).
-  const capturedSel = textDragActive ? null : captureTextSelection();
-  const savedSel = capturedSel ?? (textDragActive ? null : pendingSelRestore);
-  const selSpan = textDragActive
-    ? currentSelectionLineSpan()
-    : savedSel
-      ? {
-          lo: Math.min(savedSel.anchor.line, savedSel.focus.line),
-          hi: Math.max(savedSel.anchor.line, savedSel.focus.line),
-        }
-      : null;
+  // Selection capture is layout-free (text-node length sums, no Range layout):
+  // keep tracking endpoints during drags too so a slice reply/late batch that
+  // rebuilds an endpoint row can restore the native selection instead of
+  // letting it collapse (T12b fatal item 5 / item 9).
+  const capturedSel = captureTextSelection();
+  const savedSel = pendingSelRestore ?? capturedSel;
+  const selSpan = savedSel
+    ? {
+        lo: Math.min(savedSel.anchor.line, savedSel.focus.line),
+        hi: Math.max(savedSel.anchor.line, savedSel.focus.line),
+      }
+    : null;
 
   for (const [line, r] of rowEls) {
     if (line < lo || line >= hi) {
@@ -3396,7 +4046,10 @@ function renderCoreImpl(): void {
       anyFilled = true;
       changedRows.add(i);
     }
-    if (entry?.sliced) ensureSliceForLine(i, entry, first, baseTop, translateY);
+    if (entry?.sliced) {
+      positionSliceElement(r, entry);
+      ensureSliceForLine(i, entry, first, baseTop, translateY);
+    }
   }
   // Rows retained out of window by a live selection still follow the new
   // anchor/base translate AND refresh stale content through the render signature.
@@ -3409,7 +4062,10 @@ function renderCoreImpl(): void {
           anyFilled = true;
           changedRows.add(line);
         }
-        if (entry?.sliced) ensureSliceForLine(line, entry, first, baseTop, translateY);
+        if (entry?.sliced) {
+          positionSliceElement(r, entry);
+          ensureSliceForLine(line, entry, first, baseTop, translateY);
+        }
       }
     }
   }
@@ -3417,13 +4073,13 @@ function renderCoreImpl(): void {
     applyMeasuredWrapRows(changedRows, measureAll);
   }
   applyContentWidth();
-  if (!textDragActive) {
-    if (capturedSel) {
-      pendingSelRestore = null;
-      restoreTextSelectionIfNeeded(capturedSel);
-    } else if (pendingSelRestore) {
-      if (restoreTextSelection(pendingSelRestore)) pendingSelRestore = null;
-    }
+  if (pendingSelRestore) {
+    const need =
+      selectionEndpointNeedsRestore(pendingSelRestore.anchor) ||
+      selectionEndpointNeedsRestore(pendingSelRestore.focus);
+    if (!need || restoreTextSelection(pendingSelRestore)) pendingSelRestore = null;
+  } else if (capturedSel) {
+    restoreTextSelectionIfNeeded(capturedSel);
   }
   if (missing) {
     let reqHi = hi;
@@ -3432,7 +4088,7 @@ function renderCoreImpl(): void {
     // request for the same top window (T12b K1-c / first screen (0,55)).
     if (!initialLinesRequested && lo === 0) {
       initialLinesRequested = true;
-      reqHi = Math.min(totalLines, Math.max(hi, 55));
+      reqHi = Math.min(totalLines, Math.max(hi, FIRST_SCREEN_MIN_ROWS));
     }
     requestLinesRange(lo, reqHi);
   }
@@ -3686,7 +4342,15 @@ function paintBinarySelection(oldLo: number, oldHi: number, newLo: number, newHi
 /** Flush the coalesced selection delta: at most one paint + one post per
  * animation frame, forced synchronously on pointerdown/pointerup/cancel. */
 function flushBinarySelection(): void {
-  const probeStart = __BIGFILE_PROBE__ && binarySelFlushProbe ? performance.now() : 0;
+  if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__ && binarySelFlushProbe) {
+    const probeStart = performance.now();
+    flushBinarySelectionBody();
+    binarySelFlushProbe(performance.now() - probeStart);
+    return;
+  }
+  flushBinarySelectionBody();
+}
+function flushBinarySelectionBody(): void {
   if (binarySelFlushFrame) {
     cancelAnimationFrame(binarySelFlushFrame);
     binarySelFlushFrame = 0;
@@ -3702,7 +4366,6 @@ function flushBinarySelection(): void {
     vscode.postMessage({ type: 'selectionChanged', anchor: anchorByte, focus: focusByte });
   }
   updateStatus();
-  if (__BIGFILE_PROBE__ && binarySelFlushProbe) binarySelFlushProbe(performance.now() - probeStart);
 }
 
 function scheduleBinarySelectionFlush(): void {
@@ -4100,9 +4763,23 @@ function sameRowRenderSig(a: RowRenderSig, b: RowRenderSig): boolean {
     a.sliced === b.sliced &&
     a.sliceStart === b.sliceStart &&
     a.sliceEnd === b.sliceEnd &&
-    a.sliceRev === b.sliceRev &&
-    a.slicePos === b.slicePos
+    a.sliceRev === b.sliceRev
   );
+}
+
+/** Position the sliced span inside its virtual row box. Runs on every render
+ * (cheap style write) so measured layout corrections move the slice without
+ * rebuilding its text nodes. */
+function positionSliceElement(r: { ct: HTMLElement }, entry: LineEntry): void {
+  const sl = r.ct.querySelector('.sl') as HTMLElement | null;
+  if (!sl) return;
+  if (wordWrap) {
+    sl.style.top = `${slicedSliceTopPx(0, entry)}px`;
+    sl.style.left = '';
+  } else {
+    sl.style.left = `${sliceLeftPxForEntry(entry)}px`;
+    sl.style.top = '';
+  }
 }
 
 /** Row content — createElement/textContent only; untrusted data never hits innerHTML.
@@ -4117,11 +4794,6 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
   const sliceStart = sliced ? entry?.sliceStart ?? 0 : 0;
   const sliceEnd = sliced ? entry?.sliceEnd ?? entry?.text.length ?? 0 : 0;
   const sliceRev = sliced ? entry?.sliceRev ?? 0 : 0;
-  const slicePos = sliced
-    ? wordWrap
-      ? slicedSliceTopPx(i, entry as LineEntry)
-      : Math.round(sliceStart * Math.max(1, asciiCellPx))
-    : 0;
   const next: RowRenderSig = {
     missing: !entry,
     text: entry ? entry.text : '',
@@ -4138,7 +4810,6 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
     sliceStart,
     sliceEnd,
     sliceRev,
-    slicePos,
   };
   const prev = rowRenderSig.get(r.root);
   if (prev && sameRowRenderSig(prev, next)) return false;
@@ -4158,13 +4829,11 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
   const mark = pendingMark && pendingMark.line === i ? pendingMark : null;
   if (sliced) {
     // R6: only the visible slice lives in the DOM, absolutely positioned at
-    // its estimated visual-line offset inside the virtual row box.
+    // its visual-line offset inside the virtual row box.
     r.ct.classList.add('sliced');
     r.ct.textContent = '';
     const sl = document.createElement('span');
     sl.className = 'sl';
-    if (wordWrap) sl.style.top = `${slicePos}px`;
-    else sl.style.left = `${slicePos}px`;
     const sliceText = entry.text;
     let localMark: Mark | null = null;
     if (mark && mark.end > mark.start) {
@@ -4172,8 +4841,13 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
       const me = Math.max(ms, Math.min(sliceText.length, mark.end - sliceStart));
       if (me > ms) localMark = { line: i, start: ms, end: me };
     }
-    renderPlainText(sl, sliceText, localMark);
+    // Sliced rows keep syntax highlighting (tokens are computed for the slice
+    // text itself, cached by text equality in tokensFor).
+    const tokens = tokensFor(i, sliceText);
+    if (tokens && tokens.length > 0) renderRichText(sl, sliceText, tokens, localMark);
+    else renderPlainText(sl, sliceText, localMark);
     r.ct.appendChild(sl);
+    positionSliceElement(r, entry);
     return true;
   }
   r.ct.classList.remove('sliced');
@@ -4295,10 +4969,21 @@ function hitsLowerBound(offset: number): number {
   return lo;
 }
 
+function lineFullEndOffset(i: number, entry: LineEntry): number {
+  const next = lineOffsets[i + 1];
+  if (typeof next === 'number' && next > entry.offset) return next;
+  if (i === totalLines - 1 && size > entry.offset) return size;
+  const content = entry.contentBytes ?? (entry.sliced ? 0 : entry.text.length);
+  const termUpper = encoding === 'utf16le' || encoding === 'utf16be' ? 4 : 2;
+  if (content > 0) return entry.offset + content + termUpper;
+  return entry.offset + entry.text.length + termUpper;
+}
+
 function lineHasHit(i: number, entry: LineEntry): boolean {
   if (hits.length === 0) return false;
-  const next = lineCache.get(i + 1)?.offset;
-  const end = next !== undefined ? next : entry.offset + entry.text.length + 2;
+  // Full line span, not the visible slice length: a hit inside an undisplayed
+  // tail segment still marks the row (T12b item 8).
+  const end = lineFullEndOffset(i, entry);
   let k = hitsLowerBound(entry.offset);
   // step back one: a hit may start on the previous line yet still overlap
   if (k > 0) k--;
@@ -4330,7 +5015,10 @@ function beginEdit(i: number, ct: HTMLElement): void {
   // Never write back a display-truncated line: entry.text is only the visible
   // slice and committing it would delete the rest of the real line.
   if (entry.total < 0 || entry.total > entry.text.length) {
-    showToast(STR.editTruncated, 'warn');
+    showToast(
+      entry.sliced && maxChars === 0 ? (STR.editSliced ?? STR.editTruncated) : STR.editTruncated,
+      'warn',
+    );
     return;
   }
   // Strip token spans and the "…(+n more)" truncation suffix: the editor must
@@ -4613,6 +5301,9 @@ function updateToolbar(): void {
 }
 
 function resetCache(): void {
+  // Config/reload/encoding/mode teardown invalidates every in-flight slice
+  // reply from the previous epoch (T12b item 10).
+  dataGen++;
   // A config/reload that tears down the rows must not silently drop an edit
   // or a live selection: capture (line, char) before the old DOM is removed.
   if (editingLine >= 0) commitEdit();
@@ -4622,6 +5313,10 @@ function resetCache(): void {
   if (fullWrap && fullPendingTop === null) fullPendingTop = firstVisible();
   lineCache.clear();
   lineCacheChars = 0;
+  maxKnownLineCols = 0;
+  hasSlicedLines = false;
+  pendingHitReveal = null;
+  clearLinesRetry();
   tokenCache.clear();
   clearPendingTextReqs();
   sliceInflight.clear();
@@ -5244,6 +5939,9 @@ window.addEventListener('message', (ev: MessageEvent) => {
   const m = ev.data as HostToWebviewMsg | BinaryHostToWebviewMsg;
   switch (m.type) {
     case 'init': {
+      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__ && probeInitAt < 0) {
+        probeInitAt = performance.now();
+      }
       stopBinaryDrag(); // reset any drag/coalesced flush state across mode switch/reload
       const ex = m as HostToWebviewMsg & {
         mode?: 'text' | 'binary';
@@ -5260,8 +5958,13 @@ window.addEventListener('message', (ev: MessageEvent) => {
       // Fresh document state: allow the first post-init render to request its
       // first screen window exactly once (T12b K1-c).
       initReceived = true;
+      dataGen++;
       clearPendingTextReqs();
       sliceInflight.clear();
+      clearLinesRetry();
+      hasSlicedLines = false;
+      maxKnownLineCols = 0;
+      pendingHitReveal = null;
       initialLinesRequested = false;
       lastRenderGeom = null;
       const initOffset =
@@ -5345,13 +6048,15 @@ window.addEventListener('message', (ev: MessageEvent) => {
         // Ask for the batch starting at the line containing the offset; the
         // host answers with an in-progress line estimate when the target lies
         // beyond the scanned prefix, else an exact lines batch.
-        vscode.postMessage({
+        const req: Record<string, unknown> = {
           type: 'reqLinesAtOffset',
           offset: pendingInitialLocate.offset,
           count: LOCATE_LINES_BATCH,
           initialLocate: true,
           mode: 'text',
-        });
+        };
+        appendSliceCharsFields(req);
+        vscode.postMessage(req);
       }
       break;
     }
@@ -5492,30 +6197,61 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     }
     case 'lineSlice':
-      if (!binaryMode) applyLineSliceMessage(m.line, m.id, m.charStart, m.text, m.total);
+      if (!binaryMode) {
+        if (m.error) applyLineSliceError(m.line, m.id, m.gen);
+        else applyLineSliceMessage(m.line, m.id, m.charStart, m.text, m.total, m.totalEstimated, m.gen);
+      }
       break;
     case 'lines': {
+      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__ && probeFirstLinesAt < 0) {
+        probeFirstLinesAt = performance.now();
+      }
       if (binaryMode) break; // binary mode talks in `rows` batches only
-      const firstLinesBatch = lineCache.size === 0 && !sliceExpandHoldArmed;
+      if (m.error) {
+        // Host could not serve the window: release the in-flight record and
+        // retry shortly so the viewport never stays permanently blank.
+        releasePendingTextReqs(
+          typeof m.firstLine === 'number' ? m.firstLine : 0,
+          0,
+          false,
+          totalLines,
+        );
+        scheduleLinesRetry();
+        break;
+      }
       inflightKey = '';
       totalLines = m.totalLines;
       scanDone = m.scanDone;
       releasePendingTextReqs(m.firstLine, m.lines.length, m.scanDone, m.totalLines);
+      const hasPartial = m.partial?.some(Boolean) ?? false;
+      if (hasPartial && wordWrap && !fullWrap && !wrapPerLine()) {
+        // Mixed wrap layout: sliced rows must keep full virtual height even
+        // when wrapLines>0 (T12b item 4).
+        hasSlicedLines = true;
+        // Switching from fixed-height rows to the per-line table: the column
+        // budget was not materialized while wrapPerLine() was false.
+        effectiveChars = computeEffectiveChars();
+      }
       for (let i = 0; i < m.lines.length; i++) {
         const line = m.firstLine + i;
         const text = m.lines[i];
         const total = m.totals[i];
         const offset = m.offsets[i];
         const partial = m.partial?.[i] === true;
+        const totalEstimated = m.totalEstimated?.[i] === true;
         const contentBytes = m.contentBytes?.[i];
         const prevEntry = lineCache.get(line);
         if (partial) {
           if (prevEntry && prevEntry.sliced && (prevEntry.sliceStart ?? 0) > 0) {
             // Keep a fetched mid/tail slice; only refresh metadata.
             prevEntry.offset = offset;
-            if (total >= 0) prevEntry.total = total;
+            if (total >= 0) {
+              prevEntry.total = total;
+              prevEntry.totalEstimated = totalEstimated;
+            }
             if (typeof contentBytes === 'number') prevEntry.contentBytes = contentBytes;
-            if (prevEntry.cols === undefined) displayedColumnsOfEntry(line, prevEntry);
+            refreshEntrySliceStats(prevEntry);
+            noteEntryWidth(prevEntry);
           } else if (
             prevEntry &&
             prevEntry.sliced &&
@@ -5524,9 +6260,12 @@ window.addEventListener('message', (ev: MessageEvent) => {
             prevEntry.total === total
           ) {
             prevEntry.offset = offset;
+            prevEntry.totalEstimated = totalEstimated;
             if (typeof contentBytes === 'number') prevEntry.contentBytes = contentBytes;
+            refreshEntrySliceStats(prevEntry);
+            noteEntryWidth(prevEntry);
           } else {
-            cacheLineEntry(line, {
+            const entry: LineEntry = {
               text,
               total,
               offset,
@@ -5534,27 +6273,28 @@ window.addEventListener('message', (ev: MessageEvent) => {
               sliceStart: 0,
               sliceEnd: text.length,
               sliceRev: (prevEntry?.sliceRev ?? 0) + 1,
+              totalEstimated,
               ...(typeof contentBytes === 'number' ? { contentBytes } : {}),
-            });
+            };
+            refreshEntrySliceStats(entry);
+            cacheLineEntry(line, entry);
           }
         } else if (prevEntry && !prevEntry.sliced && prevEntry.text === text && prevEntry.total === total) {
           prevEntry.offset = offset; // keep measured layout metadata on duplicate batches
           if (typeof contentBytes === 'number') prevEntry.contentBytes = contentBytes;
         } else {
-          cacheLineEntry(line, {
+          const entry: LineEntry = {
             text,
             total,
             offset,
             ...(typeof contentBytes === 'number' ? { contentBytes } : {}),
-          });
+          };
+          cacheLineEntry(line, entry);
         }
       }
       // Feed the per-line wrap layout before any relayout/render so spacer,
       // scroll mapping and row tops all see the same refreshed prefix sums.
       ingestWrapOffsets(m.firstLine, m.offsets);
-      if (firstLinesBatch && !fullWrap && (m.partial?.some(Boolean) ?? false)) {
-        armSliceExpandHold();
-      }
       if (!binaryMode && pendingInitialLocate && !fullWrap) advancePendingInitialLocate(m);
       if (fullWrap) {
         if (m.firstLine === fullNextLine) {
@@ -5664,6 +6404,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
         break;
       }
       pendingMark = null;
+      pendingHitReveal = null;
       updateToolbar();
       if (fullWrap) refreshFullWrapRows();
       else render();
@@ -5716,6 +6457,10 @@ window.addEventListener('message', (ev: MessageEvent) => {
       const oldLine = pendingMark?.line;
       curHit = m.index;
       pendingMark = { line: m.line, start: m.charStart, end: m.charEnd };
+      pendingHitReveal =
+        m.charEnd > m.charStart
+          ? { line: m.line, start: m.charStart, end: m.charEnd, gen: interactionGen }
+          : null;
       if (fullWrap) {
         if (fullLinesReady) {
           const savedSel = captureTextSelection();
@@ -5733,18 +6478,27 @@ window.addEventListener('message', (ev: MessageEvent) => {
       }
       setScrollerTop(scrollToY(m.line));
       bumpInteractionGen();
+      if (pendingHitReveal) pendingHitReveal.gen = interactionGen;
       pendingReloadWrapAnchor = null;
       pendingWrapJumpLine =
         wrapPerLine() && m.line < WRAP_TRACK_MAX && m.line >= rowTops.length
           ? { line: m.line, gen: interactionGen, frac: 0 }
           : null;
-      vscode.postMessage({ type: 'reqLinesAtOffset', offset: m.offset, count: LOCATE_LINES_BATCH, mode: 'text' });
+      const req: Record<string, unknown> = {
+        type: 'reqLinesAtOffset',
+        offset: m.offset,
+        count: LOCATE_LINES_BATCH,
+        mode: 'text',
+      };
+      appendSliceCharsFields(req);
+      vscode.postMessage(req);
       updateToolbar();
       break;
     }
     case 'gotoLine':
       closeDialog();
       pendingMark = null;
+      pendingHitReveal = null;
       bumpInteractionGen();
       pendingReloadWrapAnchor = null;
       if (fullWrap) {
@@ -5768,7 +6522,16 @@ window.addEventListener('message', (ev: MessageEvent) => {
       }
       // Let the lines request leave the webview before writing scrollTop: on
       // a still-unpainted huge row that write flushes its layout synchronously.
-      window.setTimeout(() => setScrollerTop(jumpTop), 0);
+      window.setTimeout(() => {
+        setScrollerTop(jumpTop);
+        // A queued scroll event from an earlier jump can fire between the
+        // override render above and this deferred write, re-rendering the old
+        // rows at the old scroll position (probe-visible mismatch). Re-sync
+        // synchronously when the rendered window no longer matches the now
+        // current scroll position; the scroll event's rAF render follows.
+        const targetFirst = firstVisible();
+        if (lastRenderGeom?.first !== targetFirst || !rowEls.has(targetFirst)) render();
+      }, 0);
       break;
     case 'editMode':
       editMode = m.enabled;
@@ -5970,9 +6733,10 @@ window.addEventListener('message', (ev: MessageEvent) => {
 });
 
 vscode.postMessage({ type: 'ready' });
+if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) probeReadyAt = performance.now();
 
 // Test-only binary selection probe (T11c): compiled out of production bundles.
-if (__BIGFILE_PROBE__) {
+if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
 // ---- binary (hex) selection integration probe (T11c, test-only) ----
 // Tests drive the live webview through `binaryTestAction` messages. The hooks
 // install on the first action only; counters stay inactive unless a synthetic
@@ -6822,7 +7586,395 @@ async function binaryProbeStickyGutter(params: Record<string, unknown>): Promise
   };
 }
 
-// ---- text performance probe state/actions (T12b, test-only) ----
+// ---- paint/frame/longtask measurement helpers (T12b P0-12, test-only) ----
+function probeRaf(): Promise<number> {
+  return new Promise((resolve) => requestAnimationFrame((ts) => resolve(ts)));
+}
+async function probeDoubleRaf(): Promise<void> {
+  await probeRaf();
+  await probeRaf();
+}
+function probeRound(n: number, digits = 2): number {
+  const f = Math.pow(10, digits);
+  return Number.isFinite(n) ? Math.round(n * f) / f : 0;
+}
+
+interface ProbeLongTask {
+  start: number;
+  duration: number;
+}
+const probeLoadAt = performance.now();
+const probeLongTasks: ProbeLongTask[] = [];
+try {
+  const po = new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) {
+      probeLongTasks.push({ start: e.startTime, duration: e.duration });
+    }
+  });
+  po.observe({ entryTypes: ['longtask'] });
+} catch {
+  /* longtask unsupported: measurements still work, count stays 0 */
+}
+function probeLongTasksBetween(fromAt: number, toAt: number): ProbeLongTask[] {
+  return probeLongTasks.filter((e) => e.start + e.duration >= fromAt && e.start <= toAt);
+}
+
+/** Visible-band audit: is the viewport covered by painted text, are there
+ * blank bands, does each sliced row's span stay inside its row box, and does
+ * the tail slice end at the row bottom? All coordinates are client pixels. */
+function probeVisibleAudit(): Record<string, any> {
+  const sr = scroller.getBoundingClientRect();
+  const viewTop = sr.top;
+  const viewBottom = Math.min(sr.bottom, window.innerHeight);
+  const viewLeft = sr.left;
+  const viewRight = Math.min(sr.right, window.innerWidth);
+  const rows: Record<string, any>[] = [];
+  const intervals: { top: number; bot: number }[] = [];
+  for (const [line, r] of rowEls) {
+    const rr = r.root.getBoundingClientRect();
+    if (rr.bottom <= viewTop || rr.top >= viewBottom) continue;
+    const entry = lineCache.get(line);
+    const sl = r.ct.querySelector('.sl') as HTMLElement | null;
+    const content = sl ?? r.ct;
+    const cr = content.getBoundingClientRect();
+    const textLen = (content.textContent ?? '').length;
+    const covTop = Math.max(rr.top, cr.top, viewTop);
+    const covBot = Math.min(rr.bottom, cr.bottom, viewBottom);
+    if (textLen > 0 && covBot > covTop) intervals.push({ top: covTop, bot: covBot });
+    const st = entry?.sliced ? entrySliceStats(entry) : null;
+    const totalChars = st ? st.totalChars : entry ? entry.total : -1;
+    const sliceStart = entry?.sliced ? entry.sliceStart ?? 0 : -1;
+    const sliceEnd = entry?.sliced ? entry.sliceEnd ?? entry.text.length : -1;
+    const isTail = entry?.sliced === true && totalChars >= 0 && sliceEnd >= totalChars;
+    const slRect = sl ? sl.getBoundingClientRect() : null;
+    const tailGapPx = isTail && slRect ? probeRound(slRect.bottom - rr.bottom, 1) : null;
+    const markEls = r.ct.querySelectorAll('mark');
+    const markRect = markEls.length > 0 ? markEls[0].getBoundingClientRect() : null;
+    rows.push({
+      markCount: markEls.length,
+      markText: markEls.length > 0 ? (markEls[0].textContent ?? '').slice(0, 80) : '',
+      markVisible:
+        !!markRect &&
+        markRect.bottom > viewTop &&
+        markRect.top < viewBottom &&
+        markRect.right > viewLeft &&
+        markRect.left < viewRight,
+      tokens: sl ? sl.querySelectorAll('span[class^="tok-"]').length : r.ct.querySelectorAll('span[class^="tok-"]').length,
+      totalEstimated: entry?.totalEstimated === true,
+      line,
+      top: probeRound(rr.top, 1),
+      bottom: probeRound(rr.bottom, 1),
+      height: probeRound(rr.height, 1),
+      left: probeRound(rr.left, 1),
+      right: probeRound(rr.right, 1),
+      textLen,
+      sliced: entry?.sliced === true,
+      sliceStart,
+      sliceEnd,
+      total: totalChars,
+      entryTotal: entry ? entry.total : -2,
+      contentTop: probeRound(cr.top, 1),
+      contentBottom: probeRound(cr.bottom, 1),
+      contentLeft: probeRound(cr.left, 1),
+      contentRight: probeRound(cr.right, 1),
+      slTop: slRect ? probeRound(slRect.top, 1) : null,
+      slBottom: slRect ? probeRound(slRect.bottom, 1) : null,
+      slLeft: slRect ? probeRound(slRect.left, 1) : null,
+      slRight: slRect ? probeRound(slRect.right, 1) : null,
+      isTail,
+      tailGapPx,
+      overflowTopPx: slRect ? probeRound(Math.max(0, rr.top - slRect.top), 1) : 0,
+      overflowBottomPx: slRect ? probeRound(Math.max(0, slRect.bottom - rr.bottom), 1) : 0,
+      contentLines: slRect ? Math.max(1, Math.round(slRect.height / Math.max(1, unitRowH))) : 0,
+      boxH: probeRound(rowBoxH(line), 1),
+      sliceTopVis: entry?.sliceTopVis ?? null,
+      sliceCharsPerVis: entry?.sliceCharsPerVis ?? null,
+      sliceMeasuredLines: entry?.sliceMeasuredLines ?? null,
+    });
+  }
+  rows.sort((a, b) => Number(a.line) - Number(b.line));
+  intervals.sort((a, b) => a.top - b.top);
+  const merged: { top: number; bot: number }[] = [];
+  for (const iv of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv.top <= last.bot + 1) last.bot = Math.max(last.bot, iv.bot);
+    else merged.push({ ...iv });
+  }
+  const gaps: { top: number; bottom: number; height: number }[] = [];
+  let cursor = viewTop;
+  for (const iv of merged) {
+    if (iv.top - cursor > 2) {
+      gaps.push({ top: probeRound(cursor, 1), bottom: probeRound(iv.top, 1), height: probeRound(iv.top - cursor, 1) });
+    }
+    if (iv.bot > cursor) cursor = iv.bot;
+  }
+  if (viewBottom - cursor > 2) {
+    gaps.push({ top: probeRound(cursor, 1), bottom: probeRound(viewBottom, 1), height: probeRound(viewBottom - cursor, 1) });
+  }
+  let covered = 0;
+  for (const iv of merged) covered += Math.max(0, iv.bot - iv.top);
+  const vpHeight = Math.max(1, viewBottom - viewTop);
+  const coveragePct = probeRound((Math.min(vpHeight, covered) / vpHeight) * 100, 1);
+  // Sample points: a blank band/gap fails hit testing into painted text.
+  const fx = [0.2, 0.5, 0.8];
+  const fy = [0.05, 0.25, 0.5, 0.75, 0.95];
+  let noTextPoints = 0;
+  const blankPoints: Record<string, unknown>[] = [];
+  for (const fxv of fx) {
+    for (const fyv of fy) {
+      const px = viewLeft + (viewRight - viewLeft) * fxv;
+      const py = viewTop + (viewBottom - viewTop) * fyv;
+      const el = document.elementFromPoint(px, py) as HTMLElement | null;
+      let hasText = false;
+      if (el) {
+        const rowEl = el.closest?.('.row') as HTMLElement | null;
+        if (rowEl && rowsEl.contains(rowEl)) {
+          const sl = rowEl.querySelector('.sl') as HTMLElement | null;
+          if (sl) {
+            const srr = sl.getBoundingClientRect();
+            if (
+              (sl.textContent ?? '').length > 0 &&
+              px >= srr.left - 1 &&
+              px <= srr.right + 1 &&
+              py >= srr.top - 1 &&
+              py <= srr.bottom + 1
+            ) {
+              hasText = true;
+            }
+          } else {
+            const ct = rowEl.querySelector('.ct') as HTMLElement | null;
+            if (ct && (ct.textContent ?? '').length > 0) hasText = true;
+          }
+        }
+      }
+      if (!hasText) {
+        noTextPoints++;
+        if (blankPoints.length < 8) {
+          blankPoints.push({
+            x: probeRound(px, 1),
+            y: probeRound(py, 1),
+            el: el ? String(el.className || el.tagName) : 'null',
+          });
+        }
+      }
+    }
+  }
+  const first = firstVisible();
+  let hscroll: Record<string, unknown> | null = null;
+  for (const ln of [first, ...(rows as Record<string, any>[]).map((r) => Number(r.line))]) {
+    const e = lineCache.get(ln);
+    if (!e?.sliced) continue;
+    const hm = horizontalMetrics(e);
+    const st = entrySliceStats(e);
+    hscroll = {
+      line: ln,
+      totalChars: st.totalChars,
+      naturalPx: probeRound(hm.naturalPx, 1),
+      effectivePx: probeRound(hm.effectivePx, 1),
+      scale: probeRound(hm.scale, 4),
+      charWidthPx: probeRound(hm.charWidthPx, 3),
+      contentWidth: probeRound(contentWidth, 1),
+      contentWidthApplied,
+      scrollWidth: scroller.scrollWidth,
+      scrollLeft: probeRound(scroller.scrollLeft, 1),
+      clientWidth: scroller.clientWidth,
+      maxKnownLineCols: probeRound(maxKnownLineCols, 1),
+      asciiCellPx: probeRound(asciiCellPx, 3),
+      gutterWidthPx,
+    };
+    break;
+  }
+  return {
+    viewport: {
+      top: probeRound(viewTop, 1),
+      bottom: probeRound(viewBottom, 1),
+      left: probeRound(viewLeft, 1),
+      right: probeRound(viewRight, 1),
+      width: probeRound(viewRight - viewLeft, 1),
+      height: probeRound(viewBottom - viewTop, 1),
+      clientWidth: scroller.clientWidth,
+      clientHeight: scroller.clientHeight,
+      scrollTop: probeRound(scroller.scrollTop, 1),
+      scrollLeft: probeRound(scroller.scrollLeft, 1),
+      scrollWidth: scroller.scrollWidth,
+      scrollHeight: scroller.scrollHeight,
+    },
+    coveragePct,
+    gaps,
+    noTextPoints,
+    blankPoints,
+    rows,
+    firstLine: first,
+    domRows: rowEls.size,
+    sliceRepliesApplied,
+    pendingSliceLines: [...sliceInflight.keys()],
+    lineCacheChars,
+    totalLines,
+    bodyClass: document.body.className,
+    wrap: wrapPerLine(),
+    fullWrap,
+    wordWrap,
+    maxChars,
+    unitRowH,
+    sliceStartFirst: rows.length > 0 ? rows[0].sliceStart : -1,
+    hscroll,
+    pendingHitReveal: pendingHitReveal ? { ...pendingHitReveal } : null,
+    pendingMark: pendingMark ? { ...pendingMark } : null,
+    effectiveChars,
+  };
+}
+function probeAuditFilled(a: Record<string, any>, minCoveragePct: number): boolean {
+  return (
+    a.coveragePct >= minCoveragePct &&
+    a.noTextPoints === 0 &&
+    Array.isArray(a.rows) &&
+    a.rows.length > 0
+  );
+}
+function probeAuditBrief(a: Record<string, any>): Record<string, unknown> {
+  return {
+    coveragePct: a.coveragePct,
+    gaps: a.gaps,
+    noTextPoints: a.noTextPoints,
+    blankPoints: a.blankPoints,
+    firstLine: a.firstLine,
+    domRows: a.domRows,
+    rows: (a.rows as Record<string, any>[]).slice(0, 6).map((r) => ({
+      line: r.line,
+      top: r.top,
+      bottom: r.bottom,
+      sliced: r.sliced,
+      sliceStart: r.sliceStart,
+      sliceEnd: r.sliceEnd,
+      total: r.total,
+      textLen: r.textLen,
+      isTail: r.isTail,
+      tailGapPx: r.tailGapPx,
+      overflowTopPx: r.overflowTopPx,
+      overflowBottomPx: r.overflowBottomPx,
+    })),
+  };
+}
+
+// First-screen paint timeline (monitored via render hook until the viewport is
+// covered by painted text; used for the open→first-visible metric).
+let probeFirstFillAt = -1;
+let probeFirstFillEpoch = -1;
+let probeFirstFillSummary: Record<string, unknown> | null = null;
+let probeMonitorBusy = false;
+let probeMonitorPaused = false;
+let probeMonitorDeadline = probeLoadAt + 6000;
+function probeScheduleFillMonitor(): void {
+  if (probeFirstFillAt >= 0 || probeMonitorBusy || probeMonitorPaused || binaryMode) return;
+  if (performance.now() > probeMonitorDeadline) return;
+  probeMonitorBusy = true;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      probeMonitorBusy = false;
+      if (probeFirstFillAt >= 0 || probeMonitorPaused || binaryMode) return;
+      const at = performance.now();
+      const audit = probeVisibleAudit();
+      if (initReceived && probeAuditFilled(audit, 95)) {
+        probeFirstFillAt = at;
+        probeFirstFillEpoch = performance.timeOrigin + at;
+        probeFirstFillSummary = probeAuditBrief(audit);
+      } else if (performance.now() < probeMonitorDeadline) {
+        window.setTimeout(() => probeScheduleFillMonitor(), 30);
+      }
+    });
+  });
+}
+probeRenderHook = () => {
+  probeScheduleFillMonitor();
+};
+probeScheduleFillMonitor();
+
+async function probeWaitPainted(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const timeoutMs = Math.max(50, binaryProbeParamNumber(params, 'timeoutMs', 4000));
+  const minCoveragePct = binaryProbeParamNumber(params, 'minCoveragePct', 95);
+  const requireLineRaw = params.requireLine;
+  const requireLine =
+    typeof requireLineRaw === 'number' && Number.isFinite(requireLineRaw)
+      ? Math.floor(requireLineRaw)
+      : undefined;
+  const requireNoText = binaryProbeParamBool(params, 'requireNoText', true);
+  const requireMark = binaryProbeParamBool(params, 'requireMark', false);
+  const requireSliceCharRaw = params.requireSliceChar;
+  const requireSliceChar =
+    typeof requireSliceCharRaw === 'number' && Number.isFinite(requireSliceCharRaw)
+      ? Math.floor(requireSliceCharRaw)
+      : undefined;
+  const start = performance.now();
+  let audit = probeVisibleAudit();
+  let ok = false;
+  let iterations = 0;
+  while (performance.now() - start < timeoutMs) {
+    iterations++;
+    await probeRaf();
+    audit = probeVisibleAudit();
+    let lineOk = true;
+    const visibleRows = (audit.rows as Record<string, any>[]).filter(
+      (r) =>
+        Number(r.bottom) > Number(audit.viewport.top) + 1 &&
+        Number(r.top) < Number(audit.viewport.bottom) - 1,
+    );
+    if (requireLine !== undefined) {
+      const row = visibleRows.find((r) => r.line === requireLine);
+      lineOk = !!row && Number(row.textLen) > 0;
+    }
+    if (requireSliceChar !== undefined) {
+      const row = visibleRows.find((r) => r.line === requireLine) ?? visibleRows[0];
+      lineOk =
+        lineOk &&
+        !!row &&
+        row.sliced === true &&
+        Number(row.sliceStart) <= requireSliceChar &&
+        Number(row.sliceEnd) >= requireSliceChar;
+    }
+    if (requireMark) {
+      const row = visibleRows.find((r) => r.line === requireLine) ?? visibleRows[0];
+      lineOk = lineOk && !!row && Number(row.markCount) > 0 && row.markVisible === true;
+    }
+    const noTextOk = !requireNoText || audit.noTextPoints === 0;
+    if (audit.coveragePct >= minCoveragePct && noTextOk && lineOk) {
+      ok = true;
+      break;
+    }
+  }
+  if (ok) {
+    await probeDoubleRaf();
+    await binaryProbeSleep(0);
+    audit = probeVisibleAudit();
+  }
+  const now = performance.now();
+  const lt = probeLongTasksBetween(start, now);
+  return {
+    ok,
+    iterations,
+    elapsedMs: probeRound(now - start),
+    epoch: performance.timeOrigin + now,
+    minCoveragePct,
+    requireLine: requireLine ?? -1,
+    audit,
+    longTasks: lt.length,
+    longTaskDurations: lt.map((e) => probeRound(e.duration)),
+    longTaskMax: lt.length > 0 ? probeRound(Math.max(...lt.map((e) => e.duration))) : 0,
+    firstFillMs: probeFirstFillAt >= 0 ? probeRound(probeFirstFillAt - probeLoadAt) : -1,
+    firstFillEpoch: probeFirstFillEpoch,
+    firstFillSummary: probeFirstFillSummary,
+    loadEpoch: performance.timeOrigin + probeLoadAt,
+  };
+}
+
+function textPerfRenderWorkStats(): Record<string, unknown> {
+  return {
+    renderCount: textPerfRenderMs.length,
+    renderP95: textPerfP95(textPerfRenderMs),
+    renderMax: textPerfMax(textPerfRenderMs),
+    layoutReadsDuringRender: textPerfLayoutReads,
+  };
+}
+
 let textPerfRenderMs: number[] = [];
 let textPerfFrameMs: number[] = [];
 let textPerfLayoutReads = 0;
@@ -6839,15 +7991,18 @@ function textPerfReads(c: BinaryProbeCounts): number {
   );
 }
 
+/** Returned when a timing bucket is empty so callers fail their threshold
+ * instead of treating "no samples" as a passing 0ms (T12b P0-14). */
+const NO_SAMPLES_MS = 1_000_000_000;
 function textPerfP95(values: number[]): number {
-  if (values.length === 0) return 0;
+  if (values.length === 0) return NO_SAMPLES_MS;
   const s = values.slice().sort((a, b) => a - b);
   const idx = Math.min(s.length - 1, Math.floor(0.95 * (s.length - 1)));
   return Math.round(s[idx] * 100) / 100;
 }
 
 function textPerfMax(values: number[]): number {
-  if (values.length === 0) return 0;
+  if (values.length === 0) return NO_SAMPLES_MS;
   return Math.round(Math.max(...values) * 100) / 100;
 }
 
@@ -6855,6 +8010,7 @@ function textPerfResetState(): void {
   textPerfRenderMs = [];
   textPerfFrameMs = [];
   textPerfLayoutReads = 0;
+  probeMonitorPaused = true;
 }
 
 function textPerfReset(): Record<string, unknown> {
@@ -6896,16 +8052,55 @@ async function textPerfWaitRow(line: number, timeoutMs = 5000): Promise<{ root: 
   return rowEls.get(line);
 }
 
-function textPerfScrollSteps(params: Record<string, unknown>): Record<string, unknown> {
+async function textPerfScrollSteps(params: Record<string, unknown>): Promise<Record<string, unknown>> {
   const n = Math.max(1, Math.floor(binaryProbeParamNumber(params, 'n', 16)));
   const delta = binaryProbeParamNumber(params, 'delta', 400);
+  await probeDoubleRaf();
+  textPerfResetState();
+  const start = performance.now();
+  const work: number[] = [];
+  const intervals: number[] = [];
+  let prev = await probeRaf();
   for (let i = 0; i < n; i++) {
-    const t0 = performance.now();
-    setScrollerTop(scroller.scrollTop + delta);
-    render();
-    textPerfFrameMs.push(performance.now() - t0);
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame((ts) => {
+        intervals.push(ts - prev);
+        prev = ts;
+        const t0 = performance.now();
+        setScrollerTop(scroller.scrollTop + delta);
+        render();
+        // Include the style/layout work the browser must do before painting
+        // this frame (a huge row with a wrong slice shows up here).
+        void scroller.scrollHeight;
+        work.push(performance.now() - t0);
+        resolve();
+      });
+    });
   }
-  return textPerfStatsData();
+  // Let the last frame paint and the longtask observer deliver its entries.
+  await probeDoubleRaf();
+  await binaryProbeSleep(0);
+  const now = performance.now();
+  const lt = probeLongTasksBetween(start, now);
+  const frameWorkP95 = textPerfP95(work);
+  const frameWorkMax = textPerfMax(work);
+  const frameIntervalP95 = textPerfP95(intervals);
+  const frameIntervalMax = textPerfMax(intervals);
+  return {
+    ...textPerfRenderWorkStats(),
+    frames: work.length,
+    frameWorkP95,
+    frameWorkMax,
+    frameIntervalP95,
+    frameIntervalMax,
+    // Backwards-compatible frame fields now carry the paint-frame work.
+    frameP95: frameWorkP95,
+    frameMax: frameWorkMax,
+    longTasks: lt.length,
+    longTaskDurations: lt.map((e) => probeRound(e.duration)),
+    longTaskMax: lt.length > 0 ? probeRound(Math.max(...lt.map((e) => e.duration))) : 0,
+    elapsedMs: probeRound(now - start),
+  };
 }
 
 async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -6915,10 +8110,12 @@ async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record
   const xMode = binaryProbeParamString(params, 'xMode', 'scrollbar');
   const sel = window.getSelection();
   if (!sel) throw new Error('text perf: no selection');
+  await probeDoubleRaf();
   if (sel.rangeCount > 0) sel.removeAllRanges();
   // Bring the start line to the viewport top so the anchor is rendered.
   setScrollerTop(scrollToY(startLine));
   render();
+  await probeDoubleRaf();
   let r0 = await textPerfWaitRow(startLine);
   if (!r0) {
     // One retry after the host batch for the window lands.
@@ -6929,8 +8126,7 @@ async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record
   const p0 = cellPositionAt(r0.ct, startChar);
   if (!p0) throw new Error('text perf dragGrow: no start position');
   sel.setBaseAndExtent(p0.node, p0.offset, p0.node, p0.offset);
-  const anchorNode = sel.anchorNode;
-  const anchorOffset = sel.anchorOffset;
+  await probeRaf();
   r0.ct.dispatchEvent(
     new PointerEvent('pointerdown', {
       bubbles: true,
@@ -6948,8 +8144,20 @@ async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record
   // Selection-drag measurement starts after the start row is in place: the
   // initial positioning render is not part of selection expansion.
   textPerfResetState();
+  const actionStart = performance.now();
+  const frameWork: number[] = [];
+  const frameIntervals: number[] = [];
+  let monitorRunning = true;
+  const monitorFrame = (ts: number): void => {
+    if (monitorPrevTs > 0) frameIntervals.push(ts - monitorPrevTs);
+    monitorPrevTs = ts;
+    if (monitorRunning) requestAnimationFrame(monitorFrame);
+  };
+  let monitorPrevTs = await probeRaf();
+  requestAnimationFrame(monitorFrame);
   let steps = 0;
   let missedTargets = 0;
+  let rearmed = 0;
   const rowTopViewportOf = (line: number): number => {
     const g = lastRenderGeom;
     return g
@@ -6967,14 +8175,19 @@ async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record
       targetTop >= viewportClientTop - 1 &&
       targetTop < viewportClientTop + viewportH - 4;
     if (!targetInView) {
-      setScrollerTop(scrollToY(nextLine));
-      const tf = performance.now();
-      render();
-      textPerfFrameMs.push(performance.now() - tf);
-      target = rowEls.get(nextLine);
-      if (!target || !(target.ct.textContent ?? '').length) {
-        target = await textPerfWaitRow(nextLine, 4000);
-      }
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          const t0 = performance.now();
+          setScrollerTop(scrollToY(nextLine));
+          render();
+          void scroller.scrollHeight;
+          frameWork.push(performance.now() - t0);
+          resolve();
+        });
+      });
+      target = await textPerfWaitRow(nextLine, 4000);
+      // Let any initial slice reply land and paint before dragging onto it.
+      await probeDoubleRaf();
     }
     if (!target) {
       missedTargets++;
@@ -6991,25 +8204,37 @@ async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record
     if (xMode === 'scrollbar') x = viewportClientLeft + viewportW + 2;
     else if (xMode === 'gutter') x = viewportClientLeft + 8;
     else x = viewportClientLeft + Math.min(120, viewportW * 0.5);
-    binaryProbeCounts = emptyBinaryProbeCounts();
-    binaryProbeActive = true;
-    try {
-      window.dispatchEvent(
-        new PointerEvent('pointermove', {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          buttons: 1,
-          clientX: x,
-          clientY: y,
-          pointerId: 99,
-          pointerType: 'mouse',
-          view: window,
-        }),
-      );
-    } finally {
-      binaryProbeActive = false;
-    }
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => {
+        const t0 = performance.now();
+        // The synthetic drag has no real OS pointer: an external window blur
+        // can end the production drag mid-benchmark. Re-arm the test gesture
+        // so the measurement always spans the requested rows; blur-abort
+        // behavior itself stays covered by the pointer handlers.
+        if (!textDragActive) {
+          textDragActive = true;
+          textDragPointerId = 99;
+          rearmed++;
+        }
+        window.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            buttons: 1,
+            clientX: x,
+            clientY: y,
+            pointerId: 99,
+            pointerType: 'mouse',
+            view: window,
+          }),
+        );
+        // Selection paint/layout work the browser would do this frame.
+        void scroller.scrollHeight;
+        frameWork.push(performance.now() - t0);
+        resolve();
+      });
+    });
     steps++;
   }
   window.dispatchEvent(
@@ -7025,11 +8250,186 @@ async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record
       view: window,
     }),
   );
+  await probeDoubleRaf();
   await binaryProbeSleep(0);
+  monitorRunning = false;
+  const now = performance.now();
+  const anchorLine = sel.anchorNode ? textRowLineOfNode(sel.anchorNode) : null;
+  const focusLine = sel.focusNode ? textRowLineOfNode(sel.focusNode) : null;
+  const anchorChar =
+    anchorLine !== null && sel.anchorNode ? charOffsetInRowNode(sel.anchorNode, sel.anchorOffset, anchorLine) : null;
+  const focusChar =
+    focusLine !== null && sel.focusNode ? charOffsetInRowNode(sel.focusNode, sel.focusOffset, focusLine) : null;
+  const selText = sel.toString();
+  let slicedLinesInSelection = 0;
+  if (anchorLine !== null && focusLine !== null) {
+    const lo = Math.min(anchorLine, focusLine);
+    const hi = Math.max(anchorLine, focusLine);
+    for (const [ln, e] of lineCache) {
+      if (e.sliced && ln >= lo && ln <= hi) slicedLinesInSelection++;
+    }
+  }
+  const lt = probeLongTasksBetween(actionStart, now);
+  const frameWorkP95 = textPerfP95(frameWork);
+  const frameWorkMax = textPerfMax(frameWork);
+  const frameIntervalP95 = textPerfP95(frameIntervals);
+  const frameIntervalMax = textPerfMax(frameIntervals);
+  return {
+    steps,
+    missedTargets,
+    rearmed,
+    renderCount: textPerfRenderMs.length,
+    renderP95: textPerfP95(textPerfRenderMs),
+    renderMax: textPerfMax(textPerfRenderMs),
+    layoutReadsDuringRender: textPerfLayoutReads,
+    frames: frameWork.length,
+    frameWorkP95,
+    frameWorkMax,
+    frameIntervalP95,
+    frameIntervalMax,
+    scrollFrameP95: frameWorkP95,
+    scrollFrameMax: frameWorkMax,
+    longTasks: lt.length,
+    longTaskDurations: lt.map((e) => probeRound(e.duration)),
+    longTaskMax: lt.length > 0 ? probeRound(Math.max(...lt.map((e) => e.duration))) : 0,
+    domRows: rowEls.size,
+    anchorLine: anchorLine ?? -1,
+    focusLine: focusLine ?? -1,
+    anchorChar: anchorChar ?? -1,
+    focusChar: focusChar ?? -1,
+    selLines: selText.length > 0 ? selText.split('\n').length : 0,
+    selTextLen: selText.length,
+    selCollapsed: sel.isCollapsed,
+    slicedLinesInSelection,
+    sliceRepliesApplied,
+    elapsedMs: probeRound(now - actionStart),
+  };
+}
+
+/** Drag selection inside one genuinely sliced tall row (scrolls through the
+ * same line's wrapped visual lines; frame work + long tasks measured). */
+async function textPerfSlicedDrag(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const line = Math.max(0, Math.floor(binaryProbeParamNumber(params, 'line', 0)));
+  const steps = Math.max(1, Math.floor(binaryProbeParamNumber(params, 'steps', 12)));
+  const delta = binaryProbeParamNumber(params, 'delta', 280);
+  const sel = window.getSelection();
+  if (!sel) throw new Error('textSlicedDrag: no selection');
+  await probeDoubleRaf();
+  if (sel.rangeCount > 0) sel.removeAllRanges();
+  setScrollerTop(scrollToY(line));
+  render();
+  await probeDoubleRaf();
+  // Wait for the top-of-line slice (and any in-flight rebuild) to settle so
+  // the drag anchor node is not detached mid-gesture by a late slice reply.
+  for (let i = 0; i < 300; i++) {
+    const e = lineCache.get(line);
+    if (e?.sliced && (e.sliceStart ?? 0) === 0 && !sliceInflight.has(line)) break;
+    await probeRaf();
+  }
+  let r = await textPerfWaitRow(line, 5000);
+  if (!r) throw new Error(`textSlicedDrag: line ${line} not rendered`);
+  await probeDoubleRaf();
+  r = rowEls.get(line) ?? r;
+  const entry = lineCache.get(line);
+  if (!entry?.sliced) throw new Error(`textSlicedDrag: line ${line} is not sliced`);
+  const p0 = cellPositionAt(r.ct, (entry.sliceStart ?? 0) + 5);
+  if (!p0) throw new Error('textSlicedDrag: no start position');
+  sel.setBaseAndExtent(p0.node, p0.offset, p0.node, p0.offset);
+  await probeRaf();
+  r.ct.dispatchEvent(
+    new PointerEvent('pointerdown', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      button: 0,
+      buttons: 1,
+      clientX: viewportClientLeft + 40,
+      clientY: viewportClientTop + 4,
+      pointerId: 98,
+      pointerType: 'mouse',
+      view: window,
+    }),
+  );
+  textPerfResetState();
+  const actionStart = performance.now();
+  const frameWork: number[] = [];
+  const frameIntervals: number[] = [];
+  let prevTs = await probeRaf();
+  let missedTargets = 0;
+  for (let i = 0; i < steps; i++) {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame((ts) => {
+        frameIntervals.push(ts - prevTs);
+        prevTs = ts;
+        const t0 = performance.now();
+        setScrollerTop(scroller.scrollTop + delta);
+        render();
+        const x = viewportClientLeft + viewportW + 2;
+        const y = viewportClientTop + Math.floor(viewportH * 0.5);
+        // Synthetic drag: re-arm after an external window blur (see dragGrow).
+        if (!textDragActive) {
+          textDragActive = true;
+          textDragPointerId = 98;
+        }
+        window.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            buttons: 1,
+            clientX: x,
+            clientY: y,
+            pointerId: 98,
+            pointerType: 'mouse',
+            view: window,
+          }),
+        );
+        void scroller.scrollHeight;
+        frameWork.push(performance.now() - t0);
+        resolve();
+      });
+    });
+    if (!rowEls.get(line)) missedTargets++;
+  }
+  window.dispatchEvent(
+    new PointerEvent('pointerup', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      buttons: 0,
+      clientX: viewportClientLeft + 10,
+      clientY: viewportClientTop + 10,
+      pointerId: 98,
+      pointerType: 'mouse',
+      view: window,
+    }),
+  );
+  await probeDoubleRaf();
+  await binaryProbeSleep(0);
+  const now = performance.now();
   const anchorLine = sel.anchorNode ? textRowLineOfNode(sel.anchorNode) : null;
   const focusLine = sel.focusNode ? textRowLineOfNode(sel.focusNode) : null;
   const selText = sel.toString();
-  const frames = textPerfFrameMs.length > 0 ? textPerfFrameMs : textPerfRenderMs;
+  let slicedLinesInSelection = 0;
+  if (anchorLine !== null && focusLine !== null) {
+    const lo = Math.min(anchorLine, focusLine);
+    const hi = Math.max(anchorLine, focusLine);
+    for (const [ln, e] of lineCache) {
+      if (e.sliced && ln >= lo && ln <= hi) slicedLinesInSelection++;
+    }
+  }
+  const lt = probeLongTasksBetween(actionStart, now);
+  const frameWorkP95 = textPerfP95(frameWork);
+  const entryNow = lineCache.get(line);
+  const capturedEnd = captureTextSelection();
+  const plainEnd = capturedEnd
+    ? {
+        anchorLine: capturedEnd.anchor.line,
+        anchorChar: capturedEnd.anchor.char,
+        focusLine: capturedEnd.focus.line,
+        focusChar: capturedEnd.focus.char,
+      }
+    : null;
   return {
     steps,
     missedTargets,
@@ -7037,13 +8437,37 @@ async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record
     renderP95: textPerfP95(textPerfRenderMs),
     renderMax: textPerfMax(textPerfRenderMs),
     layoutReadsDuringRender: textPerfLayoutReads,
-    scrollFrameP95: textPerfP95(frames),
-    scrollFrameMax: textPerfMax(frames),
+    frames: frameWork.length,
+    frameWorkP95,
+    frameWorkMax: textPerfMax(frameWork),
+    frameIntervalP95: textPerfP95(frameIntervals),
+    frameIntervalMax: textPerfMax(frameIntervals),
+    longTasks: lt.length,
+    longTaskDurations: lt.map((e) => probeRound(e.duration)),
+    longTaskMax: lt.length > 0 ? probeRound(Math.max(...lt.map((e) => e.duration))) : 0,
     domRows: rowEls.size,
     anchorLine: anchorLine ?? -1,
     focusLine: focusLine ?? -1,
-    selLines: selText.length > 0 ? selText.split('\n').length : 0,
     selTextLen: selText.length,
+    selCollapsed: sel.isCollapsed,
+    slicedLinesInSelection,
+    sliceRepliesApplied,
+    elapsedMs: probeRound(now - actionStart),
+    selDiag: {
+      sliceStart: entryNow?.sliceStart ?? -1,
+      sliceEnd: entryNow?.sliceEnd ?? -1,
+      liveRange: liveSelectionCharRangeForLine(line),
+      captured: plainEnd,
+      anchorConnected: sel.anchorNode ? sel.anchorNode.isConnected : false,
+      pendingSel: pendingSelRestore
+        ? {
+            anchorLine: pendingSelRestore.anchor.line,
+            anchorChar: pendingSelRestore.anchor.char,
+            focusLine: pendingSelRestore.focus.line,
+            focusChar: pendingSelRestore.focus.char,
+          }
+        : null,
+    },
   };
 }
 
@@ -7087,31 +8511,37 @@ async function textPerfEdgeDrag(params: Record<string, unknown>): Promise<Record
   const moves: number[] = [];
   let gbrTotal = 0;
   let lastY = yp;
+  await probeDoubleRaf();
   for (let i = 0; i < count; i++) {
     const y = viewportClientTop + 6 + ((i + 1) / (count + 1)) * Math.max(1, viewportH - 12);
     lastY = y;
-    binaryProbeCounts = emptyBinaryProbeCounts();
-    binaryProbeActive = true;
-    const t0 = performance.now();
-    try {
-      window.dispatchEvent(
-        new PointerEvent('pointermove', {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          buttons: 1,
-          clientX: x,
-          clientY: y,
-          pointerId: 77,
-          pointerType: 'mouse',
-          view: window,
-        }),
-      );
-    } finally {
-      binaryProbeActive = false;
-    }
-    moves.push(performance.now() - t0);
-    gbrTotal += binaryProbeCounts.readGbr;
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => {
+        binaryProbeCounts = emptyBinaryProbeCounts();
+        binaryProbeActive = true;
+        const t0 = performance.now();
+        try {
+          window.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              buttons: 1,
+              clientX: x,
+              clientY: y,
+              pointerId: 77,
+              pointerType: 'mouse',
+              view: window,
+            }),
+          );
+        } finally {
+          binaryProbeActive = false;
+        }
+        moves.push(performance.now() - t0);
+        gbrTotal += binaryProbeCounts.readGbr;
+        resolve();
+      });
+    });
   }
   window.dispatchEvent(
     new PointerEvent('pointerup', {
@@ -7134,9 +8564,196 @@ async function textPerfEdgeDrag(params: Record<string, unknown>): Promise<Record
   };
 }
 
+/** Integration case for T12b item 9: a live selection on a sliced long row
+ * must survive a slice-reply rebuild of that row without collapsing. */
+async function textPerfSliceSelectionRebuild(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const line = Math.max(0, Math.floor(binaryProbeParamNumber(params, 'line', 0)));
+  const selLen = Math.max(1, Math.floor(binaryProbeParamNumber(params, 'selLen', 120)));
+  const scrollDelta = binaryProbeParamNumber(params, 'scrollDelta', 360);
+  const timeoutMs = Math.max(50, binaryProbeParamNumber(params, 'timeoutMs', 4000));
+  const sel = window.getSelection();
+  if (!sel) throw new Error('slice selection probe: no selection');
+  await probeDoubleRaf();
+  if (sel.rangeCount > 0) sel.removeAllRanges();
+  setScrollerTop(scrollToY(line));
+  render();
+  await probeDoubleRaf();
+  for (let i = 0; i < 300; i++) {
+    const e = lineCache.get(line);
+    if (e?.sliced && (e.sliceStart ?? 0) === 0 && !sliceInflight.has(line)) break;
+    await probeRaf();
+  }
+  let r = await textPerfWaitRow(line, 4000);
+  if (!r) throw new Error(`slice selection probe: line ${line} not rendered`);
+  const entryBefore = lineCache.get(line);
+  if (!entryBefore?.sliced) throw new Error(`slice selection probe: line ${line} is not sliced`);
+  const beforeStart = entryBefore.sliceStart ?? 0;
+  const beforeEnd = entryBefore.sliceEnd ?? entryBefore.text.length;
+  // Select a range fully inside the currently rendered slice prefix.
+  const fromChar = Math.min(beforeEnd - 2, beforeStart + 40);
+  const toChar = Math.min(beforeEnd, fromChar + selLen);
+  const p1 = cellPositionAt(r.ct, fromChar);
+  const p2 = cellPositionAt(r.ct, toChar);
+  if (!p1 || !p2) throw new Error('slice selection probe: no selection positions');
+  sel.setBaseAndExtent(p1.node, p1.offset, p2.node, p2.offset);
+  const capturedBefore = captureTextSelection();
+  const selRangeBefore = liveSelectionCharRangeForLine(line);
+  const repliesBefore = sliceRepliesApplied;
+  const revBefore = entryBefore.sliceRev ?? 0;
+  // Scroll inside the same tall row: the viewport band changes so the webview
+  // requests a new slice, whose reply rebuilds this row's DOM.
+  setScrollerTop(scrollToY(line) + scrollDelta);
+  render();
+  const selRangeAfterScrollRender = liveSelectionCharRangeForLine(line);
+  const selCollapsedAfterScrollRender = sel.isCollapsed;
+  const deadline = performance.now() + timeoutMs;
+  let rebuilt = false;
+  let firstRebuild: Record<string, unknown> | null = null;
+  while (performance.now() < deadline) {
+    await probeRaf();
+    const e = lineCache.get(line);
+    if (e && (e.sliceRev ?? 0) !== revBefore && sliceRepliesApplied > repliesBefore) {
+      rebuilt = true;
+      firstRebuild = {
+        sliceStart: e.sliceStart ?? 0,
+        sliceEnd: e.sliceEnd ?? e.text.length,
+        sliceRev: e.sliceRev ?? 0,
+        selCollapsed: sel.isCollapsed,
+        selRange: liveSelectionCharRangeForLine(line),
+        selTextLen: sel.toString().length,
+      };
+      break;
+    }
+  }
+  if (rebuilt) {
+    // Let the rebuild paint and any selection restore finish.
+    await probeDoubleRaf();
+    await binaryProbeSleep(0);
+  }
+  const entryAfter = lineCache.get(line);
+  const capturedAfter = captureTextSelection();
+  const selText = sel.toString();
+  const plainSel = (s: SavedSel | null): Record<string, unknown> | null =>
+    s
+      ? {
+          anchorLine: s.anchor.line,
+          anchorChar: s.anchor.char,
+          focusLine: s.focus.line,
+          focusChar: s.focus.char,
+        }
+      : null;
+  return {
+    line,
+    rebuilt,
+    repliesBefore,
+    repliesAfter: sliceRepliesApplied,
+    sliceBefore: [beforeStart, beforeEnd],
+    sliceAfter: entryAfter
+      ? [entryAfter.sliceStart ?? 0, entryAfter.sliceEnd ?? entryAfter.text.length]
+      : [-1, -1],
+    sliceRevBefore: revBefore,
+    sliceRevAfter: entryAfter ? entryAfter.sliceRev ?? 0 : -1,
+    selCollapsed: sel.isCollapsed,
+    selRangeCount: sel.rangeCount,
+    selTextLen: selText.length,
+    capturedBefore: plainSel(capturedBefore),
+    capturedAfter: plainSel(capturedAfter),
+    selRangeBefore,
+    selRangeAfterScrollRender,
+    selCollapsedAfterScrollRender,
+    firstRebuild,
+    anchorConnected: sel.anchorNode ? sel.anchorNode.isConnected : false,
+    focusConnected: sel.focusNode ? sel.focusNode.isConnected : false,
+    lineAfter: firstVisible(),
+  };
+}
+
+/** Async scroll inside a huge line then audit the visible band after paint. */
+async function textPerfScrollTo(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const scrollTop = binaryProbeParamNumber(params, 'scrollTop', NaN);
+  const scrollLeft = binaryProbeParamNumber(params, 'scrollLeft', NaN);
+  if (Number.isFinite(scrollTop)) setScrollerTop(Math.max(0, scrollTop));
+  if (Number.isFinite(scrollLeft)) setScrollerLeft(Math.max(0, scrollLeft));
+  render();
+  await probeDoubleRaf();
+  await binaryProbeSleep(0);
+  return { audit: probeVisibleAudit(), scrollTop: scroller.scrollTop, scrollLeft: scroller.scrollLeft };
+}
+
 function textPerfCopy(): Record<string, unknown> {
   const ok = copyCurrentSelectionToHost();
   return { execOk: ok, sent: ok };
+}
+
+/** T12b item 7: Ctrl+C inside a focused input/dialog must never be hijacked
+ * by the sliced-row copy handler. */
+function probeCopyGuard(): Record<string, unknown> {
+  const active = document.activeElement as HTMLElement | null;
+  searchInput.focus();
+  const ev = new Event('copy', { bubbles: true, cancelable: true });
+  const dispatchResult = searchInput.dispatchEvent(ev);
+  const prevented = ev.defaultPrevented || dispatchResult === false;
+  return {
+    prevented,
+    activeTag: active ? active.tagName : '',
+    activeInDialog: !!active && dialogLayer.contains(active),
+    searchValue: searchInput.value,
+  };
+}
+
+function probeToastState(): Record<string, unknown> {
+  const nodes = Array.from(toastLayer.children).map((n) => ({
+    text: n.textContent ?? '',
+    cls: (n as HTMLElement).className ?? '',
+  }));
+  return { count: nodes.length, text: toastLayer.textContent ?? '', nodes };
+}
+
+/** T12b item 11: simulate a panel move (toolbar height change) and verify a
+ * pointerdown refreshes the cached scroller clientLeft/clientTop geometry. */
+function probeViewportMove(): Record<string, unknown> {
+  const srBefore = scroller.getBoundingClientRect();
+  const cachedBefore = { left: viewportClientLeft, top: viewportClientTop };
+  const prevPad = document.body.style.paddingTop;
+  document.body.style.paddingTop = '37px';
+  const srAfter = scroller.getBoundingClientRect();
+  const x = srAfter.left + 20;
+  const y = srAfter.top + Math.min(10, Math.max(1, srAfter.height - 2));
+  const target = (rowsEl.firstElementChild as HTMLElement | null) ?? rowsEl;
+  const down = new PointerEvent('pointerdown', {
+    bubbles: true,
+    cancelable: true,
+    button: 0,
+    buttons: 1,
+    clientX: x,
+    clientY: y,
+    pointerId: 123,
+    pointerType: 'mouse',
+  });
+  target.dispatchEvent(down);
+  window.dispatchEvent(
+    new PointerEvent('pointerup', {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      buttons: 0,
+      clientX: x,
+      clientY: y,
+      pointerId: 123,
+      pointerType: 'mouse',
+    }),
+  );
+  const cachedAfter = { left: viewportClientLeft, top: viewportClientTop };
+  document.body.style.paddingTop = prevPad;
+  refreshViewportMetrics();
+  return {
+    rectTopBefore: probeRound(srBefore.top, 1),
+    rectTopAfter: probeRound(srAfter.top, 1),
+    deltaTop: probeRound(srAfter.top - srBefore.top, 1),
+    cachedBefore,
+    cachedAfter,
+    refreshed: Math.abs(cachedAfter.top - srAfter.top) <= 1 && Math.abs(cachedAfter.left - srAfter.left) <= 1,
+  };
 }
 
 window.addEventListener('message', (ev: MessageEvent) => {
@@ -7209,16 +8826,65 @@ window.addEventListener('message', (ev: MessageEvent) => {
           data = textPerfStatsData();
           break;
         case 'textScrollSteps':
-          data = textPerfScrollSteps(params ?? {});
+          data = await textPerfScrollSteps(params ?? {});
           break;
         case 'textDragGrow':
           data = await textPerfDragGrow(params ?? {});
+          break;
+        case 'textSlicedDrag':
+          data = await textPerfSlicedDrag(params ?? {});
           break;
         case 'textEdgeDrag':
           data = await textPerfEdgeDrag(params ?? {});
           break;
         case 'textCopy':
           data = textPerfCopy();
+          break;
+        case 'visibleAudit':
+          await probeDoubleRaf();
+          data = probeVisibleAudit();
+          break;
+        case 'waitPainted':
+          data = await probeWaitPainted(params ?? {});
+          break;
+        case 'paintTimeline':
+          data = {
+            firstFillAt: probeFirstFillAt,
+            firstFillMs: probeFirstFillAt >= 0 ? probeRound(probeFirstFillAt - probeLoadAt) : -1,
+            firstFillEpoch: probeFirstFillEpoch,
+            loadEpoch: performance.timeOrigin + probeLoadAt,
+            readyEpoch: probeReadyAt >= 0 ? performance.timeOrigin + probeReadyAt : -1,
+            initEpoch: probeInitAt >= 0 ? performance.timeOrigin + probeInitAt : -1,
+            firstLinesEpoch: probeFirstLinesAt >= 0 ? performance.timeOrigin + probeFirstLinesAt : -1,
+            firstFillSummary: probeFirstFillSummary,
+            longTasks: probeLongTasks.map((e) => ({
+              start: probeRound(e.start),
+              duration: probeRound(e.duration),
+            })),
+          };
+          break;
+        case 'textScrollTo':
+          data = await textPerfScrollTo(params ?? {});
+          break;
+        case 'textSliceSelectionRebuild':
+          data = await textPerfSliceSelectionRebuild(params ?? {});
+          break;
+        case 'openSearchDialog':
+          openDialog('find');
+          data = { open: true, activeTag: (document.activeElement as HTMLElement | null)?.tagName ?? '' };
+          break;
+        case 'copyGuard':
+          data = probeCopyGuard();
+          break;
+        case 'closeDialog':
+          closeDialog();
+          data = { ok: true };
+          break;
+        case 'toastState':
+          data = probeToastState();
+          break;
+        case 'viewportMove':
+          data = probeViewportMove();
           break;
         default:
           throw new Error(`unknown binary probe action ${action}`);

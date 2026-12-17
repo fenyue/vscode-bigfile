@@ -155,12 +155,14 @@ silently copying a partial selection.
   of the visible rows (see the language list above).
 - `viewbigfile.wordWrap` (default `true`) — wrap long lines instead of using
   the horizontal scrollbar. The toolbar **Wrap** button toggles the same mode
-  for the current panel; turn it off to get the horizontal scrollbar.
+  for the current panel; turn it off to get the horizontal scrollbar. Sliced
+  long lines (>32 KB in unlimited mode) keep their full wrapped height even
+  when `wrapLines` is set, so their tail stays reachable.
 - `viewbigfile.wrapLines` (default `0`) — visual lines per wrapped row for
-  files above the full-height limit (10,000 lines or 256 KB): `0` = derive
-  per-line heights automatically from each line's wrapped length, `1`–`100` =
-  fixed height. Files within **both** limits (≤ 10,000 lines and ≤ 256 KB) use
-  natural heights and ignore this setting.
+  ordinary rows in files above the full-height limit (10,000 lines or 256 KB):
+  `0` = derive per-line heights automatically from each line's wrapped length,
+  `1`–`100` = fixed height. Sliced long lines and small natural-height files
+  ignore this cap so the full content stays reachable.
 - `viewbigfile.binary.bytesPerRow` (default `16`) — bytes per row in the
   binary (hex) view: `8`, `16` or `32`. Changes apply immediately to open
   binary views (the viewport re-anchors on the same byte).
@@ -192,27 +194,43 @@ needle 120 times.
 ### ISO / long-line stress metrics (0.4.4, T12b)
 
 Measured in the real VSCode extension host (`npm run test:integration`) on
-the same Windows 11 / Ryzen 7 7840HS / NVMe machine. "Jump 50%" is the host
-serve latency plus bytes read for one request from the middle of the file,
-measured from the webview's lines request; bytes count reader window loads
-(the integration wrapper counts both returned and internal window bytes).
+Windows 11, AMD Ryzen 7 7840HS, NVMe SSD (`F:`), VS Code 1.151.0 test host.
+Every number is **user-visible paint time**: the probe waits for the host
+reply and DOM fill, then records a double-`requestAnimationFrame` paint and
+`PerformanceObserver('longtask')` entries (async probes, no synchronous
+render loops). Fixtures are generated at test runtime under `os.tmpdir()`
+(2.14 GB ISO-class file of 7,600 lines, 512 MB UTF-16LE file of 1,024 × 256K
+wide characters, 1 MB / 16 MB single lines, 30 × 40 KB sliced lines, etc.) and
+deleted afterwards. Ranges cover repeated full integration runs.
 
-| Case | Measured (target) |
+| Case | Measured range (target) |
 | --- | --- |
-| 2 GB ISO, first screen | 1 `reqLines` request, `lines:0:55`; ready 125 ms, full index 940 ms |
-| 2 GB ISO, jump to 50% | 9 ms (≤100 ms) / 2.64 MiB (≤16 MB) / 1 request; lands on line 3808 |
-| 512 MB UTF-16LE, jump to 50% | 8 ms (≤150 ms) / 2.59 MiB (≤16 MB) / 1 request; lands on line 936‥952 |
-| 1 MB / 16 MB single line | first paint 87 / 92 ms (≤300 ms); DOM text 2048 chars, no truncation hint |
-| Long-line scroll / drag | render p95 0.1 ms / ≤0.4 ms (≤16 ms), 0 forced layout reads |
-| Ctrl+C full long line | 1 MB in 203 ms, 16 MB in 2276 ms, exact head/tail |
-| 30-row selection drag | render p95 0.3 ms (≤8 ms), 0 forced layout reads |
-| Edge drag per pointer move | 1 `getBoundingClientRect` with 30 DOM rows and with 4 DOM rows (independent of row count) |
+| 2.14 GB ISO-class, first screen | paint 123–145 ms (≤200 ms), 0 long tasks, 1 `reqLines` request `lines:0:55`, 100% viewport coverage / 0 gaps; webview first fill 53–78 ms |
+| 2.14 GB ISO-class, jump to 50% | paint 33–37 ms (≤100 ms), 1 serve event / 1 lines batch, 2.65 MiB read (≤16 MB), lands on line 3800, 0 long tasks |
+| 512 MB UTF-16LE wide chars, first screen | paint 337–697 ms (target ≤200 ms, **unmet — known limitation**, PARTIAL line printed; 1 long task 209–554 ms from wide-char shaping) |
+| 512 MB UTF-16LE, jump to 50% | paint 23–35 ms (≤150 ms), 1 serve event / 1 lines batch, 0.21 MiB read, line 512 visible (webview + probe assert) |
+| 1 MB / 16 MB single line, first screen | paint 83–105 / 79–97 ms (≤300 ms), 0 long tasks, DOM holds a 5,660-char slice, no truncation hint |
+| 1 MB / 16 MB long-line scroll | render p95 0.8–1.3 ms, frame work p95 0.5–1.0 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks |
+| 1 MB / 16 MB long-line sliced drag | render p95 2.5–3.7 ms, frame work p95 1.3–2.2 ms, frame interval p95 8.4 ms, 0 layout reads, 0 long tasks, 19,300-char selection kept |
+| Ctrl+C full long line | 1 MB in 103–125 ms, 16 MB in 554–768 ms, exact head/tail |
+| 30-row sliced selection drag | render p95 6.1–10.5 ms, frame work p95 6.1–9.2 ms (≤16 ms), frame interval p95 8.4–8.5 ms, 0 long tasks, 30 sliced lines selected |
+| Edge drag per pointer move | 1 `getBoundingClientRect` with 30 DOM rows and with 1 DOM row (independent of rendered row count) |
 
-Long-line slicing and the UTF-16 follow-up slice hold are documented in
-"How it stays fast" below. The synthetic 512 MB UTF-16 fixture contains random
-16-bit code units, which is a worst case for browser text shaping; the first
-visible slice is kept small and the follow-up expansion is deferred so a jump
-issued right after opening is not queued behind a second layout pass.
+For the 512 MB UTF-16LE fixture, Chromium's text shaping of the first visible
+slice (about 5.6K random wide CJK code points) blocks the first paint for
+337–697 ms on this machine (one 209–554 ms long task), so the 200 ms goal is
+not met. The suite prints `iso-load PARTIAL: utf16 first-paint/jump ...` instead
+of claiming the target; layout, fill coverage, exact first-line landing and the
+jump target are still asserted. Host serve timings are not used as paint
+numbers.
+
+Long-line slicing and the per-line layout are documented in "How it stays fast"
+below.
+
+Exception bounds for the sliced path: files within **both** 10,000 lines and
+256 KB use the natural-height full-wrap DOM; lines up to 32 KB in unlimited
+mode stay single text nodes in the DOM (the whole line is present); the
+compare/overlay rows send the full line to the webview.
 
 ## How it stays fast
 
@@ -227,14 +245,32 @@ issued right after opening is not queued behind a second layout pass.
   long-line files (ISO images) read only the visible prefixes instead of
   re-walking megabytes; dense files fall back to the bounded sample bracket
   (≤1 MB / ≤4096 lines), keeping any jump read within 16 MB.
-- **Sliced long-line rendering**: in unlimited display mode a long line lives
-  in the DOM only as the visible slice; the rest is fetched on demand in
-  chunks, the line cache has a 12M-character budget that evicts the longest
-  lines first (never visible ones), and copy requests expand sliced endpoints
-  to the complete line on the host. After the first long-line batch a
-  one-second hold defers the follow-up slice expansion so the initial paint
-  (or a jump issued immediately after opening) is not queued behind a second
-  layout pass; wheel/pointer/keyboard input clears the hold immediately.
+- **Sliced long-line rendering**: in unlimited display mode a line longer than
+  32 KB lives in the DOM only as the visible slice. The first slice is sized
+  from viewport need (no fixed 2048-character batch and no one-second hold);
+  scrolling, wrapping, selection and search hits union the needed character
+  window and fetch missing ranges on demand in bounded chunks (64–262,144
+  chars). Multibyte/UTF-16 lines are read through a byte window and decoded
+  without splitting characters or keeping a decoded whole line in memory;
+  sparse char↔byte checkpoints give exact totals when they cover the window
+  and a corrected ratio estimate otherwise. Sliced rows keep syntax
+  highlighting (`tokensFor` on the slice text). Selection/hit windows are
+  unions; overlapping slice replies merge locally before replacing text, and a
+  selection endpoint is restored only when its recorded node actually left the
+  DOM or its row was rebuilt. Copy expands sliced endpoints on the host
+  (`copyRangeText`, 64M-character cap; truncation or clipboard failure shows a
+  toast, host errors are caught) and only includes the hidden line prefix when
+  the selection genuinely starts at the line start. Wrap layout gives sliced
+  rows their full virtual wrapped height even with `wrapLines > 0`; nowrap mode
+  sizes the horizontal scroll range from the whole-line estimate on the first
+  render. Slice replies carry a mode/encoding generation guard, and host
+  failures reply with an error so the webview clears its in-flight record and
+  retries instead of leaving a blank row. The line cache has a 12M-character
+  budget that evicts the longest non-visible lines first.
+  Exception bounds: files within 10,000 lines and 256 KB use the natural-height
+  full-wrap DOM; lines up to 32 KB in unlimited mode are single text nodes
+  (the whole line is in the DOM); overlay/compare rows send the full line to
+  the webview.
 - **Virtualized rows**: only the visible rows (plus a small overscan) exist in
   the DOM; scrolling maps positions onto a capped spacer instead of a native
   total height.

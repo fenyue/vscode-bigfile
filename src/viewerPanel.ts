@@ -12,7 +12,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { ChunkReader } from './chunkReader.js';
-import { LineIndexer, bomLengthFor } from './lineIndex.js';
+import { LineIndexer, bomLengthFor, DEFAULT_INITIAL_SLICE_CHARS } from './lineIndex.js';
 import type { LinesResult, ScanProgress, SlicedLinesResult } from './lineIndex.js';
 import { searchFile } from './searcher.js';
 import {
@@ -208,6 +208,7 @@ export interface TextProbeSnapshot {
 export interface BigFileViewerPanel {
   probeWebviewForTest(timeoutMs?: number, setScrollLeft?: number): Promise<WebviewProbeMsg>;
   probeTextForTest(req: TextProbeRequest, timeoutMs?: number): Promise<TextProbeSnapshot>;
+  setCopyCapForTest(cap: number): void;
   viewColumnForTest(): number;
   resourceStatsForTest(): {
     panels: number;
@@ -260,10 +261,17 @@ interface ReplaceOutcome {
 }
 
 const MAX_HITS = 10000;
+/** Character cap for a complete-line clipboard copy assembled from slices. */
+const MAX_COPY_TEXT_CHARS = 64 * 1024 * 1024;
 /** Copy/cut selection byte cap: a GB-scale selection must not be read into a
  * single Buffer (memory spike + clipboard limits). Beyond it the request is
  * refused with a toast (selectionTooLargeFmt). */
 const SELECTION_MAX_BYTES = 16 << 20;
+/** Bounds for a viewport-sized slice budget requested by the webview. */
+const MIN_SLICE_CHARS = 64;
+const MAX_SLICE_CHARS = 262144;
+/** sentinel: read through the end of the line (always clamped by the copy cap) */
+const NUMBER_UNBOUNDED = Number.MAX_SAFE_INTEGER;
 /** globalState key: persisted zoom (0 = follow the theme editor font size). */
 const FONT_SIZE_KEY = 'viewbigfile.fontSize';
 /** Live zoom for panels created in this session. Memento updates are async,
@@ -1017,16 +1025,34 @@ export class BigFileViewerPanel {
         }
         this.checkReady();
         break;
-      case 'reqLines':
+      case 'reqLines': {
         if (this.binaryMode || (m.mode !== undefined && m.mode !== 'text')) break;
-        void this.serveLines(m.firstLine, m.count)
+        const sliceChars = this.clampSliceChars((m as { sliceChars?: number }).sliceChars);
+        void this.serveLines(m.firstLine, m.count, sliceChars)
           .then((msg) => {
+            if (this.disposed || this.binaryMode) return;
             this.post(msg);
             this.firstDataSent = true;
             this.checkReady();
           })
-          .catch(() => undefined); // reader swapped mid-save — next request refetches
+          .catch((e: unknown) => {
+            // Never swallow a failed batch: an empty error reply lets the
+            // webview clear its in-flight window and retry instead of staying
+            // permanently blank.
+            if (this.disposed || this.binaryMode) return;
+            this.post({
+              type: 'lines',
+              firstLine: Math.max(0, Math.floor(Number(m.firstLine) || 0)),
+              lines: [],
+              totals: [],
+              offsets: [],
+              totalLines: this.indexer?.totalLines ?? 0,
+              scanDone: this.indexer?.scanDone ?? false,
+              error: e instanceof Error ? e.message : String(e),
+            });
+          });
         break;
+      }
       case 'reqRows':
         if (!this.binaryMode || (m.mode !== undefined && m.mode !== 'binary')) break;
         void this.serveRows(m.firstRow, m.count)
@@ -1102,13 +1128,26 @@ export class BigFileViewerPanel {
           this.checkReady();
           break;
         }
-        void this.serveLinesAtOffset(m.offset, m.count)
+        void this.serveLinesAtOffset(m.offset, m.count, this.clampSliceChars(m.sliceChars))
           .then((msg) => {
+            if (this.disposed || this.binaryMode) return;
             this.post(msg);
             this.firstDataSent = true;
             this.checkReady();
           })
-          .catch(() => undefined);
+          .catch((e: unknown) => {
+            if (this.disposed || this.binaryMode) return;
+            this.post({
+              type: 'lines',
+              firstLine: 0,
+              lines: [],
+              totals: [],
+              offsets: [],
+              totalLines: this.indexer?.totalLines ?? 0,
+              scanDone: this.indexer?.scanDone ?? false,
+              error: e instanceof Error ? e.message : String(e),
+            });
+          });
         break;
       case 'lineOffsetRequest':
         if (this.binaryMode || (m.mode !== undefined && m.mode !== 'text')) break;
@@ -1157,11 +1196,11 @@ export class BigFileViewerPanel {
         break;
       case 'reqLineSlice':
         if (this.binaryMode || (m.mode !== undefined && m.mode !== 'text')) break;
-        void this.serveLineSlice(m.id, m.line, m.charStart, m.charCount);
+        void this.serveLineSlice(m.id, m.line, m.charStart, m.charCount, m.gen);
         break;
       case 'copyRangeText':
         if (this.binaryMode) break;
-        void this.copyRangeText(m);
+        void this.copyRangeText(m).catch(() => undefined);
         break;
       case 'setEncoding':
         this.setEncoding(m.setting);
@@ -1265,18 +1304,36 @@ export class BigFileViewerPanel {
     return s.length > max ? s.slice(0, max) : s;
   }
 
-  private async serveLines(firstLine: number, count: number): Promise<LinesMsg> {
+  private clampSliceChars(raw: unknown): number | undefined {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return undefined;
+    return Math.max(MIN_SLICE_CHARS, Math.min(MAX_SLICE_CHARS, Math.floor(n)));
+  }
+
+  private async serveLines(firstLine: number, count: number, sliceChars?: number): Promise<LinesMsg> {
     if (this.maxChars() === 0) {
-      const sliced = await this.indexer.getLinesSliced(firstLine, count);
+      const sliced = await this.indexer.getLinesSliced(
+        firstLine,
+        count,
+        sliceChars ?? DEFAULT_INITIAL_SLICE_CHARS,
+      );
       return this.toSlicedLinesMsg(sliced);
     }
     const res = await this.indexer.getLines(firstLine, count, this.maxChars());
     return this.toLinesMsg(res);
   }
 
-  private async serveLinesAtOffset(offset: number, count: number): Promise<LinesMsg> {
+  private async serveLinesAtOffset(
+    offset: number,
+    count: number,
+    sliceChars?: number,
+  ): Promise<LinesMsg> {
     if (this.maxChars() === 0) {
-      const sliced = await this.indexer.getLinesAtOffsetSliced(offset, count);
+      const sliced = await this.indexer.getLinesAtOffsetSliced(
+        offset,
+        count,
+        sliceChars ?? DEFAULT_INITIAL_SLICE_CHARS,
+      );
       return this.toSlicedLinesMsg(sliced);
     }
     const res = await this.indexer.getLinesAtOffset(offset, count, this.maxChars());
@@ -1336,6 +1393,7 @@ export class BigFileViewerPanel {
     const totals = res.totals.slice();
     const partial = res.partial.slice();
     const contentBytes = res.contentBytes.slice();
+    const totalEstimated = res.totalEstimated ? res.totalEstimated.slice() : undefined;
     for (let i = 0; i < lines.length; i++) {
       const edited = this.overlay.get(res.firstLine + i);
       if (edited !== undefined) {
@@ -1344,6 +1402,7 @@ export class BigFileViewerPanel {
         totals[i] = edited.length;
         partial[i] = false;
         contentBytes[i] = this.encodeText(edited).length;
+        if (totalEstimated) totalEstimated[i] = false;
       }
     }
     return {
@@ -1356,16 +1415,25 @@ export class BigFileViewerPanel {
       scanDone: this.indexer.scanDone,
       partial,
       contentBytes,
+      ...(totalEstimated ? { totalEstimated } : {}),
     };
   }
 
   /** On-demand slice service for long lines (R6). */
-  private async serveLineSlice(id: number, line: number, charStart: number, charCount: number): Promise<void> {
+  private async serveLineSlice(
+    id: number,
+    line: number,
+    charStart: number,
+    charCount: number,
+    gen?: number,
+  ): Promise<void> {
     if (this.disposed || this.binaryMode || !this.indexer) return;
+    const modeGen = this.modeGen;
+    const echo = typeof gen === 'number' && Number.isFinite(gen) ? { gen } : {};
+    const s = Math.max(0, Math.floor(Number(charStart) || 0));
     try {
       const overlay = this.overlay.get(line);
       if (overlay !== undefined) {
-        const s = Math.max(0, Math.min(overlay.length, Math.floor(charStart) || 0));
         const n = Number.isFinite(charCount) && charCount >= 0 ? Math.floor(charCount) : overlay.length;
         const text = overlay.slice(s, s + n);
         this.post({
@@ -1376,10 +1444,13 @@ export class BigFileViewerPanel {
           text,
           total: overlay.length,
           done: s + text.length >= overlay.length,
+          totalEstimated: false,
+          ...echo,
         });
         return;
       }
       const r = await this.indexer.getLineSlice(line, charStart, charCount);
+      if (this.disposed || this.binaryMode || this.modeGen !== modeGen) return;
       this.post({
         type: 'lineSlice',
         id,
@@ -1388,15 +1459,30 @@ export class BigFileViewerPanel {
         text: r.text,
         total: r.total,
         done: r.done,
+        ...(r.totalEstimated !== undefined ? { totalEstimated: r.totalEstimated } : {}),
+        ...echo,
       });
-    } catch {
-      /* reader swapped mid-save — the webview re-requests on the next render */
+    } catch (e: unknown) {
+      if (this.disposed || this.binaryMode || this.modeGen !== modeGen) return;
+      this.post({
+        type: 'lineSlice',
+        id,
+        line,
+        charStart: s,
+        text: '',
+        total: -1,
+        done: false,
+        error: e instanceof Error ? e.message : String(e),
+        ...echo,
+      });
     }
   }
 
   /** Assemble the selected character range from full line sources and write it
    * to the clipboard. Sliced endpoint lines expand to their full text when the
-   * webview flags them (Ctrl+C must copy the complete line, not the DOM slice). */
+   * webview flags them (Ctrl+C must copy the complete line, not the DOM slice).
+   * Reads are bounded per line by the remaining copy budget; failures and
+   * truncation surface as toasts and never escape as unhandled rejections. */
   private async copyRangeText(m: {
     fromLine: number;
     fromChar: number;
@@ -1406,6 +1492,26 @@ export class BigFileViewerPanel {
     expandTo?: boolean;
   }): Promise<void> {
     if (this.disposed || this.binaryMode || !this.indexer) return;
+    try {
+      await this.copyRangeTextInner(m);
+    } catch (e: unknown) {
+      if (this.disposed || this.binaryMode) return;
+      this.post({
+        type: 'toast',
+        text: this.S.copyFailed(e instanceof Error ? e.message : String(e)),
+        kind: 'error',
+      });
+    }
+  }
+
+  private async copyRangeTextInner(m: {
+    fromLine: number;
+    fromChar: number;
+    toLine: number;
+    toChar: number;
+    expandFrom?: boolean;
+    expandTo?: boolean;
+  }): Promise<void> {
     const totalLines = Math.max(0, this.indexer.totalLines);
     if (totalLines <= 0) return;
     let fromLine = Math.max(0, Math.min(totalLines - 1, Math.floor(m.fromLine)));
@@ -1425,45 +1531,77 @@ export class BigFileViewerPanel {
       expandFrom = expandTo;
       expandTo = ef;
     }
-    const MAX_COPY_CHARS = 64 * 1024 * 1024;
     const parts: string[] = [];
     let copied = 0;
+    let truncated = false;
+    let copyCapChars = MAX_COPY_TEXT_CHARS;
+    if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+      const ov = (this as unknown as { __copyCapForTest?: number }).__copyCapForTest;
+      if (typeof ov === 'number' && ov > 0) copyCapChars = Math.floor(ov);
+    }
     for (let line = fromLine; line <= toLine; line++) {
       const isFirst = line === fromLine;
       const isLast = line === toLine;
       const start = isFirst && !expandFrom ? fromChar : 0;
       let count: number;
       if (isFirst && isLast) {
-        if (expandTo) count = Number.MAX_SAFE_INTEGER;
+        if (expandTo) count = NUMBER_UNBOUNDED;
         else count = Math.max(0, toChar - start);
       } else if (isLast && !expandTo) {
         count = Math.max(0, toChar);
       } else {
-        count = Number.MAX_SAFE_INTEGER;
+        count = NUMBER_UNBOUNDED;
       }
+      const remaining = copyCapChars - copied;
+      // Ask for at most one char beyond the remaining budget: enough to know
+      // whether the selection was truncated without reading the rest of a
+      // huge line into memory.
+      const want =
+        count === NUMBER_UNBOUNDED ? remaining + 1 : Math.min(count, remaining + 1);
       let text: string;
+      let done = true;
       const overlay = this.overlay.get(line);
       if (overlay !== undefined) {
-        text =
-          count === Number.MAX_SAFE_INTEGER
-            ? overlay.slice(start)
-            : overlay.slice(start, start + count);
+        text = overlay.slice(start, start + want);
+        done = start + text.length >= overlay.length;
       } else {
-        const r = await this.indexer.getLineSlice(line, start, count);
+        const r = await this.indexer.getLineSlice(line, start, want);
         text = r.text;
+        done = r.done;
       }
-      if (copied + text.length > MAX_COPY_CHARS) {
-        text = text.slice(0, Math.max(0, MAX_COPY_CHARS - copied));
+      if (text.length > remaining) {
+        text = text.slice(0, remaining);
+        truncated = true;
       }
       parts.push(text);
       copied += text.length;
-      if (copied >= MAX_COPY_CHARS) break;
+      if (count === NUMBER_UNBOUNDED && !done && text.length >= remaining) {
+        truncated = true;
+      }
+      if (copied >= copyCapChars) {
+        if (line < toLine) truncated = true;
+        break;
+      }
     }
     const out = parts.join('\n');
     try {
       await vscode.env.clipboard.writeText(out);
-    } catch {
-      /* clipboard unavailable: nothing else to do */
+    } catch (e: unknown) {
+      if (!this.disposed) {
+        this.post({
+          type: 'toast',
+          text: this.S.copyFailed(e instanceof Error ? e.message : String(e)),
+          kind: 'error',
+        });
+      }
+      return;
+    }
+    if (truncated && !this.disposed) {
+      this.post({
+        type: 'toast',
+        text: this.S.copyTruncated(copyCapChars),
+        kind: 'warn',
+      });
     }
   }
 
@@ -3310,6 +3448,12 @@ if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
       disposables: raw.disposables.length,
       active: raw.disposed ? false : raw.panel.active,
     };
+  };
+  BigFileViewerPanel.prototype.setCopyCapForTest = function (
+    this: BigFileViewerPanel,
+    cap: number,
+  ): void {
+    (this as unknown as { __copyCapForTest?: number }).__copyCapForTest = cap;
   };
   BigFileViewerPanel.prototype.setModeSwitchPromptForTest = function (
     this: BigFileViewerPanel,

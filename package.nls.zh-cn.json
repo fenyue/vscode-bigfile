@@ -20,8 +20,8 @@
   "viewbigfile.maxLineDisplayChars.description": "可选的每行字符数上限。默认 0 表示完整显示每一行：超长行按需只渲染当前可见的一段，复制时得到完整内容。显式填写正数时才按该数值截断并显示省略标记（截断只影响显示，不会修改文件本身）。",
   "viewbigfile.encoding.description": "解码文件所用的文本编码。auto 先看 BOM，再用 64KB 采样识别（无 BOM 的 UTF-16、UTF-8 校验、最后回退 windows-1252）。在查看器中切换编码时，若换行宽度变化会自动重建行索引。",
   "viewbigfile.syntaxHighlight.description": "对可视行做语法高亮（JavaScript/TypeScript、JSON、C/C++、Python、shell、Go、Rust、Java、SQL、YAML、INI、标记语言、CSS、Markdown），并着色时间戳与日志级别。仅逐行处理，不追踪跨行块状态。",
-  "viewbigfile.wordWrap.description": "长行自动换行，而非使用横向滚动条。换行模式的行高由视口宽度与 maxLineDisplayChars 推导且固定，因此每屏显示的行数会减少——适合阅读，不适合快速扫描。",
-  "viewbigfile.wrapLines.description": "换行后每行占用的可视行数：0 = 自动（按视口宽度与 maxLineDisplayChars 推导），1-100 = 固定上限。仅在开启 wordWrap 时生效。",
+  "viewbigfile.wordWrap.description": "长行自动换行，而非使用横向滚动条。行高按视口宽度与每行内容推导；不限显示模式下的切片超长行（>32 KB）即使设置了 wrapLines 也保留完整虚拟换行高度，行尾仍可到达。每屏显示的行数会减少——适合阅读，不适合快速扫描。",
+  "viewbigfile.wrapLines.description": "普通行换行后占用的可视行数：0 = 自动（按视口宽度与 maxLineDisplayChars 推导），1-100 = 固定上限。仅在开启 wordWrap 时生效；切片超长行与小文件自然流布局不受该上限限制，保证完整内容可达。",
   "viewbigfile.saveBackup.description": "保存时是否备份原文件：每次询问、总是备份（<文件>.bak，已存在则用 <文件>.bak-年月日-时分秒），或不备份。取消备份或备份失败都会中止保存。",
   "viewbigfile.binary.bytesPerRow.description": "十六进制视图每行显示的字节数：8、16 或 32。每行包含偏移列、十六进制字节列与 ASCII 字符列；修改即时作用于已打开的十六进制视图。",
   "viewbigfile.binary.bytesPerGroup.description": "十六进制视图每组包含的字节数：1、2、4 或 8（默认 1，即每字节一组）。每组之后在十六进制列显示更宽的间距以分隔下一组；修改即时作用于已打开的十六进制视图。"
