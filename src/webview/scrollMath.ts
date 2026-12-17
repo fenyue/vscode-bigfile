@@ -562,11 +562,25 @@ export function wrapNaturalHeight(rowTops: number[], estRowH: number, totalLines
   return topOfLine(totalLines, rowTops, estRowH);
 }
 
-/** Capped spacer height for a wrap layout (same contract as spacerHeight). */
-export function wrapSpacerHeight(rowTops: number[], estRowH: number, totalLines: number, maxSpacer: number): number {
+/** Capped spacer height for a wrap layout (same contract as spacerHeight).
+ * `lastLineSlotPx` is the LAST line's real slot height when the caller knows
+ * it: the last line has no rowTops slot beyond it and topOfLine would price it
+ * at one flat estRowH — a huge LAST line (single-line files, long tails) must
+ * contribute its true height or the spacer collapses and the tail becomes
+ * unreachable (T12b P0-3). Omitted = legacy flat-tail behavior (unit tests). */
+export function wrapSpacerHeight(
+  rowTops: number[],
+  estRowH: number,
+  totalLines: number,
+  maxSpacer: number,
+  lastLineSlotPx?: number,
+): number {
   if (totalLines <= 0) return Math.max(1, estRowH);
-  const natural = wrapNaturalHeight(rowTops, estRowH, totalLines);
-  return Math.min(maxSpacer, Math.max(natural, Math.max(1, estRowH)));
+  const eh = estRowH > 0 ? estRowH : 1;
+  const tailSlot = lastLineSlotPx !== undefined && lastLineSlotPx > 0 ? lastLineSlotPx : eh;
+  const natural =
+    totalLines === 1 ? tailSlot : topOfLine(totalLines - 1, rowTops, eh) + tailSlot;
+  return Math.min(maxSpacer, Math.max(natural, Math.max(1, eh)));
 }
 
 /** Largest line whose natural top is ≤ y (topOfLine is strictly monotone:
@@ -600,15 +614,18 @@ export function wrapLineToScroll(
   totalLines: number,
   clientH: number,
   maxSpacer: number,
+  lastLineSlotPx?: number,
 ): number {
   if (totalLines <= 0) return 0;
   const raw = Number.isFinite(line) ? Math.floor(line) : 0;
   const clamped = Math.min(Math.max(raw, 0), totalLines - 1);
   const eh = estRowH > 0 ? estRowH : 1;
-  const spacer = wrapSpacerHeight(rowTops, eh, totalLines, maxSpacer);
+  const spacer = wrapSpacerHeight(rowTops, eh, totalLines, maxSpacer, lastLineSlotPx);
   const maxScroll = maxScrollOf(spacer, clientH);
   const top = topOfLine(clamped, rowTops, eh);
-  if (wrapNaturalHeight(rowTops, eh, totalLines) <= spacer) {
+  const tailSlot = lastLineSlotPx !== undefined && lastLineSlotPx > 0 ? lastLineSlotPx : eh;
+  const natural = topOfLine(totalLines - 1, rowTops, eh) + tailSlot;
+  if (natural <= spacer) {
     return Math.min(top, maxScroll); // native regime: exact pixels
   }
   if (maxScroll <= 0 || totalLines <= 1) return 0;
@@ -630,15 +647,18 @@ export function wrapScrollToLine(
   totalLines: number,
   clientH: number,
   maxSpacer: number,
+  lastLineSlotPx?: number,
 ): number {
   if (totalLines <= 0) return 0;
   if (totalLines === 1) return 0;
   if (!(scrollTop > 0)) return 0; // NaN / negative guard
   const eh = estRowH > 0 ? estRowH : 1;
-  const spacer = wrapSpacerHeight(rowTops, eh, totalLines, maxSpacer);
+  const spacer = wrapSpacerHeight(rowTops, eh, totalLines, maxSpacer, lastLineSlotPx);
   const maxScroll = maxScrollOf(spacer, clientH);
   const y = Math.min(scrollTop, maxScroll);
-  if (wrapNaturalHeight(rowTops, eh, totalLines) <= spacer) {
+  const tailSlot = lastLineSlotPx !== undefined && lastLineSlotPx > 0 ? lastLineSlotPx : eh;
+  const natural = topOfLine(totalLines - 1, rowTops, eh) + tailSlot;
+  if (natural <= spacer) {
     return lineAtNatural(y, rowTops, eh, totalLines); // native regime
   }
   if (maxScroll <= 0) return 0;

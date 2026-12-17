@@ -65,6 +65,15 @@ interface LineCharMap {
   chars: number[];
   totalChars: number;
   contentBytes: number;
+  /** Byte position the checkpoint table covers so far: builds are incremental
+   * and bounded per call, so a huge line decodes only up to the requested
+   * window and later calls resume from here (T12b P1-7). */
+  builtBytes: number;
+  /** True when builtBytes reached contentBytes — totalChars is then exact. */
+  complete: boolean;
+  /** Encoding the map was decoded with: an in-flight build must never mix
+   * chunks from two decoders (T12b P1-8). */
+  encoding: TextEncoding;
 }
 
 export interface LinesResult {
@@ -128,6 +137,11 @@ const CHAR_MAP_LINE_LIMIT = 8;
 const CHAR_MAP_CHECKPOINT_LIMIT = 4096;
 /** Byte window fast path for a slice that starts at char 0 (first paint). */
 const PREFIX_SLICE_MAX_CHARS = 16 * 1024;
+/** Lines whose content fits this budget still finish their char↔byte map in
+ * one call (exact totals on the first mid-line slice, previous contract);
+ * longer lines build incrementally and report a correctable estimate until a
+ * slice near the tail completes the map (T12b P1-7). */
+const CHAR_MAP_COMPLETE_BUDGET_BYTES = 4 * 1024 * 1024;
 
 function yieldEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -418,6 +432,9 @@ export class LineIndexer {
    * line text is retained: a slice reads only its byte window. */
   private charMaps = new Map<number, LineCharMap>();
   private charMapCheckpoints = 0;
+  /** Decoder epoch: bumped on every in-place encoding swap so an in-flight
+   * buildCharMap (it yields between chunks) cannot mix decoders (T12b P1-8). */
+  private charMapEpoch = 0;
   /** Set by cancel(): an abandoned scanner stops at the next chunk boundary. */
   private cancelled = false;
 
@@ -465,6 +482,10 @@ export class LineIndexer {
   updateEncoding(encoding: TextEncoding): boolean {
     if (!scanCompatible(this.encoding, encoding)) return false;
     this.encoding = encoding;
+    // Epoch bump: an in-flight buildCharMap yield loop must not mix chunks
+    // decoded with the old and new codec — getCharMap snapshots the epoch and
+    // discards any build that spans the swap (T12b P1-8).
+    this.charMapEpoch++;
     this.clearTextCaches();
     return true;
   }
@@ -617,6 +638,10 @@ export class LineIndexer {
     total: number;
     done: boolean;
     totalEstimated?: boolean;
+    /** Exact start offset of line+1 (span walk), -1 when unknown/EOF: lets the
+     * webview end hit windows at the true line end instead of padding the
+     * terminator (T12b P1-12). */
+    nextOffset: number;
   }> {
     const start = Math.max(0, Math.floor(Number.isFinite(charStart) ? charStart : 0));
     const count = Number.isFinite(charCount) ? Math.max(0, Math.floor(charCount)) : Number.MAX_SAFE_INTEGER;
@@ -630,16 +655,17 @@ export class LineIndexer {
       }
       if (e.line > target) break;
     }
-    if (!span) return { line, charStart: start, text: '', total: 0, done: true };
+    if (!span) return { line, charStart: start, text: '', total: 0, done: true, nextOffset: -1 };
+    const nextOffset = line < this.totalLines - 1 ? span.offset + span.contentBytes + span.terminatorBytes : -1;
     const unit = this.fixedCharBytes();
     if (unit !== null) {
       const total = Math.floor(span.contentBytes / unit);
       const s = Math.min(start, total);
       const want = count === Number.MAX_SAFE_INTEGER ? total - s : Math.min(total - s, count);
-      if (want <= 0) return { line, charStart: s, text: '', total, done: true };
+      if (want <= 0) return { line, charStart: s, text: '', total, done: true, nextOffset };
       const raw = await this.readBytes(span.offset + s * unit, want * unit);
       const text = this.decodeBytes(raw.subarray(0, Math.min(raw.length, want * unit))).slice(0, want);
-      return { line, charStart: s, text, total, done: s + text.length >= total };
+      return { line, charStart: s, text, total, done: s + text.length >= total, nextOffset };
     }
     // Variable-width encodings: first paint asks for a slice starting at char
     // 0. Read a bounded byte window and decode only complete characters; the
@@ -658,6 +684,7 @@ export class LineIndexer {
           total: text.length,
           done: text.length <= count,
           totalEstimated: false,
+          nextOffset,
         };
       }
       const d = this.decodeChunkExact(raw, this.encoding);
@@ -672,13 +699,30 @@ export class LineIndexer {
         total,
         done: false,
         totalEstimated: true,
+        nextOffset,
       };
     }
-    const map = await this.getCharMap(line, span);
-    const total = map.totalChars;
+    const map = await this.getCharMap(line, span, count === Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : start + count);
+    // Bounded incremental builds (T12b P1-7): an incomplete map has only
+    // covered the requested window so far — the total is then a correctable
+    // byte-ratio estimate like the prefix path, exact once the map completes.
+    let total: number;
+    let totalEstimated: boolean | undefined;
+    if (map.complete) {
+      total = map.totalChars;
+    } else {
+      // Bytes per char measured over the built region (same ratio semantics as
+      // the prefix fast path below).
+      const bpc =
+        map.builtBytes > 0 && map.totalChars > 0
+          ? map.builtBytes / map.totalChars
+          : this.fallbackBytesPerChar();
+      total = Math.max(map.totalChars, Math.round(span.contentBytes / Math.max(0.25, bpc)));
+      totalEstimated = true;
+    }
     const s = Math.min(start, total);
     const e = count === Number.MAX_SAFE_INTEGER ? total : Math.min(total, s + count);
-    if (e <= s) return { line, charStart: s, text: '', total, done: e >= total };
+    if (e <= s) return { line, charStart: s, text: '', total, done: e >= total, nextOffset, ...(totalEstimated ? { totalEstimated } : {}) };
     const cp = greatestCheckpointAtOrBefore(map, s);
     const cpChar = map.chars[cp];
     const cpOff = map.offsets[cp];
@@ -693,7 +737,7 @@ export class LineIndexer {
     const windowText = this.decodeBytes(raw);
     const localStart = s - cpChar;
     const text = windowText.slice(localStart, localStart + (e - s));
-    return { line, charStart: s, text, total, done: e >= total };
+    return { line, charStart: s, text, total, done: e >= total, nextOffset, ...(totalEstimated ? { totalEstimated } : {}) };
   }
 
   /** Invalidate decoded-line caches (used by tests / encoding swaps). */
@@ -1090,14 +1134,32 @@ export class LineIndexer {
     return 2;
   }
 
-  /** Builds (once per line, bounded LRU) the sparse char↔byte checkpoint table
-   * for a variable-width line. Decoded text is discarded chunk by chunk. */
-  private async buildCharMap(line: number, span: LineSpan): Promise<LineCharMap> {
-    const offsets: number[] = [0];
-    const chars: number[] = [0];
-    let bytePos = 0;
-    let charPos = 0;
+  /** Builds (bounded LRU, per line) the sparse char↔byte checkpoint table for
+   * a variable-width line. Decoded text is discarded chunk by chunk. The build
+   * is INCREMENTAL (T12b P1-7): it resumes from a previous partial map and
+   * stops once the requested char window is covered — except when the rest of
+   * the line fits CHAR_MAP_COMPLETE_BUDGET_BYTES, which keeps the previous
+   * exact-total contract for small/medium lines. Every chunk decodes with the
+   * snapshot encoding; an epoch swap stops the loop so a stale half-map is
+   * never returned (T12b P1-8). */
+  private async buildCharMap(
+    span: LineSpan,
+    resume: LineCharMap | undefined,
+    minChar: number,
+    enc: TextEncoding,
+    epoch: number,
+  ): Promise<LineCharMap> {
+    const base =
+      resume && resume.encoding === enc && resume.contentBytes === span.contentBytes
+        ? resume
+        : { offsets: [0], chars: [0], totalChars: 0, contentBytes: span.contentBytes, builtBytes: 0, complete: span.contentBytes === 0, encoding: enc };
+    const offsets = base.offsets.slice();
+    const chars = base.chars.slice();
+    let bytePos = base.builtBytes;
+    let charPos = base.totalChars;
     let checkpointGap = CHAR_MAP_CHUNK_BYTES;
+    const restBytes = span.contentBytes - bytePos;
+    const finishAll = restBytes <= CHAR_MAP_COMPLETE_BUDGET_BYTES;
     while (bytePos < span.contentBytes) {
       const take = Math.min(CHAR_MAP_CHUNK_BYTES, span.contentBytes - bytePos);
       const raw = await this.reader.read(span.offset + bytePos, take);
@@ -1105,16 +1167,16 @@ export class LineIndexer {
       let text: string;
       let consumed: number;
       if (bytePos + raw.length >= span.contentBytes) {
-        text = this.decodeBytes(raw);
+        text = decodeTextRaw(raw, enc);
         consumed = raw.length;
       } else {
-        const d = this.decodeChunkExact(raw, this.encoding);
+        const d = this.decodeChunkExact(raw, enc);
         text = d.text;
         consumed = d.completeBytes;
       }
       if (consumed <= 0) {
         // Defensive progress guarantee for a pathological malformed tail.
-        text = this.decodeBytes(raw);
+        text = decodeTextRaw(raw, enc);
         consumed = raw.length;
       }
       charPos += text.length;
@@ -1134,38 +1196,65 @@ export class LineIndexer {
           checkpointGap = Math.min(1 << 24, checkpointGap * 2);
         }
       }
-      if (bytePos < span.contentBytes) await yieldEventLoop();
+      if (epoch !== this.charMapEpoch || enc !== this.encoding) break;
+      if (bytePos >= span.contentBytes) break;
+      if (!finishAll && charPos >= minChar) break; // window covered: stay bounded
+      await yieldEventLoop();
     }
-    return { offsets, chars, totalChars: charPos, contentBytes: span.contentBytes };
+    return {
+      offsets,
+      chars,
+      totalChars: charPos,
+      contentBytes: span.contentBytes,
+      builtBytes: bytePos,
+      complete: bytePos >= span.contentBytes,
+      encoding: enc,
+    };
   }
 
-  private async getCharMap(line: number, span: LineSpan): Promise<LineCharMap> {
+  private async getCharMap(line: number, span: LineSpan, minChar: number): Promise<LineCharMap> {
     const hit = this.charMaps.get(line);
-    if (hit && hit.contentBytes === span.contentBytes) {
+    if (hit && hit.encoding === this.encoding && hit.contentBytes === span.contentBytes && hit.complete) {
+      // Complete maps are final; partial maps only serve as resume state.
       this.charMaps.delete(line);
       this.charMaps.set(line, hit);
       return hit;
     }
-    const old = this.charMaps.get(line);
-    const map = await this.buildCharMap(line, span);
-    if (old) this.charMapCheckpoints -= old.chars.length;
-    this.charMaps.delete(line);
-    this.charMaps.set(line, map);
-    this.charMapCheckpoints += map.chars.length;
-    // Always keep the newest map alive even when its adaptive checkpoint
-    // table slightly exceeds the soft budget (huge lines).
-    while (
-      this.charMaps.size > 1 &&
-      (this.charMaps.size > CHAR_MAP_LINE_LIMIT ||
-        this.charMapCheckpoints > CHAR_MAP_CHECKPOINT_LIMIT)
-    ) {
-      const oldest = this.charMaps.keys().next().value as number | undefined;
-      if (oldest === undefined || oldest === line) break;
-      const prev = this.charMaps.get(oldest);
-      this.charMaps.delete(oldest);
-      if (prev) this.charMapCheckpoints -= prev.chars.length;
+    // Encoding swaps can land while a previous build is still yielding: build
+    // with a snapshot and discard any result that spans an epoch change so a
+    // stale-decoder map never enters the cache (T12b P1-8).
+    for (let guard = 0; guard < 4; guard++) {
+      const epoch = this.charMapEpoch;
+      const enc = this.encoding;
+      const resume = this.charMaps.get(line);
+      const resumeOk =
+        resume && resume.encoding === enc && resume.contentBytes === span.contentBytes && !resume.complete;
+      const map = await this.buildCharMap(span, resumeOk ? resume : undefined, minChar, enc, epoch);
+      if (epoch !== this.charMapEpoch || enc !== this.encoding) {
+        if (guard === 3) throw new Error('encoding swapped while building char map');
+        continue;
+      }
+      const old = this.charMaps.get(line);
+      if (old) this.charMapCheckpoints -= old.chars.length;
+      this.charMaps.delete(line);
+      this.charMaps.set(line, map);
+      this.charMapCheckpoints += map.chars.length;
+      // Always keep the newest map alive even when its adaptive checkpoint
+      // table slightly exceeds the soft budget (huge lines).
+      while (
+        this.charMaps.size > 1 &&
+        (this.charMaps.size > CHAR_MAP_LINE_LIMIT ||
+          this.charMapCheckpoints > CHAR_MAP_CHECKPOINT_LIMIT)
+      ) {
+        const oldest = this.charMaps.keys().next().value as number | undefined;
+        if (oldest === undefined || oldest === line) break;
+        const prev = this.charMaps.get(oldest);
+        this.charMaps.delete(oldest);
+        if (prev) this.charMapCheckpoints -= prev.chars.length;
+      }
+      return map;
     }
-    return map;
+    throw new Error('unreachable: char map build retries exhausted');
   }
 
   /** Walks line spans starting at the nearest sample ≤ startLine. Cached spans

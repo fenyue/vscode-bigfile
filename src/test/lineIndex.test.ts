@@ -961,6 +961,52 @@ test('getLineSlice: GBK long line slices by byte window without splitting double
   }
 });
 
+test('getLineSlice: GBK odd offset past the incremental-build budget stays byte-exact', async () => {
+  // 10-byte GBK pattern (2 ASCII + 4 double-byte chars): char 65536 sits at
+  // pattern offset 65536 % 10 === 6 — mid-character-sequence and NOT on a
+  // 64KB chunk boundary, so a window split that lost character alignment
+  // would surface here (T12b P1-7). 6 MB of content exceeds the
+  // CHAR_MAP_COMPLETE_BUDGET so the map builds incrementally and the first
+  // mid-line slice reports a correctable estimate instead of decoding the
+  // whole line.
+  const pat = Buffer.from([0x61, 0x62, 0xc4, 0xe3, 0xba, 0xc3, 0xd6, 0xd0, 0xce, 0xc4]);
+  const lineBuf = Buffer.concat(Array.from({ length: 600000 }, () => pat));
+  assert.ok(lineBuf.length > 4 * 1024 * 1024, 'fixture must exceed the complete-in-one-call budget');
+  const full = decodeTextRaw(lineBuf, 'gbk');
+  const { indexer, reader, file } = await makeIndex(
+    Buffer.concat([lineBuf, Buffer.from('\n'), Buffer.from('tail-gbk-2\n')]),
+    { encoding: 'gbk', sampleEvery: 1024 },
+  );
+  try {
+    const start = 65536;
+    const count = 1000;
+    assert.equal(start % 10, 6, 'fixture contract: odd mid-pattern offset');
+    const mid = await indexer.getLineSlice(0, start, count);
+    assert.equal(mid.charStart, start);
+    assert.equal(mid.text, full.slice(start, start + count), 'odd-offset window must be byte-exact');
+    assert.ok(!mid.text.includes('\uFFFD'), 'no split double-byte character');
+    assert.equal(mid.totalEstimated, true, 'incremental build reports a correctable estimate');
+    // Ratio estimate over ~92 chunk boundaries: tolerance covers boundary
+    // rounding; a wrong-ratio bug (inverted bytes/char) lands orders away.
+    assert.ok(Math.abs(mid.total - full.length) <= 64, `estimate near exact (got ${mid.total}, want ~${full.length})`);
+    assert.equal(mid.done, false);
+    // Same window again: served from the cached partial map, identical bytes.
+    const again = await indexer.getLineSlice(0, start, count);
+    assert.equal(again.text, mid.text);
+    // A tail request finishes the map: exact total, exact tail bytes.
+    const tail = await indexer.getLineSlice(0, full.length - 3, 60);
+    assert.equal(tail.totalEstimated, undefined);
+    assert.equal(tail.total, full.length);
+    assert.equal(tail.text, full.slice(-3));
+    assert.equal(tail.done, true);
+    const after = await indexer.getLineSlice(0, start, count);
+    assert.equal(after.total, full.length, 'completed map serves exact totals retroactively');
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
 test('adaptive scan span index: CRLF and lone CR terminators stay exact', async () => {
   const content = Buffer.from('aa\r\nbb\rcc\nlast');
   const file = tmpFile(content);

@@ -30,6 +30,9 @@ export interface BigFileStrings extends WebviewStrings {
   readonly editSliced: string;
   copyFailed(err: string): string;
   copyTruncated(max: number): string;
+  /** Shown when a live selection is wider than one slice window can cover:
+   * requests stop and the far end of the selection stays out of the DOM. */
+  readonly sliceSelTooLarge: string;
   /** Shown when save/replace collides with a running replace-all. */
   readonly replaceInProgress: string;
   /** Shown when a replace or a second save lands while a save (its backup
@@ -170,6 +173,7 @@ const en: BigFileStrings = {
   editSliced: 'This line is shown in slices — editing it here would drop the rest. Use the built-in editor to change it.',
   copyFailed: (err) => `Copy failed: ${err}`,
   copyTruncated: (max) => `Selection exceeds the ${max}-character copy cap — copied the first ${max} characters`,
+  sliceSelTooLarge: 'Selection spans more than one display window (262,144 chars) — its far end is not rendered.',
   goto: 'Go to',
   gotoTitle: 'Go to line',
   go: 'Go',
@@ -286,6 +290,7 @@ const zh: BigFileStrings = {
   editSliced: '该行当前按切片显示，在此编辑会丢失剩余内容。请改用内置编辑器修改。',
   copyFailed: (err) => `复制失败: ${err}`,
   copyTruncated: (max) => `选区超过复制上限（${max} 字符），已只复制前 ${max} 个字符`,
+  sliceSelTooLarge: '选区跨度超过单个显示窗口（262,144 字符），远端内容未渲染。',
   goto: '跳转',
   gotoTitle: '跳转到行',
   go: '跳转',
@@ -387,6 +392,7 @@ export function webviewStrings(
   readonly modeSwitchLocating: string;
   readonly modeSwitchIndexEstimate: string;
   readonly modeSwitchLocateFailed: string;
+  readonly sliceSelTooLarge: string;
 } {
   return {
     search: s.search,
@@ -449,5 +455,6 @@ export function webviewStrings(
     modeSwitchLocating: s.modeSwitchLocating,
     modeSwitchIndexEstimate: s.modeSwitchIndexEstimate,
     modeSwitchLocateFailed: s.modeSwitchLocateFailed,
+    sliceSelTooLarge: s.sliceSelTooLarge,
   };
 }

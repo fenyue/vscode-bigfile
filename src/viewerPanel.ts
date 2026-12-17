@@ -14,6 +14,7 @@ import * as crypto from 'crypto';
 import { ChunkReader } from './chunkReader.js';
 import { LineIndexer, bomLengthFor, DEFAULT_INITIAL_SLICE_CHARS } from './lineIndex.js';
 import type { LinesResult, ScanProgress, SlicedLinesResult } from './lineIndex.js';
+import { MAX_SLICE_CHARS, MIN_SLICE_CHARS } from './sliceLimits.js';
 import { searchFile } from './searcher.js';
 import {
   EditSession,
@@ -267,9 +268,8 @@ const MAX_COPY_TEXT_CHARS = 64 * 1024 * 1024;
  * single Buffer (memory spike + clipboard limits). Beyond it the request is
  * refused with a toast (selectionTooLargeFmt). */
 const SELECTION_MAX_BYTES = 16 << 20;
-/** Bounds for a viewport-sized slice budget requested by the webview. */
-const MIN_SLICE_CHARS = 64;
-const MAX_SLICE_CHARS = 262144;
+/** Bounds for a viewport-sized slice budget requested by the webview.
+ * Shared with the webview's own window sizing (sliceLimits, T12b P1-15). */
 /** sentinel: read through the end of the line (always clamped by the copy cap) */
 const NUMBER_UNBOUNDED = Number.MAX_SAFE_INTEGER;
 /** globalState key: persisted zoom (0 = follow the theme editor font size). */
@@ -1028,9 +1028,16 @@ export class BigFileViewerPanel {
       case 'reqLines': {
         if (this.binaryMode || (m.mode !== undefined && m.mode !== 'text')) break;
         const sliceChars = this.clampSliceChars((m as { sliceChars?: number }).sliceChars);
+        // Generation guards (T12b P1-11): the host epoch (modeGen) drops
+        // replies whose serving raced an encoding/mode change, and the
+        // webview's own epoch is echoed back so a stale webview's reply
+        // cannot repaint a reset cache.
+        const hostGen = this.modeGen;
+        const webviewGen = (m as { gen?: unknown }).gen;
         void this.serveLines(m.firstLine, m.count, sliceChars)
           .then((msg) => {
-            if (this.disposed || this.binaryMode) return;
+            if (this.disposed || this.binaryMode || this.modeGen !== hostGen) return;
+            if (typeof webviewGen === 'number') (msg as LinesMsg).gen = webviewGen;
             this.post(msg);
             this.firstDataSent = true;
             this.checkReady();
@@ -1039,7 +1046,7 @@ export class BigFileViewerPanel {
             // Never swallow a failed batch: an empty error reply lets the
             // webview clear its in-flight window and retry instead of staying
             // permanently blank.
-            if (this.disposed || this.binaryMode) return;
+            if (this.disposed || this.binaryMode || this.modeGen !== hostGen) return;
             this.post({
               type: 'lines',
               firstLine: Math.max(0, Math.floor(Number(m.firstLine) || 0)),
@@ -1049,6 +1056,7 @@ export class BigFileViewerPanel {
               totalLines: this.indexer?.totalLines ?? 0,
               scanDone: this.indexer?.scanDone ?? false,
               error: e instanceof Error ? e.message : String(e),
+              ...(typeof webviewGen === 'number' ? { gen: webviewGen } : {}),
             });
           });
         break;
@@ -1128,26 +1136,34 @@ export class BigFileViewerPanel {
           this.checkReady();
           break;
         }
-        void this.serveLinesAtOffset(m.offset, m.count, this.clampSliceChars(m.sliceChars))
-          .then((msg) => {
-            if (this.disposed || this.binaryMode) return;
-            this.post(msg);
-            this.firstDataSent = true;
-            this.checkReady();
-          })
-          .catch((e: unknown) => {
-            if (this.disposed || this.binaryMode) return;
-            this.post({
-              type: 'lines',
-              firstLine: 0,
-              lines: [],
-              totals: [],
-              offsets: [],
-              totalLines: this.indexer?.totalLines ?? 0,
-              scanDone: this.indexer?.scanDone ?? false,
-              error: e instanceof Error ? e.message : String(e),
+        {
+          // Same epoch guards as reqLines (T12b P1-11): a reply served after an
+          // encoding/mode swap must never repaint the other epoch's cache.
+          const hostGen = this.modeGen;
+          const webviewGen = (m as { gen?: unknown }).gen;
+          void this.serveLinesAtOffset(m.offset, m.count, this.clampSliceChars(m.sliceChars))
+            .then((msg) => {
+              if (this.disposed || this.binaryMode || this.modeGen !== hostGen) return;
+              if (typeof webviewGen === 'number') (msg as LinesMsg).gen = webviewGen;
+              this.post(msg);
+              this.firstDataSent = true;
+              this.checkReady();
+            })
+            .catch((e: unknown) => {
+              if (this.disposed || this.binaryMode || this.modeGen !== hostGen) return;
+              this.post({
+                type: 'lines',
+                firstLine: 0,
+                lines: [],
+                totals: [],
+                offsets: [],
+                totalLines: this.indexer?.totalLines ?? 0,
+                scanDone: this.indexer?.scanDone ?? false,
+                error: e instanceof Error ? e.message : String(e),
+                ...(typeof webviewGen === 'number' ? { gen: webviewGen } : {}),
+              });
             });
-          });
+        }
         break;
       case 'lineOffsetRequest':
         if (this.binaryMode || (m.mode !== undefined && m.mode !== 'text')) break;
@@ -1460,6 +1476,7 @@ export class BigFileViewerPanel {
         total: r.total,
         done: r.done,
         ...(r.totalEstimated !== undefined ? { totalEstimated: r.totalEstimated } : {}),
+        ...(r.nextOffset >= 0 ? { nextOffset: r.nextOffset } : {}),
         ...echo,
       });
     } catch (e: unknown) {
@@ -3199,6 +3216,10 @@ export class BigFileViewerPanel {
     this.encodingSetting = next;
     this.encoding = resolved;
     this.searchGen++; // in-flight searches decode with the old encoding
+    // In-flight lines batches decode/slice with the old codec: bump the mode
+    // epoch so their replies are dropped instead of repainting stale text
+    // (serveLines/serveLinesAtOffset check modeGen, T12b P1-11).
+    this.modeGen++;
     this.hits = [];
     if (rebuild) {
       this.indexer?.cancel(); // stop the abandoned scan at the next chunk edge

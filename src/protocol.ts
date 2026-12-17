@@ -119,6 +119,9 @@ export interface LinesMsg {
   totalEstimated?: boolean[];
   /** Content bytes per line (excluding terminator), for wrap layout estimates. */
   contentBytes?: number[];
+  /** Webview data-generation echo: a reply served for an older epoch (reload/
+   * encoding swap reset the cache) is dropped instead of repainting it. */
+  gen?: number;
   /** Failure text when the host could not serve this batch (webview clears its
    * in-flight window and retries instead of staying blank). */
   error?: string;
@@ -240,6 +243,9 @@ export interface LineSliceMsg {
   gen?: number;
   /** True when `total` is a byte-ratio estimate rather than an exact count. */
   totalEstimated?: boolean;
+  /** Exact byte offset of line+1's start (span walk), omitted at EOF/unknown:
+   * lets hit windows end at the true line end instead of a padded terminator. */
+  nextOffset?: number;
   /** Failure text: the webview clears the in-flight record and retries. */
   error?: string;
 }
@@ -289,6 +295,9 @@ export interface ReqLinesMsg {
   /** Optional mode stamp: a stale webview's request cannot be served in the
    * other mode. Omitted by older webviews (host falls back to its own mode). */
   mode?: 'text' | 'binary';
+  /** Webview data generation: echoed on the reply so a batch served for a
+   * previous epoch (reload/encoding swap) is dropped webview-side. */
+  gen?: number;
 }
 export interface ReqLinesAtOffsetMsg {
   type: 'reqLinesAtOffset';
@@ -301,6 +310,8 @@ export interface ReqLinesAtOffsetMsg {
   initialLocate?: boolean;
   /** Optional mode stamp (see ReqLinesMsg.mode). */
   mode?: 'text' | 'binary';
+  /** Webview data generation echo (see ReqLinesMsg.gen). */
+  gen?: number;
 }
 export interface LineOffsetRequestMsg {
   type: 'lineOffsetRequest';

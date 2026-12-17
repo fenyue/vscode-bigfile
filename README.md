@@ -205,24 +205,39 @@ deleted afterwards. Ranges cover repeated full integration runs.
 
 | Case | Measured range (target) |
 | --- | --- |
-| 2.14 GB ISO-class, first screen | paint 123–145 ms (≤200 ms), 0 long tasks, 1 `reqLines` request `lines:0:55`, 100% viewport coverage / 0 gaps; webview first fill 53–78 ms |
+| 2.14 GB ISO-class, first screen | paint 149–157 ms (≤200 ms), 0 long tasks, 1 `reqLines` request `lines:0:55`, 100% viewport coverage / 0 gaps; webview first fill 53–78 ms |
 | 2.14 GB ISO-class, jump to 50% | paint 33–37 ms (≤100 ms), 1 serve event / 1 lines batch, 2.65 MiB read (≤16 MB), lands on line 3800, 0 long tasks |
-| 512 MB UTF-16LE wide chars, first screen | paint 337–697 ms (target ≤200 ms, **unmet — known limitation**, PARTIAL line printed; 1 long task 209–554 ms from wide-char shaping) |
+| 512 MB UTF-16LE wide chars, first screen | cold paint 714–777 ms (target ≤200 ms, **unmet — known limitation**, PARTIAL line printed; 1 wide-char shaping long task) |
 | 512 MB UTF-16LE, jump to 50% | paint 23–35 ms (≤150 ms), 1 serve event / 1 lines batch, 0.21 MiB read, line 512 visible (webview + probe assert) |
 | 1 MB / 16 MB single line, first screen | paint 83–105 / 79–97 ms (≤300 ms), 0 long tasks, DOM holds a 5,660-char slice, no truncation hint |
 | 1 MB / 16 MB long-line scroll | render p95 0.8–1.3 ms, frame work p95 0.5–1.0 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks |
-| 1 MB / 16 MB long-line sliced drag | render p95 2.5–3.7 ms, frame work p95 1.3–2.2 ms, frame interval p95 8.4 ms, 0 layout reads, 0 long tasks, 19,300-char selection kept |
+| 1 MB / 16 MB long-line sliced drag | render p95 2.5–3.8 ms, frame work p95 1.3–2.2 ms, frame interval p95 8.4 ms, 0 layout reads, 0 long tasks, 19,300-char selection kept |
 | Ctrl+C full long line | 1 MB in 103–125 ms, 16 MB in 554–768 ms, exact head/tail |
-| 30-row sliced selection drag | render p95 6.1–10.5 ms, frame work p95 6.1–9.2 ms (≤16 ms), frame interval p95 8.4–8.5 ms, 0 long tasks, 30 sliced lines selected |
+| 30-row sliced selection drag | render p95 6.3–13.5 ms (target ≤8 ms — unmet in round-3 runs, PARTIAL printed), frame work p95 up to 9.2 ms, frame interval p95 8.4–8.5 ms, 0 forced layout reads, 0 long tasks, 30 sliced lines selected |
 | Edge drag per pointer move | 1 `getBoundingClientRect` with 30 DOM rows and with 1 DOM row (independent of rendered row count) |
 
+Caliber: `renderP95` samples `renderCore` only. The post-render
+`measureRenderedSlicesAndCorrect` layout correction and wheel-zoom's
+`refreshViewportMetrics` run outside that sample and are covered by the frame
+work / long-task budgets instead.
+
 For the 512 MB UTF-16LE fixture, Chromium's text shaping of the first visible
-slice (about 5.6K random wide CJK code points) blocks the first paint for
-337–697 ms on this machine (one 209–554 ms long task), so the 200 ms goal is
-not met. The suite prints `iso-load PARTIAL: utf16 first-paint/jump ...` instead
-of claiming the target; layout, fill coverage, exact first-line landing and the
-jump target are still asserted. Host serve timings are not used as paint
+slice (about 3.1K random wide CJK code points) blocks the cold first paint for
+714–777 ms on this machine (one long task of several hundred ms), so the 200 ms
+goal is not met. The suite prints `iso-load PARTIAL: utf16 first-paint/jump ...`
+instead of claiming the target; layout, fill coverage, exact first-line landing
+and the jump target are still asserted. Host serve timings are not used as paint
 numbers.
+
+### Known limitation: compressed wrap regions (natural height > 8M px)
+
+When a file's natural wrap height exceeds the 8M px spacer cap, the scroll
+mapping compresses proportionally onto that cap. Scrolling to the very bottom
+of such a compressed region can leave the last screen blank (the rows nearest
+the bottom cannot all be materialized inside the capped spacer). This is the
+deliberate trade-off that keeps 40M-line files scrollable at all; integration
+assertions for bottom-of-file behavior therefore run only on non-compressed
+fixtures (natural height under the cap).
 
 Long-line slicing and the per-line layout are documented in "How it stays fast"
 below.
