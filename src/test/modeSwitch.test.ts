@@ -53,8 +53,10 @@ test('rowOfByte ↔ byteOffsetOfRow round-trip and fail closed', () => {
 test('mode-switch i18n labels exist in en and zh for host and webview', () => {
   const en = loadStrings('en');
   const zh = loadStrings('zh-cn');
-  assert.equal(en.switchToHex, 'Hex');
-  assert.equal(en.switchToText, 'Text');
+  assert.equal(en.switchToHex, 'Hex view');
+  assert.equal(en.switchToText, 'Text view');
+  assert.equal(zh.switchToHex, '十六进制视图');
+  assert.equal(zh.switchToText, '文本视图');
   assert.ok(zh.switchToHex.length > 0 && zh.switchToText.length > 0);
   for (const s of [en, zh]) {
     assert.ok(s.modeSwitchDirtyTitle.length > 0);
@@ -66,6 +68,22 @@ test('mode-switch i18n labels exist in en and zh for host and webview', () => {
     const sub = webviewStrings(loadStrings(lang));
     assert.equal(typeof sub.switchToHex, 'string');
     assert.equal(typeof sub.switchToText, 'string');
+    const ex = sub as typeof sub & {
+      switchToHexTitle?: unknown;
+      switchToTextTitle?: unknown;
+      modeSwitchLocating?: unknown;
+      modeSwitchIndexEstimate?: unknown;
+    };
+    assert.equal(typeof ex.switchToHexTitle, 'string', 'webview exposes hex-switch tooltip');
+    assert.equal(typeof ex.switchToTextTitle, 'string', 'webview exposes text-switch tooltip');
+    assert.equal(typeof ex.modeSwitchLocating, 'string', 'webview exposes locating feedback');
+    assert.equal(typeof ex.modeSwitchIndexEstimate, 'string', 'webview exposes indexing-estimate label');
     JSON.stringify(sub);
   }
+  const enWeb = webviewStrings(en) as ReturnType<typeof webviewStrings> & { switchToHexTitle?: string; switchToTextTitle?: string };
+  assert.equal(enWeb.switchToHexTitle, 'Switch to hex view');
+  assert.equal(enWeb.switchToTextTitle, 'Switch to text view');
+  const zhWeb = webviewStrings(zh) as ReturnType<typeof webviewStrings> & { switchToHexTitle?: string; switchToTextTitle?: string };
+  assert.equal(zhWeb.switchToHexTitle, '切换到十六进制视图');
+  assert.equal(zhWeb.switchToTextTitle, '切换到文本视图');
 });

@@ -80,6 +80,105 @@ const WALK_BYTE_CAP = 8 * 1024 * 1024;
  * from here instead of re-walking from the nearest sample each time. */
 const SPAN_CACHE_LIMIT = 8192;
 
+/**
+ * Pure line-start estimator shared by the indexer and unit tests.
+ * - Exact on recorded sample boundaries.
+ * - Linear interpolation inside a sample bracket.
+ * - With `extrapolate`, lines beyond the last sample use the last sample
+ *   interval (scan in progress); otherwise the tail interpolates toward
+ *   `endOffset` (scan complete, preserved legacy behaviour).
+ */
+export function offsetOfLineFromSamples(
+  samples: ArrayLike<number>,
+  sampleEvery: number,
+  line: number,
+  endOffset: number,
+  extrapolate = false,
+): number {
+  const n = samples.length;
+  if (n === 0) return 0;
+  const l = Math.floor(line);
+  if (!(l > 0) || !(sampleEvery > 0)) return samples[0];
+  const k = Math.floor(l / sampleEvery);
+  if (l === k * sampleEvery && k < n) return samples[k];
+  if (k + 1 < n) {
+    const s0 = samples[k];
+    const s1 = samples[k + 1];
+    const frac = (l - k * sampleEvery) / sampleEvery;
+    return Math.round(s0 + frac * (s1 - s0));
+  }
+  if (extrapolate && n >= 2 && l > (n - 1) * sampleEvery) {
+    const last = n - 1;
+    const s0 = samples[last - 1];
+    const s1 = samples[last];
+    const perLine = (s1 - s0) / sampleEvery;
+    if (perLine > 0) {
+      const est = Math.round(s1 + (l - last * sampleEvery) * perLine);
+      return Math.max(s1, Math.min(est, Math.max(s1, endOffset)));
+    }
+  }
+  if (!extrapolate && k >= n) return endOffset;
+  const lastIdx = Math.min(k, n - 1);
+  const s0 = samples[lastIdx];
+  const frac = (l - lastIdx * sampleEvery) / sampleEvery;
+  return Math.round(s0 + frac * (Math.max(s0, endOffset) - s0));
+}
+
+/**
+ * Pure inverse estimator: line number containing a byte offset while the
+ * background scan is still running, using recorded sample points (interpolate
+ * inside a bracket, extrapolate past the last sample via its interval). With
+ * fewer than two samples it falls back to a proportional file-size estimate.
+ */
+export function estimateLineForOffset(
+  samples: ArrayLike<number>,
+  sampleEvery: number,
+  offset: number,
+  totalLines: number,
+  fileSize = 0,
+): number {
+  const total = Math.max(1, Math.floor(totalLines));
+  const clamp = (v: number): number => Math.max(0, Math.min(total - 1, Math.floor(v)));
+  if (!Number.isFinite(offset) || offset <= 0 || !(sampleEvery > 0)) return 0;
+  const n = samples.length;
+  if (n >= 2) {
+    if (offset <= samples[0]) return 0;
+    let lo = 0;
+    let hi = n - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (samples[mid] <= offset) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best >= n - 1) {
+      const s0 = samples[n - 2];
+      const s1 = samples[n - 1];
+      if (s1 > s0) {
+        const est = (n - 1) * sampleEvery + ((offset - s1) / (s1 - s0)) * sampleEvery;
+        return clamp(est);
+      }
+      return clamp((n - 1) * sampleEvery);
+    }
+    const s0 = samples[best];
+    const s1 = samples[best + 1];
+    if (s1 > s0) {
+      const est = best * sampleEvery + ((offset - s0) / (s1 - s0)) * sampleEvery;
+      return clamp(est);
+    }
+    return clamp(best * sampleEvery);
+  }
+  if (n === 1 && samples[0] !== undefined && offset <= samples[0]) return 0;
+  if (fileSize > 0 && Number.isFinite(fileSize)) {
+    return clamp((offset / fileSize) * total);
+  }
+  return 0;
+}
+
 export class LineIndexer {
   readonly sampleEvery: number;
   readonly dataStart: number;
@@ -217,17 +316,52 @@ export class LineIndexer {
   /**
    * Synchronous best-effort byte offset of a line start: exact on sampled
    * lines (line % sampleEvery === 0), linear interpolation inside a sample
-   * bracket otherwise. Async paths (getLines/lineSpan) never rely on it.
+   * bracket, extrapolation beyond the last sample while scanning.
    */
   offsetOfLine(line: number): number {
     if (line <= 0) return this.dataStart;
-    const k = Math.floor(line / this.sampleEvery);
-    if (k >= this.sampleCount) return this.reader.size;
-    if (line === k * this.sampleEvery) return this.samples[k];
-    const s0 = this.samples[k];
-    const s1 = k + 1 < this.sampleCount ? this.samples[k + 1] : this.reader.size;
-    const frac = (line - k * this.sampleEvery) / this.sampleEvery;
-    return Math.round(s0 + frac * (s1 - s0));
+    const samples = this.samples.subarray(0, this.sampleCount);
+    if (this.scanDoneFlag) {
+      return offsetOfLineFromSamples(samples, this.sampleEvery, line, this.reader.size);
+    }
+    const est = offsetOfLineFromSamples(samples, this.sampleEvery, line, this.reader.size, true);
+    return Math.max(this.dataStart, Math.min(this.reader.size, est));
+  }
+
+  /**
+   * Exact line start when the line is already covered by the scan (walking
+   * from its nearest sample, ≤ sampleEvery lines), falling back to the
+   * synchronous estimator otherwise.
+   */
+  async lineOffsetAt(line: number): Promise<number | undefined> {
+    const total = this.totalLines;
+    if (total <= 0) return this.dataStart;
+    const target = Math.max(0, Math.min(Math.floor(line), total - 1));
+    if (target === 0) return this.dataStart;
+    if (this.scanDoneFlag || target < this.completedLines) {
+      try {
+        for await (const e of this.spansFrom(target)) {
+          if (e.line === target) return e.span.offset;
+          if (e.line > target) break;
+        }
+      } catch {
+        /* reader may be swapped mid-save */
+      }
+    }
+    return this.offsetOfLine(target);
+  }
+
+  /** True once `offset` lies inside the scanned prefix (line boundaries known). */
+  isOffsetScanned(offset: number): boolean {
+    return this.scanDoneFlag || (Number.isFinite(offset) && offset >= 0 && offset < this.scannedBytes);
+  }
+
+  /** Estimated line containing `offset` while the scan is still running. */
+  estimateLineAtOffset(offset: number): number {
+    const total = Math.max(1, this.totalLines);
+    const samples = this.samples.subarray(0, this.sampleCount);
+    const est = estimateLineForOffset(samples, this.sampleEvery, offset, total, this.reader.size);
+    return Math.max(0, Math.min(total - 1, Math.floor(est)));
   }
 
   // ---- internals ----

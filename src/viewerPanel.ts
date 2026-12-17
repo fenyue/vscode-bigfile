@@ -87,6 +87,8 @@ export interface TextProbeRequest {
   scrollTop?: number;
   scrollLeft?: number;
   render?: boolean;
+  /** Probe-only: simulate a user-initiated scroll (classifier must invalidate). */
+  userScroll?: boolean;
   fromLine?: number;
   fromChar?: number;
   toLine?: number;
@@ -201,7 +203,12 @@ export interface BigFileViewerPanel {
   };
   setModeSwitchPromptForTest(
     fn:
-      | ((title: string, detail: string, options: string[]) => string | undefined | Promise<string | undefined>)
+      | ((
+          title: string,
+          detail: string,
+          options: string[],
+          items?: readonly { title: string; isCloseAffordance?: boolean }[],
+        ) => string | undefined | Promise<string | undefined>)
       | undefined,
   ): void;
   nextPanelForTest(): BigFileViewerPanel | undefined;
@@ -266,6 +273,9 @@ const panels = new Map<string, BigFileViewerPanel>();
 let activePanel: BigFileViewerPanel | undefined;
 
 export function activeViewerPanel(): BigFileViewerPanel | undefined {
+  // A focused non-webview editor (e.g. a regular text tab beside the viewer)
+  // owns the command surface; stale panel.active flags must not capture it.
+  if (vscode.window.activeTextEditor) return undefined;
   return activePanel;
 }
 
@@ -500,10 +510,46 @@ body.binary #ctxmenu .mi:hover { background: var(--vscode-menu-selectionBackgrou
   color: var(--vscode-menu-selectionForeground, #fff); }
 `;
 
+interface PreparedModeResources {
+  readonly reader: ChunkReader;
+  readonly indexer: LineIndexer | undefined;
+  readonly encoding: TextEncoding;
+  readonly headSample: Buffer;
+  readonly openedSize: number;
+  readonly openedMtimeMs: number;
+  readonly encodingSetting: EncodingSetting;
+  readonly configEncoding: EncodingSetting;
+  readonly settingInitialized: boolean;
+}
+
+interface ModeSnapshot {
+  readonly binaryMode: boolean;
+  readonly reader: ChunkReader | undefined;
+  readonly indexer: LineIndexer | undefined;
+  readonly encoding: TextEncoding;
+  readonly encodingSetting: EncodingSetting;
+  readonly configEncoding: EncodingSetting;
+  readonly settingInitialized: boolean;
+  readonly headSample: Buffer;
+  readonly openedSize: number;
+  readonly openedMtimeMs: number;
+  readonly wordWrap: boolean;
+  readonly wrapLines: number;
+  readonly initialByteOffset: number | undefined;
+  readonly hits: SearchHit[];
+  readonly hitsTruncated: boolean;
+  readonly lastSearch: { needle: string; caseSensitive: boolean } | undefined;
+  readonly searchGen: number;
+  readonly replaceBusy: boolean;
+  readonly editEnabled: boolean;
+  readonly hexSelection: { anchor: number; focus: number } | undefined;
+  readonly html: string;
+  readonly title: string;
+}
+
 export class BigFileViewerPanel {
   readonly uri: vscode.Uri;
   disposed = false; // ctor-failure signal for createOrShow
-
   private readonly panel: vscode.WebviewPanel;
   private readonly context: vscode.ExtensionContext;
   private readonly S: BigFileStrings;
@@ -530,6 +576,9 @@ export class BigFileViewerPanel {
   /** Last settings values; a toolbar toggle must survive unrelated config saves. */
   private configWordWrap = false;
   private configWrapLines = 0;
+  /** Session wrap state preserved across same-panel binary ↔ text switches. */
+  private savedTextWordWrap = false;
+  private savedTextWrapLines = 0;
   private openedSize = 0;
   private openedMtimeMs = 0;
 
@@ -541,8 +590,9 @@ export class BigFileViewerPanel {
   private editEnabled = false;
 
   // ---- binary (hex) mode (T5b) ----
-  /** True when this panel renders fixed bytesPerRow hex rows instead of lines. */
-  private readonly binaryMode: boolean;
+  /** True when this panel renders fixed bytesPerRow hex rows instead of lines.
+   * Mutable: the same webview panel switches modes in place (T12a). */
+  private binaryMode: boolean;
   /** Hex columns per row (viewbigfile.binary.bytesPerRow: 8|16|32). */
   private bytesPerRow: number;
   /** Bytes per group (viewbigfile.binary.bytesPerGroup: 1|2|4|8). */
@@ -567,8 +617,10 @@ export class BigFileViewerPanel {
   /** Serialized inline line commits: a mode switch waits for them before
    * judging dirty/saving, so it cannot run ahead of the last editLine. */
   private editChain: Promise<void> = Promise.resolve();
-  /** Mode-switch replacement viewport offset (init carries it to the webview). */
-  private readonly initialByteOffset: number | undefined;
+  /** Re-entrancy guard: rapid double clicks must not prompt/switch twice. */
+  private modeSwitchBusy = false;
+  /** Mode-switch viewport offset (init carries it to the webview on re-init). */
+  private initialByteOffset: number | undefined;
   /** Original-coordinate offsets of hits already replaced (idempotency). */
   private readonly replacedOffsets = new Set<number>();
   /** Line → cumulative char delta replace patches contributed to the overlay
@@ -578,7 +630,7 @@ export class BigFileViewerPanel {
   private html = '';
   private webviewReady = false;
   private firstDataSent = false;
-  private readonly readyPromise: Promise<void>;
+  private readyPromise: Promise<void>;
   private resolveReady!: () => void;
   /** T11a text probe waiters live on the dev-only prototype hook so production
    * bundles keep no probe state fields at all. */
@@ -604,13 +656,16 @@ export class BigFileViewerPanel {
     this.bytesPerRow = config.binaryBytesPerRow;
     this.bytesPerGroup = parseBytesPerGroup(config.binaryBytesPerGroup);
     this.syntaxHighlight = config.syntaxHighlight !== false;
-    this.wordWrap = config.wordWrap === true;
+    const cfgWrap = config.wordWrap === true;
+    const cfgWrapLines = Math.max(0, Math.min(100, Math.floor(config.wrapLines || 0)));
+    this.configWordWrap = cfgWrap;
+    this.configWrapLines = cfgWrapLines;
+    this.savedTextWordWrap = cfgWrap;
+    this.savedTextWrapLines = cfgWrapLines;
     // Binary rows are fixed hex slices: wrap/horizontal-text concepts do not
     // apply, and the webview keys its whole layout off wordWrap being false.
-    if (binary) this.wordWrap = false;
-    this.wrapLines = Math.max(0, Math.min(100, Math.floor(config.wrapLines || 0)));
-    this.configWordWrap = this.wordWrap;
-    this.configWrapLines = this.wrapLines;
+    this.wordWrap = binary ? false : cfgWrap;
+    this.wrapLines = binary ? 0 : cfgWrapLines;
     this.language = detectLanguage(path.basename(uri.fsPath));
     this.tabSize = readEditorTabSize();
     this.S = loadStrings(vscode.env.language);
@@ -621,10 +676,25 @@ export class BigFileViewerPanel {
     });
     this.panel = vscode.window.createWebviewPanel(
       'viewbigfile.viewer',
-      this.binaryMode ? this.S.binaryTitle(path.basename(uri.fsPath)) : path.basename(uri.fsPath),
+      this.panelTitle(),
       viewColumn ?? vscode.ViewColumn.Active,
       { enableScripts: true, retainContextWhenHidden: true },
     );
+    this.attachHost();
+    this.buildHtml();
+    if (!this.openFile()) {
+      this.panel.dispose(); // triggers disposeInternal
+    }
+  }
+
+  private panelTitle(): string {
+    return this.binaryMode
+      ? this.S.binaryTitle(path.basename(this.uri.fsPath))
+      : path.basename(this.uri.fsPath);
+  }
+
+  /** (Re)attach host-side listeners; paired with teardownHost() on mode switch. */
+  private attachHost(): void {
     this.disposables.push(
       this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m)),
       this.panel.onDidChangeViewState((e) => {
@@ -635,10 +705,29 @@ export class BigFileViewerPanel {
       }),
       this.panel.onDidDispose(() => this.disposeInternal()),
     );
-    this.buildHtml();
-    if (!this.openFile()) {
-      this.panel.dispose(); // triggers disposeInternal
+  }
+
+  private teardownHost(): void {
+    for (const d of this.disposables.splice(0)) {
+      try {
+        d.dispose();
+      } catch {
+        /* already disposed */
+      }
     }
+  }
+
+  private resetReadyForNewWebview(): void {
+    try {
+      this.resolveReady?.();
+    } catch {
+      /* ignore */
+    }
+    this.webviewReady = false;
+    this.firstDataSent = false;
+    this.readyPromise = new Promise<void>((resolve) => {
+      this.resolveReady = resolve;
+    });
   }
 
   // ---- lifecycle ----
@@ -675,7 +764,7 @@ export class BigFileViewerPanel {
     } catch {
       /* fd may already be gone after a rewrite */
     }
-    for (const d of this.disposables.splice(0)) d.dispose();
+    this.teardownHost();
     if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
       const state = (
         this as unknown as {
@@ -696,37 +785,73 @@ export class BigFileViewerPanel {
     this.resolveReady(); // never leave the test bridge hanging
   }
 
+  private prepareModeResources(binary: boolean): PreparedModeResources {
+    const st = fs.statSync(this.uri.fsPath);
+    if (!st.isFile()) throw new Error('not a regular file');
+    const reader = new ChunkReader(this.uri.fsPath);
+    try {
+      const headSample = this.readHeadSampleFrom(st.size);
+      const settingInitialized = this.settingInitialized;
+      const encodingSetting = settingInitialized
+        ? this.encodingSetting
+        : parseEncodingSetting(this.config.encoding);
+      const configEncoding = settingInitialized ? this.configEncoding : encodingSetting;
+      const encoding = encodingSetting === 'auto'
+        ? resolveAutoEncoding(headSample)
+        : encodingSetting;
+      let indexer: LineIndexer | undefined;
+      if (!binary) {
+        indexer = new LineIndexer(reader, encoding, {
+          bomLength: bomLengthFor(headSample, encoding),
+        });
+      }
+      return {
+        reader,
+        indexer,
+        encoding,
+        headSample,
+        openedSize: st.size,
+        openedMtimeMs: st.mtimeMs,
+        encodingSetting,
+        configEncoding,
+        settingInitialized: true,
+      };
+    } catch (e) {
+      try {
+        reader.close();
+      } catch {
+        /* ignore */
+      }
+      throw e;
+    }
+  }
+
+  private startIndexer(idx: LineIndexer): void {
+    idx.startScan((p: ScanProgress) => this.onScanProgress(p, idx));
+  }
+
   private openFile(): boolean {
     try {
       // Replace any previous reader: a leaked fd locks rename-over-target on Windows.
       this.indexer?.cancel();
-      try { this.reader.close(); } catch { /* first open: not constructed yet */ }
-      const st = fs.statSync(this.uri.fsPath);
-      if (!st.isFile()) throw new Error('not a regular file');
-      this.openedSize = st.size;
-      this.openedMtimeMs = st.mtimeMs;
-      this.reader = new ChunkReader(this.uri.fsPath);
-      this.headSample = this.readHeadSample();
-      // The config value seeds the first open only: a dropdown choice (or an
-      // 'auto' re-resolution) must survive saves and reopen cycles.
-      if (!this.settingInitialized) {
-        this.encodingSetting = parseEncodingSetting(this.config.encoding);
-        this.configEncoding = this.encodingSetting;
-        this.settingInitialized = true;
+      const oldReader = this.reader;
+      const prep = this.prepareModeResources(this.binaryMode);
+      try {
+        oldReader?.close();
+      } catch {
+        /* first open: not constructed yet */
       }
-      this.encoding = this.encodingSetting === 'auto'
-        ? resolveAutoEncoding(this.headSample)
-        : this.encodingSetting;
-      if (this.binaryMode) {
-        // Binary rows are byte-addressed (row = offset / bytesPerRow) — no
-        // line index, no scan; rows are served directly from the reader.
-        return true;
-      }
-      this.indexer = new LineIndexer(this.reader, this.encoding, {
-        bomLength: bomLengthFor(this.headSample, this.encoding),
-      });
-      const idx = this.indexer;
-      idx.startScan((p: ScanProgress) => this.onScanProgress(p, idx));
+      this.indexer = undefined as unknown as LineIndexer;
+      this.reader = prep.reader;
+      this.indexer = prep.indexer as LineIndexer;
+      this.encoding = prep.encoding;
+      this.headSample = prep.headSample;
+      this.openedSize = prep.openedSize;
+      this.openedMtimeMs = prep.openedMtimeMs;
+      this.encodingSetting = prep.encodingSetting;
+      this.configEncoding = prep.configEncoding;
+      this.settingInitialized = prep.settingInitialized;
+      if (prep.indexer) this.startIndexer(prep.indexer);
       return true;
     } catch (e) {
       void vscode.window.showErrorMessage(this.S.openFailed(String(e)));
@@ -735,10 +860,10 @@ export class BigFileViewerPanel {
   }
 
   /** First 64 KB: BOM detection, UTF-16 parity, UTF-8 validation sample. */
-  private readHeadSample(): Buffer {
+  private readHeadSampleFrom(size: number): Buffer {
     const fd = fs.openSync(this.uri.fsPath, 'r');
     try {
-      const len = Math.min(64 * 1024, Math.max(0, this.openedSize));
+      const len = Math.min(64 * 1024, Math.max(0, size));
       const b = Buffer.alloc(len);
       const n = len > 0 ? fs.readSync(fd, b, 0, len, 0) : 0;
       return b.subarray(0, n);
@@ -762,7 +887,7 @@ export class BigFileViewerPanel {
     });
   }
 
-  private buildHtml(): void {
+  private buildHtmlDocument(): string {
     const nonce = crypto.randomUUID();
     let bundle = '';
     try {
@@ -772,7 +897,7 @@ export class BigFileViewerPanel {
       // test bridge keep working; packaged vsix always ships the bundle
     }
     const csp = `default-src 'none'; style-src ${this.panel.webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';`;
-    this.html = `<!DOCTYPE html>
+    return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -788,6 +913,10 @@ export class BigFileViewerPanel {
 <script nonce="${nonce}">${bundle}</script>
 </body>
 </html>`;
+  }
+
+  private buildHtml(): void {
+    this.html = this.buildHtmlDocument();
     this.panel.webview.html = this.html;
   }
 
@@ -898,6 +1027,24 @@ export class BigFileViewerPanel {
         this.gotoBinaryOffset(m.offset);
         break;
       case 'reqLinesAtOffset':
+        if (
+          m.initialLocate === true &&
+          !this.binaryMode &&
+          this.indexer &&
+          !this.indexer.scanDone &&
+          !this.indexer.isOffsetScanned(m.offset)
+        ) {
+          const line = this.indexer.estimateLineAtOffset(m.offset);
+          this.post({
+            type: 'initialEstimate',
+            offset: m.offset,
+            line,
+            totalLines: this.indexer.totalLines,
+          });
+          this.firstDataSent = true;
+          this.checkReady();
+          break;
+        }
         void this.serveLinesAtOffset(m.offset, m.count)
           .then((msg) => {
             this.post(msg);
@@ -905,6 +1052,9 @@ export class BigFileViewerPanel {
             this.checkReady();
           })
           .catch(() => undefined);
+        break;
+      case 'lineOffsetRequest':
+        void this.serveLineOffset(m.line);
         break;
       case 'search': {
         // Binary mode adds an explicit hexMode flag (BinarySearchExtras on the
@@ -935,7 +1085,12 @@ export class BigFileViewerPanel {
         void this.handleSave();
         break;
       case 'toggleMode':
-        void this.handleToggleModeRequest(m.target, m.topByteOffset, m.dirty === true);
+        void this.handleToggleModeRequest(
+          m.target,
+          m.topByteOffset,
+          m.topLine,
+          m.topLineInnerOffset,
+        );
         break;
       case 'copyText':
         // webview clipboard access is unreliable — always via the host
@@ -1047,6 +1202,23 @@ export class BigFileViewerPanel {
   private async serveLinesAtOffset(offset: number, count: number): Promise<LinesMsg> {
     const res = await this.indexer.getLinesAtOffset(offset, count, this.maxChars());
     return this.toLinesMsg(res);
+  }
+
+  /** Resolve a text line's start offset for the webview's pre-switch lookup. */
+  private async serveLineOffset(line: number): Promise<void> {
+    if (!this.indexer) {
+      this.post({ type: 'lineOffset', line, offset: 0 });
+      return;
+    }
+    let raw: number | undefined;
+    try {
+      raw = await this.indexer.lineOffsetAt(line);
+    } catch {
+      raw = this.indexer.offsetOfLine(line);
+    }
+    const valid = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+    const maxOff = Math.max(0, (this.reader?.size ?? 0) - 1);
+    this.post({ type: 'lineOffset', line, offset: Math.min(valid, maxOff) });
   }
 
   private toLinesMsg(res: LinesResult): LinesMsg {
@@ -1978,8 +2150,8 @@ export class BigFileViewerPanel {
 
   // ---- mode switch (T12a) ----
 
-  /** Command/toolbar entry: the webview reports top byte offset + dirty via
-   * `toggleMode` (the host does not track scroll position). */
+  /** Command/toolbar entry: the webview reports its viewport via `toggleMode`;
+   * the host recomputes the landing byte offset from the top line. */
   requestModeSwitch(target?: 'text' | 'binary'): void {
     if (this.disposed || !this.webviewReady) return;
     const want = target ?? (this.binaryMode ? 'text' : 'binary');
@@ -1987,52 +2159,285 @@ export class BigFileViewerPanel {
     this.post({ type: 'requestModeSwitch', target: want });
   }
 
+  private captureModeState(): ModeSnapshot {
+    return {
+      binaryMode: this.binaryMode,
+      reader: this.reader,
+      indexer: this.indexer as LineIndexer | undefined,
+      encoding: this.encoding,
+      encodingSetting: this.encodingSetting,
+      configEncoding: this.configEncoding,
+      settingInitialized: this.settingInitialized,
+      headSample: this.headSample,
+      openedSize: this.openedSize,
+      openedMtimeMs: this.openedMtimeMs,
+      wordWrap: this.wordWrap,
+      wrapLines: this.wrapLines,
+      initialByteOffset: this.initialByteOffset,
+      hits: this.hits,
+      hitsTruncated: this.hitsTruncated,
+      lastSearch: this.lastSearch,
+      searchGen: this.searchGen,
+      replaceBusy: this.replaceBusy,
+      editEnabled: this.editEnabled,
+      hexSelection: this.hexSelection,
+      html: this.html,
+      title: this.panel.title,
+    };
+  }
+
+  private restoreModeState(s: ModeSnapshot): void {
+    this.binaryMode = s.binaryMode;
+    this.reader = s.reader as ChunkReader;
+    this.indexer = s.indexer as LineIndexer;
+    this.encoding = s.encoding;
+    this.encodingSetting = s.encodingSetting;
+    this.configEncoding = s.configEncoding;
+    this.settingInitialized = s.settingInitialized;
+    this.headSample = s.headSample;
+    this.openedSize = s.openedSize;
+    this.openedMtimeMs = s.openedMtimeMs;
+    this.wordWrap = s.wordWrap;
+    this.wrapLines = s.wrapLines;
+    this.initialByteOffset = s.initialByteOffset;
+    this.hits = s.hits;
+    this.hitsTruncated = s.hitsTruncated;
+    this.lastSearch = s.lastSearch;
+    this.searchGen = s.searchGen;
+    this.replaceBusy = s.replaceBusy;
+    this.editEnabled = s.editEnabled;
+    this.hexSelection = s.hexSelection;
+    this.html = s.html;
+    if (!this.disposed) this.panel.title = s.title;
+    void vscode.commands.executeCommand('setContext', 'viewbigfileEditable', s.editEnabled);
+  }
+
+  /** Reset every mode-dependent state bucket, then install the freshly
+   * prepared resources for the target mode. */
+  private applyPreparedMode(targetBinary: boolean, prep: PreparedModeResources, offset: number): void {
+    this.searchGen++;
+    this.hits = [];
+    this.hitsTruncated = false;
+    this.lastSearch = undefined;
+    this.replaceBusy = false;
+    this.session.clear();
+    this.overlay.clear();
+    this.linePatchOffset.clear();
+    this.replacedOffsets.clear();
+    this.replaceLineDelta.clear();
+    this.hexEdits.clear();
+    this.hexSelection = undefined;
+    this.editChain = Promise.resolve();
+    this.editEnabled = false;
+    void vscode.commands.executeCommand('setContext', 'viewbigfileEditable', false);
+    this.binaryMode = targetBinary;
+    this.reader = prep.reader;
+    this.indexer = prep.indexer as LineIndexer;
+    this.encoding = prep.encoding;
+    this.encodingSetting = prep.encodingSetting;
+    this.configEncoding = prep.configEncoding;
+    this.settingInitialized = prep.settingInitialized;
+    this.headSample = prep.headSample;
+    this.openedSize = prep.openedSize;
+    this.openedMtimeMs = prep.openedMtimeMs;
+    this.wordWrap = targetBinary ? false : this.savedTextWordWrap;
+    this.wrapLines = targetBinary ? 0 : this.savedTextWrapLines;
+    this.initialByteOffset = Math.max(0, Math.floor(offset));
+  }
+
+  private reportModeSwitchFailure(e: unknown): void {
+    const text = this.S.modeSwitchOpenFailed(String(e));
+    this.post({ type: 'toast', text, kind: 'error' });
+    void vscode.window.showErrorMessage(text);
+  }
+
   private async handleToggleModeRequest(
     target: unknown,
     topByteOffset: unknown,
-    webviewDirty: boolean,
+    topLine: unknown,
+    topLineInnerOffset: unknown,
   ): Promise<void> {
     if (target !== 'text' && target !== 'binary') return; // fail-closed
     const offset = typeof topByteOffset === 'number' && Number.isFinite(topByteOffset) ? topByteOffset : 0;
-    await this.switchMode(target, offset, webviewDirty);
+    await this.switchMode(target, offset, topLine, topLineInnerOffset);
   }
 
-  /** Confirm (when dirty), dispose this panel, and open the other mode in the
-   * same view column at the viewport's byte offset. */
-  private async switchMode(target: 'text' | 'binary', topByteOffset: number, webviewDirty: boolean): Promise<void> {
+  /**
+   * Switch mode inside the SAME WebviewPanel: confirm/save, prepare the new
+   * mode's resources, swap state + listeners + HTML (new nonce, webview
+   * re-inits carrying the converted initial offset), title, then release the
+   * old mode's reader/indexer. Any failure before the new webview is live
+   * leaves the old mode untouched; a failure mid-commit rolls back to the old
+   * mode resources (never half-initialized).
+   */
+  private async switchMode(
+    target: 'text' | 'binary',
+    topByteOffset: number,
+    topLine?: unknown,
+    topLineInnerOffset?: unknown,
+  ): Promise<void> {
     if (this.disposed) return;
     const targetBinary = target === 'binary';
     if (targetBinary === this.binaryMode) return;
-    // Inline edits travel asynchronously: wait for the last one before judging
-    // dirty state or running the save path.
-    await this.editChain;
-    if (this.disposed) return;
-    const hostDirty = this.binaryMode ? this.binaryDirty() : this.session.dirty;
-    if (hostDirty || webviewDirty) {
-      const choice = await this.confirmModeSwitchDirty();
-      if (this.disposed || choice === 'cancel') return;
-      if (choice === 'save') {
-        const res = await this.handleSave(); // routes binary to handleBinarySave
-        if (!res.ok || this.disposed) return;
-      } else {
-        this.clearPendingEdits();
+    if (this.modeSwitchBusy) return;
+    this.modeSwitchBusy = true;
+    try {
+      // Inline edits travel asynchronously: wait for the last one before
+      // judging dirty state or running the save path.
+      await this.editChain;
+      if (this.disposed) return;
+      const inner =
+        typeof topLineInnerOffset === 'number' &&
+        Number.isFinite(topLineInnerOffset) &&
+        topLineInnerOffset > 0
+          ? Math.floor(topLineInnerOffset)
+          : 0;
+      const topLineNum =
+        typeof topLine === 'number' && Number.isFinite(topLine) && topLine >= 0
+          ? Math.floor(topLine)
+          : undefined;
+      // Resolve the text line start BEFORE saving: after a rewrite the old
+      // index is gone, and the line's old start + prefix patch deltas maps
+      // into post-save byte coordinates without waiting for the new scan.
+      let lineStart: number | undefined;
+      if (!this.binaryMode && topLineNum !== undefined && this.indexer) {
+        try {
+          lineStart = await this.indexer.lineOffsetAt(topLineNum);
+        } catch {
+          lineStart = undefined;
+        }
+        if (lineStart === undefined || !Number.isFinite(lineStart)) {
+          lineStart = this.indexer.offsetOfLine(topLineNum);
+        }
       }
+      if (this.disposed) return;
+      const hostDirty = this.binaryMode ? this.binaryDirty() : this.session.dirty;
+      let saved = false;
+      let savedPrefixDelta = 0;
+      if (hostDirty) {
+        const choice = await this.confirmModeSwitchDirty();
+        if (this.disposed || choice === 'cancel') return;
+        if (choice === 'save') {
+          const preSavePatches = this.binaryMode ? [] : [...this.session.patches];
+          const res = await this.handleSave();
+          if (!res.ok || this.disposed) return;
+          saved = true;
+          if (lineStart !== undefined && Number.isFinite(lineStart)) {
+            for (const p of preSavePatches) {
+              if (p.offset < lineStart) savedPrefixDelta += p.insert.length - p.deleteLength;
+            }
+          }
+        } else {
+          this.clearPendingEdits();
+        }
+      }
+      if (this.disposed) return;
+      const baseOffset =
+        Number.isFinite(topByteOffset) && topByteOffset > 0 ? Math.floor(topByteOffset) : 0;
+      let nextOffset = baseOffset;
+      if (targetBinary) {
+        if (lineStart !== undefined && Number.isFinite(lineStart)) {
+          let start = Math.max(0, Math.floor(lineStart));
+          if (saved) start += savedPrefixDelta;
+          nextOffset = start + inner;
+        }
+      }
+      const sizeNow = this.reader?.size ?? 0;
+      const maxOff = Math.max(0, sizeNow - 1);
+      nextOffset = Math.max(0, Math.min(Math.floor(nextOffset), maxOff));
+      this.runModeSwitch(targetBinary, nextOffset);
+    } finally {
+      this.modeSwitchBusy = false;
     }
-    if (this.disposed) return;
-    const offset = Number.isFinite(topByteOffset) && topByteOffset > 0 ? Math.floor(topByteOffset) : 0;
-    const column = this.panel.viewColumn;
-    const next = createOrShow(this.uri, this.context, this.config, targetBinary, offset, column);
-    if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
-      (this as unknown as { __nextPanelForTest?: BigFileViewerPanel }).__nextPanelForTest = next;
-    }
-    if (next !== this && !next.disposed) next.reveal();
   }
 
-  /** Modal three-way dirty confirmation; dismissal or any unknown answer is cancel. */
+  private runModeSwitch(targetBinary: boolean, offset: number): void {
+    if (this.disposed) return;
+    const oldState = this.captureModeState();
+    let prep: PreparedModeResources;
+    try {
+      prep = this.prepareModeResources(targetBinary);
+    } catch (e) {
+      this.reportModeSwitchFailure(e);
+      return;
+    }
+    let nextHtml: string;
+    try {
+      nextHtml = this.buildHtmlDocument();
+    } catch (e) {
+      try {
+        prep.reader.close();
+      } catch {
+        /* ignore */
+      }
+      this.reportModeSwitchFailure(e);
+      return;
+    }
+    try {
+      this.teardownHost();
+      this.applyPreparedMode(targetBinary, prep, offset);
+      this.resetReadyForNewWebview();
+      this.attachHost();
+      this.html = nextHtml;
+      this.panel.title = this.panelTitle();
+      this.panel.webview.html = nextHtml;
+      if (!targetBinary && prep.indexer) this.startIndexer(prep.indexer);
+      this.panel.reveal();
+    } catch (e) {
+      // Roll the same panel back to the old mode: restore its resources and
+      // re-init it at the converted offset; the panel stays usable.
+      try {
+        if (!targetBinary) prep.indexer?.cancel();
+      } catch {
+        /* ignore */
+      }
+      try {
+        prep.reader.close();
+      } catch {
+        /* ignore */
+      }
+      try {
+        this.teardownHost();
+      } catch {
+        /* ignore */
+      }
+      this.restoreModeState(oldState);
+      this.initialByteOffset = offset;
+      try {
+        this.resetReadyForNewWebview();
+        this.attachHost();
+        this.panel.title = oldState.title;
+        this.panel.webview.html = oldState.html;
+      } catch {
+        /* panel may be disposing; nothing more to recover */
+      }
+      this.reportModeSwitchFailure(e);
+      return;
+    }
+    // New mode is live: release the old mode's resources.
+    try {
+      oldState.indexer?.cancel();
+    } catch {
+      /* ignore */
+    }
+    try {
+      oldState.reader?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** Modal three-way dirty confirmation; dismissal or any unknown answer is
+   * cancel. Cancel is the close affordance so Enter/ESC lands there. */
   private async confirmModeSwitchDirty(): Promise<'save' | 'discard' | 'cancel'> {
     const title = this.S.modeSwitchDirtyTitle;
     const detail = this.S.modeSwitchDirtyDetail;
-    const options = [this.S.modeSwitchSave, this.S.modeSwitchDiscard, this.S.cancel];
+    const items: vscode.MessageItem[] = [
+      { title: this.S.modeSwitchSave },
+      { title: this.S.modeSwitchDiscard },
+      { title: this.S.cancel, isCloseAffordance: true },
+    ];
+    const options = items.map((i) => i.title);
     let pick: string | undefined;
     let handled = false;
     if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
@@ -2042,16 +2447,22 @@ export class BigFileViewerPanel {
             title: string,
             detail: string,
             options: string[],
+            items?: readonly { title: string; isCloseAffordance?: boolean }[],
           ) => string | undefined | Promise<string | undefined>;
         }
       ).__modeSwitchPromptForTest;
       if (hook) {
-        pick = await hook(title, detail, options.slice());
+        pick = await hook(title, detail, options.slice(), items.map((i) => ({ ...i })));
         handled = true;
       }
     }
     if (!handled) {
-      pick = await vscode.window.showWarningMessage(title, { modal: true, detail }, ...options);
+      const picked = await vscode.window.showWarningMessage(
+        title,
+        { modal: true, detail },
+        ...items,
+      );
+      pick = typeof picked === 'string' ? picked : picked?.title;
     }
     if (pick === this.S.modeSwitchSave) return 'save';
     if (pick === this.S.modeSwitchDiscard) return 'discard';
@@ -2063,6 +2474,9 @@ export class BigFileViewerPanel {
     if (this.binaryMode) {
       this.hexEdits.clear();
       this.hexSelection = undefined;
+      this.searchGen++;
+      this.hits = [];
+      this.hitsTruncated = false;
       return;
     }
     this.session.clear();
@@ -2144,11 +2558,13 @@ export class BigFileViewerPanel {
     const nextWrapLines = Math.max(0, Math.min(100, Math.floor(cfg.wrapLines || 0)));
     if (nextWrap !== this.configWordWrap) {
       this.configWordWrap = nextWrap;
+      this.savedTextWordWrap = nextWrap;
       if (!this.binaryMode) this.wordWrap = nextWrap; // binary rows never wrap
     }
     if (nextWrapLines !== this.configWrapLines) {
       this.configWrapLines = nextWrapLines;
-      this.wrapLines = nextWrapLines;
+      this.savedTextWrapLines = nextWrapLines;
+      if (!this.binaryMode) this.wrapLines = nextWrapLines;
     }
     // Binary column count (8|16|32): changing it re-grids every row, so it
     // rides the config message and the webview resets its row cache.
@@ -2195,6 +2611,7 @@ export class BigFileViewerPanel {
   setWordWrap(enabled: boolean): void {
     if (this.binaryMode) return; // binary rows never wrap (button is hidden)
     this.wordWrap = enabled;
+    this.savedTextWordWrap = enabled;
     this.post({
       type: 'config',
       maxLineDisplayChars: Math.max(16, Math.floor(this.config.maxLineDisplayChars)),
@@ -2494,7 +2911,12 @@ if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
   BigFileViewerPanel.prototype.setModeSwitchPromptForTest = function (
     this: BigFileViewerPanel,
     fn:
-      | ((title: string, detail: string, options: string[]) => string | undefined | Promise<string | undefined>)
+      | ((
+          title: string,
+          detail: string,
+          options: string[],
+          items?: readonly { title: string; isCloseAffordance?: boolean }[],
+        ) => string | undefined | Promise<string | undefined>)
       | undefined,
   ): void {
     (

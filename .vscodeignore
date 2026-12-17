@@ -1,4 +1,5 @@
 .vscode/**
+.vscode-test
 .vscode-test/**
 src/**
 node_modules/**
@@ -9,6 +10,7 @@ tsconfig.json
 tsconfig.test.json
 tmp/**
 task/**
+.zcode/**
 **/*.map
 **/*.ts
 *.vsix

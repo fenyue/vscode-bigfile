@@ -93,7 +93,7 @@ export interface InitMsg {
   /** User zoom in px; 0 = follow the theme's editor font size. */
   fontSize: number;
   strings: WebviewStrings;
-  /** Viewport byte offset to restore after a mode-switch replacement. */
+  /** Viewport byte offset to restore in the same-tab mode switch/reload init. */
   initialByteOffset?: number;
 }
 export interface LinesMsg {
@@ -186,8 +186,19 @@ export interface ConfigMsg {
   language: string;
   wordWrap: boolean;
   wrapLines: number;
-  /** Viewport byte offset to restore (mode-switch replacement; init also carries it). */
-  initialByteOffset?: number;
+}
+export interface LineOffsetMsg {
+  type: 'lineOffset';
+  line: number;
+  /** Original/estimated byte offset of the line start for same-tab switches. */
+  offset: number;
+}
+export interface InitialEstimateMsg {
+  type: 'initialEstimate';
+  offset: number;
+  /** Estimated line containing `offset` while the background scan is running. */
+  line: number;
+  totalLines: number;
 }
 export interface ToastMsg {
   type: 'toast';
@@ -210,6 +221,8 @@ export type HostToWebviewMsg =
   | ReloadMsg
   | ConfigMsg
   | ToastMsg
+  | LineOffsetMsg
+  | InitialEstimateMsg
   | { type: 'openSearch' }
   | { type: 'openGoto' }
   | { type: 'doSearchNext' }
@@ -237,6 +250,14 @@ export interface ReqLinesAtOffsetMsg {
   type: 'reqLinesAtOffset';
   offset: number;
   count: number;
+  /** True only for mode-switch initial locate/correction requests: lets the
+   * host answer with an estimate instead of awaiting the whole scan. */
+  initialLocate?: boolean;
+}
+export interface LineOffsetRequestMsg {
+  type: 'lineOffsetRequest';
+  /** 0-based text line whose start offset the webview needs before switching. */
+  line: number;
 }
 export interface SearchMsg {
   type: 'search';
@@ -275,18 +296,26 @@ export interface SetFontSizeMsg {
 }
 
 /** T12a: toolbar button / host mode-switch request reports the current mode
- * target, the top visible row's start byte offset, and the webview dirty flag. */
+ * target, the top visible row's start byte offset, and the webview dirty flag.
+ * The host re-resolves the offset from `topLine` + `topLineInnerOffset` after
+ * saving so variable-length edits do not make it drift. */
 export interface ToggleModeMsg {
   type: 'toggleMode';
   target: 'text' | 'binary';
   topByteOffset: number;
+  /** Informational only: the host judges true dirty state after editChain. */
   dirty: boolean;
+  /** First visible line (text) or hex row (binary). */
+  topLine?: number;
+  /** Byte offset inside the top line (wrapped intra-line viewport position). */
+  topLineInnerOffset?: number;
 }
 
 export type WebviewToHostMsg =
   | { type: 'ready' }
   | ReqLinesMsg
   | ReqLinesAtOffsetMsg
+  | LineOffsetRequestMsg
   | SearchMsg
   | SearchNavMsg
   | { type: 'editToggle' }

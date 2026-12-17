@@ -26,17 +26,23 @@ and data dumps.
   changes) and paste at the selection. Saving patches the bytes in place and
   goes through the same backup prompt as the text view.
 - **Mode switch button (text ⇄ hex)** — the toolbar button before **Search**
-  switches the same tab between the text and hex views (label **Hex** in text
-  mode, **Text** in binary mode), as do the commands `viewbigfile.toggleMode`,
-  `viewbigfile.switchToText` and `viewbigfile.switchToBinary`. The other view
-  opens in the same editor column and keeps your place by byte offset: text
-  line start → hex row `floor(offset / bytesPerRow)` and hex row start → the
-  text line containing that offset (located with a binary search; corrected
-  once after the background index finishes if you have not scrolled). If
-  there are unsaved edits, a confirmation offers **Save and Switch**,
-  **Discard Changes and Switch** or **Cancel**; a failed save or Cancel keeps
-  the current panel and its edits. Panel titles follow the mode
-  (`HEX — file.log` / `file.log`).
+  switches the current tab between the text and hex views in place (label
+  **Hex view** in text mode, **Text view** in binary mode), as do the
+  commands `viewbigfile.toggleMode`, `viewbigfile.switchToText` and
+  `viewbigfile.switchToBinary`. The same viewer panel and tab position stay
+  open; its resources, listeners, webview and title (`HEX — file.log` /
+  `file.log`) are rebuilt for the new mode. Your place is kept by byte
+  offset: text line start → hex row `floor(offset / bytesPerRow)` and hex row
+  start → the text line containing that offset (binary search once the lines
+  arrive). While the background line index is still scanning and the target
+  offset lies beyond the scanned prefix, the text view first jumps to a
+  sample-based estimated line and shows `indexing — position is estimated`,
+  then corrects once after the scan finishes unless you have scrolled in the
+  meantime; offsets already inside the scanned prefix land exactly with no
+  correction. If there are unsaved edits, a confirmation offers **Save and
+  Switch**, **Discard Changes and Switch** or **Cancel**; a failed save or
+  Cancel keeps the current mode and its edits, and any failure during the
+  switch rolls back to the old mode.
 - **Search & replace (text view)** — whole-file streaming search with
   progress, plus single/all replace from the Find dialog; replace-all re-scans
   in rounds and never touches lines you edited by hand.

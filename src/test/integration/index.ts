@@ -11,6 +11,7 @@ import * as os from 'os';
 import assert from 'assert';
 import { BigFileViewerPanel } from '../../viewerPanel.js';
 import type { TextProbeRequest, TextProbeSnapshot, TextProbeRow } from '../../viewerPanel.js';
+import { lineToScroll } from '../../webview/scrollMath.js';
 
 interface PanelBridge {
   getReady(): Promise<void>;
@@ -94,7 +95,12 @@ interface PanelBridge {
   readonly disposed: boolean;
   setModeSwitchPromptForTest(
     fn:
-      | ((title: string, detail: string, options: string[]) => string | undefined | Promise<string | undefined>)
+      | ((
+          title: string,
+          detail: string,
+          options: string[],
+          items?: readonly { title: string; isCloseAffordance?: boolean }[],
+        ) => string | undefined | Promise<string | undefined>)
       | undefined,
   ): void;
   nextPanelForTest(): PanelBridge | undefined;
@@ -1560,6 +1566,7 @@ export async function run(): Promise<void> {
 
   await runT11aTextChecks();
   await runModeSwitchChecks();
+  await runModeSwitchFixChecks();
 
   console.log(`INTEGRATION PASS: viewbigfile @${vscode.env.language}`);
 }
@@ -2301,33 +2308,6 @@ async function waitUntil(
   assert.fail(`timed out waiting for ${what}`);
 }
 
-async function waitNextModePanel(oldPanel: PanelBridge, timeoutMs = 6000): Promise<PanelBridge> {
-  let error: unknown;
-  await waitUntil(() => {
-    try {
-      return oldPanel.nextPanelForTest() !== undefined;
-    } catch (e) {
-      error = e;
-      return false;
-    }
-  }, `mode-switch replacement panel${error ? ` (${String(error)})` : ''}`, timeoutMs);
-  const next = oldPanel.nextPanelForTest();
-  assert.ok(next, 'mode switch must expose its replacement panel through the guarded test hook');
-  return next;
-}
-
-async function waitPanelReleased(
-  oldPanel: PanelBridge,
-  label: string,
-): Promise<{ panels: number; disposed: boolean; readerClosed: boolean; disposables: number; active: boolean }> {
-  let stats = oldPanel.resourceStatsForTest();
-  await waitUntil(() => {
-    stats = oldPanel.resourceStatsForTest();
-    return oldPanel.disposed && stats.readerClosed && stats.disposables === 0 && stats.panels === 1;
-  }, `${label}: old panel resources released`, 4000);
-  return stats;
-}
-
 async function runModeSwitchChecks(): Promise<void> {
   const LINE_BYTES = 64; // 63 content chars + LF: every line starts on a 64-byte boundary
   const lineCount = 5000; // 5000 × 64 = 320 KB > fullWrap budget -> virtual wrap path
@@ -2343,8 +2323,8 @@ async function runModeSwitchChecks(): Promise<void> {
   const probes: BinaryProbeHost[] = [];
   const created: PanelBridge[] = [];
   try {
-    // A. Text -> binary via the toolbar button: same viewColumn, HEX title,
-    //    byte offset preserved within one hex row.
+    // A. Text -> binary via the toolbar button: SAME panel, same viewColumn,
+    //    HEX title, byte offset preserved within one hex row.
     const p0 = await openPanel(fMode);
     created.push(p0);
     p0.reveal();
@@ -2371,20 +2351,27 @@ async function runModeSwitchChecks(): Promise<void> {
     assert.equal(click0.binary, false, 'first click runs in text mode');
     assert.equal(click0.toolbarFirst, true, 'mode toggle button sits before Search in the toolbar');
     assert.match(String(click0.label), /hex|十六进制/i, `text-mode toggle label must offer hex (got "${click0.label}")`);
-    const p1 = await waitNextModePanel(p0);
-    created.push(p1);
-    await p1.getReady();
-    await sleep(160);
-    assert.notEqual(p1, p0, 'mode switch must replace the panel instance');
-    assert.equal(p1.isBinaryMode(), true, 'replacement panel must render binary rows');
-    assert.equal(p1.viewColumnForTest(), column0, 'switch must stay in the same viewColumn');
-    assert.match(p1.panelTitleForTest(), /HEX/, `binary title must carry HEX (got "${p1.panelTitleForTest()}")`);
-    const column1 = p1.viewColumnForTest();
-    await waitPanelReleased(p0, 'text->binary');
-    const bpr = p1.bytesPerRowForTest();
+    assert.match(
+      String(click0.title),
+      /switch to hex|切换到十六进制/i,
+      `text-mode toggle must carry a tooltip title (got "${String(click0.title)}")`,
+    );
+    const initialListeners = rawModePanel(p0).disposables.length;
+    const oldReader0 = rawModePanel(p0).reader;
+    const oldIndexer0 = rawModePanel(p0).indexer;
+    await waitSamePanelMode(p0, true, 'T12a text->binary same panel');
+    assert.equal(p0.disposed, false, 'same panel stays open after switching to binary');
+    assert.equal(p0.isBinaryMode(), true, 'same panel renders binary rows');
+    assert.equal(p0.viewColumnForTest(), column0, 'switch keeps the same viewColumn');
+    assert.equal(p0.resourceStatsForTest().panels, 1, 'registry keeps exactly one panel');
+    assert.match(p0.panelTitleForTest(), /HEX/, `binary title must carry HEX (got "${p0.panelTitleForTest()}")`);
+    assert.equal(rawModePanel(p0).disposables.length, initialListeners, 'host listener count stays constant');
+    assert.equal(oldReader0?.isClosed, true, 'old reader released after teardown');
+    assert.equal((oldIndexer0 as { cancelled?: boolean } | undefined)?.cancelled, true, 'old indexer cancelled');
+    const bpr = p0.bytesPerRowForTest();
     const expectedRowByte = Math.floor(beforeTop / bpr) * bpr;
     const afterBinary = await waitProbe(
-      p1,
+      p0,
       (q) => q.binary && q.topByte === expectedRowByte && q.bodyClass.split(/\s+/).includes('binary'),
       `binary view at byte ${expectedRowByte}`,
       6000,
@@ -2396,22 +2383,24 @@ async function runModeSwitchChecks(): Promise<void> {
     assert.equal(afterBinary.firstLine, Math.floor(beforeTop / bpr), 'binary first row derives from byte offset');
 
     // B. Binary -> text via the same button: restored within one text line.
-    const probe1 = attachBinaryProbe(p1);
+    const probe1 = attachBinaryProbe(p0);
     probes.push(probe1);
     const click1 = await probe1.send('clickModeToggle');
     assert.equal(click1.binary, true, 'second click runs in binary mode');
     assert.match(String(click1.label), /text|文本/i, `binary-mode toggle label must offer text (got "${click1.label}")`);
-    const p2 = await waitNextModePanel(p1);
-    created.push(p2);
-    await p2.getReady();
-    await sleep(200);
-    assert.equal(p2.isBinaryMode(), false, 'replacement panel must render text lines');
-    assert.equal(p2.viewColumnForTest(), column1, 'switch back keeps the same viewColumn');
-    assert.doesNotMatch(p2.panelTitleForTest(), /HEX/, 'text panel title must drop the HEX prefix');
-    await waitPanelReleased(p1, 'binary->text');
+    assert.match(
+      String(click1.title),
+      /switch to text|切换到文本/i,
+      `binary-mode toggle must carry a tooltip title (got "${String(click1.title)}")`,
+    );
+    await waitSamePanelMode(p0, false, 'T12a binary->text same panel');
+    assert.equal(p0.disposed, false, 'same panel stays open after switching back to text');
+    assert.equal(p0.isBinaryMode(), false, 'same panel renders text lines');
+    assert.equal(p0.viewColumnForTest(), column0, 'switch back keeps the same viewColumn');
+    assert.doesNotMatch(p0.panelTitleForTest(), /HEX/, 'text panel title must drop the HEX prefix');
     const afterBinaryTop = afterBinary.topByte;
     const afterText = await waitProbe(
-      p2,
+      p0,
       (q) =>
         !q.binary &&
         q.topByte >= 0 &&
@@ -2425,34 +2414,39 @@ async function runModeSwitchChecks(): Promise<void> {
       `T12a-MEASURE|mode-switch|text-bin-text|beforeText=${beforeTop}|binTop=${afterBinary.topByte}|textTop=${afterText.topByte}|lineBytes=${LINE_BYTES}|bpr=${bpr}`,
     );
 
-    // C. Repeated switches: every old panel releases reader/listeners and the
-    //    singleton map never holds more than one panel for the uri.
-    let prev = p2;
+    // C. Repeated switches in the same panel: listeners stay constant, each
+    //    switch releases its old reader/indexer, registry holds one panel.
     let switches = 2;
     for (let i = 0; i < 4; i++) {
-      const probe = attachBinaryProbe(prev);
+      const prevReader = rawModePanel(p0).reader;
+      const prevIndexer = rawModePanel(p0).indexer;
+      const listenersBefore = rawModePanel(p0).disposables.length;
+      const expectBinary = !p0.isBinaryMode();
+      const probe = attachBinaryProbe(p0);
       probes.push(probe);
       await probe.send('clickModeToggle');
-      const next = await waitNextModePanel(prev);
-      created.push(next);
-      await next.getReady();
-      await sleep(120);
-      const stats = await waitPanelReleased(prev, `repeat switch ${switches + 1}`);
-      assert.equal(stats.panels, 1, `switch ${switches + 1}: exactly one panel registered`);
-      assert.equal(next.isBinaryMode(), !prev.isBinaryMode(), `switch ${switches + 1}: mode flipped`);
-      assert.notEqual(next.viewColumnForTest(), -1, `switch ${switches + 1}: live viewColumn`);
-      prev = next;
+      await waitSamePanelMode(p0, expectBinary, `repeat switch ${switches + 1}`);
+      assert.equal(p0.disposed, false, `switch ${switches + 1}: same panel open`);
+      assert.equal(p0.isBinaryMode(), expectBinary, `switch ${switches + 1}: mode flipped in place`);
+      assert.equal(p0.resourceStatsForTest().panels, 1, `switch ${switches + 1}: exactly one panel registered`);
+      assert.equal(rawModePanel(p0).disposables.length, listenersBefore, `switch ${switches + 1}: listener count stable`);
+      assert.equal(prevReader?.isClosed, true, `switch ${switches + 1}: previous reader released`);
+      if (prevIndexer) {
+        assert.equal((prevIndexer as { cancelled?: boolean }).cancelled, true, `switch ${switches + 1}: previous indexer cancelled`);
+      }
+      assert.notEqual(p0.viewColumnForTest(), -1, `switch ${switches + 1}: live viewColumn`);
       switches++;
     }
-    await waitProbe(prev, (q) => q.topByte >= 0, 'final panel after repeated mode switches');
-    console.log(`T12a-MEASURE|mode-switch|repeat|switches=${switches}|panels=1|oldReleases=all`);
-    prev.dispose();
+    await waitProbe(p0, (q) => q.topByte >= 0, 'same panel after repeated mode switches');
+    console.log(`T12a-MEASURE|mode-switch|repeat|switches=${switches}|panels=1|oldReleases=teardown`);
+    p0.dispose();
     await waitUntil(() => {
-      const st = prev.resourceStatsForTest();
+      const st = p0.resourceStatsForTest();
       return st.disposed && st.readerClosed && st.disposables === 0 && st.panels === 0;
     }, 'repeat fixture panel released before dirty checks', 4000);
 
-    // D. Dirty binary edit: cancel keeps the panel + edit; discard switches cleanly.
+    // D. Dirty binary edit: cancel keeps the panel + edit; discard switches
+    //    in the same panel cleanly without writing byte edits.
     const bp0 = (await vscode.commands.executeCommand(
       'viewbigfile.openAsBinary',
       vscode.Uri.file(fBinDirty),
@@ -2465,9 +2459,19 @@ async function runModeSwitchChecks(): Promise<void> {
     bp0.enableEditForTest();
     bp0.editByteForTest(4, 0x5a);
     assert.equal(bp0.getState().dirty, true, 'binary edit must mark the session dirty');
-    const promptCalls: { title: string; detail: string; options: string[] }[] = [];
-    bp0.setModeSwitchPromptForTest((title, detail, options) => {
-      promptCalls.push({ title, detail, options: options.slice() });
+    const promptCalls: {
+      title: string;
+      detail: string;
+      options: string[];
+      items: readonly { title: string; isCloseAffordance?: boolean }[] | undefined;
+    }[] = [];
+    bp0.setModeSwitchPromptForTest((title, detail, options, items) => {
+      promptCalls.push({
+        title,
+        detail,
+        options: options.slice(),
+        items: items ? items.map((it) => ({ ...it })) : undefined,
+      });
       return options[2]; // cancel
     });
     const bprobe0 = attachBinaryProbe(bp0);
@@ -2476,25 +2480,22 @@ async function runModeSwitchChecks(): Promise<void> {
     await waitUntil(() => promptCalls.length === 1, 'dirty binary mode-switch prompt (cancel branch)');
     await sleep(260);
     assert.equal(promptCalls[0].options.length, 3, 'dirty prompt must offer save/discard/cancel');
+    assert.equal(promptCalls[0].items?.[2]?.isCloseAffordance, true, 'cancel must be the close affordance');
     assert.equal(bp0.disposed, false, 'choosing cancel must keep the binary panel open');
     assert.equal(bp0.isBinaryMode(), true, 'cancel must not switch mode');
     assert.equal(bp0.nextPanelForTest(), undefined, 'cancel must not create a replacement panel');
     assert.equal(bp0.getState().dirty, true, 'cancel must keep pending binary edits');
     const binaryCancelKept = bp0.disposed === false && bp0.isBinaryMode();
-    bp0.setModeSwitchPromptForTest((title, detail, options) => {
-      promptCalls.push({ title, detail, options: options.slice() });
-      return options[1]; // discard
-    });
+    const binaryListeners = rawModePanel(bp0).disposables.length;
+    const binaryOldReader = rawModePanel(bp0).reader;
+    bp0.setModeSwitchPromptForTest((_title, _detail, options) => options[1]); // discard
     await bprobe0.send('clickModeToggle');
-    await waitUntil(() => promptCalls.length === 2, 'dirty binary mode-switch prompt (discard branch)');
-    const bp1 = await waitNextModePanel(bp0);
-    created.push(bp1);
-    await bp1.getReady();
-    await sleep(160);
-    assert.equal(bp1.isBinaryMode(), false, 'discard-and-switch must land in text mode');
-    assert.equal(bp1.getState().dirty, false, 'replacement panel must start with no dirty residue');
-    assert.equal(bp1.nextPanelForTest(), undefined, 'fresh replacement has not switched again');
-    await waitPanelReleased(bp0, 'dirty binary discard');
+    await waitSamePanelMode(bp0, false, 'dirty binary discard same panel');
+    assert.equal(bp0.isBinaryMode(), false, 'discard-and-switch must land in text mode');
+    assert.equal(bp0.getState().dirty, false, 'same panel must start clean after discard');
+    assert.equal(bp0.nextPanelForTest(), undefined, 'same-panel switch must not set a replacement hook');
+    assert.equal(rawModePanel(bp0).disposables.length, binaryListeners, 'listener count constant after dirty discard');
+    assert.equal(binaryOldReader?.isClosed, true, 'old binary reader released on discard switch');
     assert.equal(
       fs.readFileSync(fBinDirty)[4],
       binDirtyOriginal[4],
@@ -2530,10 +2531,10 @@ async function runModeSwitchChecks(): Promise<void> {
       'cancel must not write the text edit to disk',
     );
     console.log(
-      `T12a-MEASURE|mode-switch|dirty|binaryCancelKept=${binaryCancelKept}|binaryDiscardSwitched=${bp1.isBinaryMode() === false}|textCancelKept=${tp0.disposed === false}`,
+      `T12a-MEASURE|mode-switch|dirty|binaryCancelKept=${binaryCancelKept}|binaryDiscardSwitched=${bp0.isBinaryMode() === false}|textCancelKept=${tp0.disposed === false}`,
     );
     console.log(
-      'mode-switch PASS: button toggles text<->hex in the same viewColumn, preserves byte offset within one row/line, confirms dirty edits, disposes old panels',
+      'mode-switch PASS: button toggles text<->hex in the same tab/panel, preserves byte offset within one row/line, confirms dirty edits, tears down and rebuilds resources in place',
     );
   } finally {
     for (const h of probes) h.dispose();
@@ -2563,6 +2564,1056 @@ async function runModeSwitchChecks(): Promise<void> {
     rm(fTextDirty);
     rm(fBinDirty);
   }
+}
+
+// ---- T12a fix checks: same-tab re-init, offsets, scan estimate, interaction ----
+
+interface RawModePanelInternals {
+  reader?: { isClosed: boolean };
+  indexer?: { cancelled?: boolean; scanDone?: boolean };
+  disposables: { dispose(): void }[];
+}
+
+function rawModePanel(p: PanelBridge): RawModePanelInternals {
+  return p as unknown as RawModePanelInternals;
+}
+
+function fixedLines63(count: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const prefix = `${String(i).padStart(5, '0')}:`;
+    out.push(prefix + 'x'.repeat(63 - prefix.length));
+  }
+  return out;
+}
+
+async function waitSamePanelMode(p: PanelBridge, expectBinary: boolean, label: string, timeoutMs = 8000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let last = '';
+  while (Date.now() < deadline) {
+    let next: PanelBridge | undefined;
+    try {
+      next = p.nextPanelForTest();
+    } catch {
+      next = undefined;
+    }
+    if (next && next !== p) {
+      try {
+        if (!next.disposed) next.dispose();
+      } catch {
+        /* ignore cleanup */
+      }
+      assert.fail(`${label}: mode switch must keep the same panel object (replacement panel created; old disposed=${p.disposed})`);
+    }
+    if (p.disposed) assert.fail(`${label}: mode switch must keep the panel open (old panel disposed)`);
+    try {
+      const q = await p.probeWebviewForTest(120);
+      if (q.binary === expectBinary) return;
+      last = `binary=${q.binary} bodyClass="${q.bodyClass}"`;
+    } catch (e) {
+      last = String(e);
+    }
+    await sleep(40);
+  }
+  assert.fail(`${label}: timed out waiting for same-panel ${expectBinary ? 'binary' : 'text'} mode (${last})`);
+}
+
+async function cleanupModeCheck(
+  files: readonly string[],
+  probes: readonly { dispose(): void }[],
+  panels: readonly PanelBridge[],
+): Promise<void> {
+  for (const h of probes) {
+    try {
+      h.dispose();
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const p of panels) {
+    try {
+      if (!p.disposed) p.dispose();
+    } catch {
+      /* ignore */
+    }
+  }
+  BigFileViewerPanel.disposeAll();
+  await sleep(160);
+  for (const f of [...new Set(files)]) {
+    try {
+      rm(f);
+    } catch (e) {
+      console.log(`mode-switch cleanup warning: ${String(e)}`);
+    }
+  }
+}
+
+async function setGlobalSetting(key: string, value: unknown): Promise<unknown> {
+  const cfg = vscode.workspace.getConfiguration('viewbigfile');
+  const prev = cfg.inspect(key)?.globalValue;
+  await cfg.update(key, value, vscode.ConfigurationTarget.Global);
+  return prev;
+}
+
+async function restoreGlobalSetting(key: string, value: unknown): Promise<void> {
+  await vscode.workspace.getConfiguration('viewbigfile').update(key, value, vscode.ConfigurationTarget.Global);
+}
+
+async function probeUserScroll(panel: PanelBridge, scrollTop: number): Promise<void> {
+  const req = {
+    op: 'setScroll',
+    scrollTop,
+    scrollLeft: 0,
+    render: true,
+    userScroll: true,
+  } as unknown as Parameters<PanelBridge['probeTextForTest']>[0];
+  await panel.probeTextForTest(req);
+}
+
+interface LargeCycleFixture {
+  file: string;
+  targetOffset: number;
+  targetLine: number;
+}
+
+function makeLargeCyclicFixture(cycles = 20): LargeCycleFixture {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'viewbigfile-it-'));
+  const file = path.join(dir, 'mode-switch-large-cyclic.log');
+  // UTF-16LE without a BOM (auto-detected by the zero-byte parity): the
+  // code-unit scanner is slow enough that the mid-file target is still
+  // unscanned while the mode-switched webview loads, and the file holds only
+  // 20,480 lines so nowrap scroll mapping stays in the exact pixel regime.
+  const shortLine = Buffer.from('a\n', 'utf16le');
+  const longLine = Buffer.from('x'.repeat(16383) + '\n', 'utf16le');
+  const cycleBuf = Buffer.alloc(512 * shortLine.length + 512 * longLine.length);
+  let off = 0;
+  for (let i = 0; i < 512; i++) {
+    shortLine.copy(cycleBuf, off);
+    off += shortLine.length;
+  }
+  for (let i = 0; i < 512; i++) {
+    longLine.copy(cycleBuf, off);
+    off += longLine.length;
+  }
+  const fd = fs.openSync(file, 'w');
+  try {
+    for (let c = 0; c < cycles; c++) fs.writeSync(fd, cycleBuf);
+  } finally {
+    fs.closeSync(fd);
+  }
+  // Mid-file target: the switch's fresh index scan has not reached it while
+  // the new webview loads, so the estimated-locate path is exercised before
+  // scanDone (the cyclic layout makes the interpolation differ from exact).
+  const targetCycle = 12;
+  const targetLocalLine = 304; // 304 × 4 = 1216 bytes: divisible by 8/16/32
+  const targetOffset = targetCycle * cycleBuf.length + targetLocalLine * shortLine.length;
+  const targetLine = targetCycle * 1024 + targetLocalLine;
+  return { file, targetOffset, targetLine };
+}
+
+/** Map any byte offset in the cyclic fixture to its containing line + line start. */
+function fixtureLineAtOffset(offset: number): { line: number; lineStart: number } {
+  const SHORT_BYTES = 512 * 4;
+  const LONG_BYTES = 512 * 32768;
+  const CYCLE_BYTES = SHORT_BYTES + LONG_BYTES;
+  const c = Math.floor(Math.max(0, offset) / CYCLE_BYTES);
+  const rem = Math.max(0, offset) - c * CYCLE_BYTES;
+  if (rem < SHORT_BYTES) {
+    const local = Math.floor(rem / 4);
+    return { line: c * 1024 + local, lineStart: c * CYCLE_BYTES + local * 4 };
+  }
+  const local = 512 + Math.min(511, Math.floor((rem - SHORT_BYTES) / 32768));
+  return {
+    line: c * 1024 + local,
+    lineStart: c * CYCLE_BYTES + SHORT_BYTES + (local - 512) * 32768,
+  };
+}
+
+async function runModeSwitchFixChecks(): Promise<void> {
+  const failures: string[] = [];
+  const runCheck = async (name: string, fn: () => Promise<void>): Promise<void> => {
+    try {
+      await fn();
+      console.log(`mode-switch-fix CHECK PASS: ${name}`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      failures.push(`${name}: ${msg}`);
+      console.log(`mode-switch-fix CHECK FAIL: ${name}: ${msg}`);
+    }
+  };
+
+  let largeFixture: LargeCycleFixture | undefined;
+  const ensureLarge = (): LargeCycleFixture => (largeFixture ??= makeLargeCyclicFixture());
+
+  // Saves below must not wait on the default 'ask' backup prompt (headless).
+  const prevSaveBackup = await setGlobalSetting('saveBackup', 'never');
+  try {
+    await runCheck('labels-title-identity-reinit', async () => {
+      const f = makeFile('mode-fix-labels.log', fixedLines63(80).join('\n') + '\n');
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(f);
+        panels.push(p);
+        p.reveal();
+        await waitScanDone(p, 80);
+        await sleep(180);
+        const initHtml = p.webviewHtmlForTest();
+        const initColumn = p.viewColumnForTest();
+        const initialListeners = rawModePanel(p).disposables.length;
+        const oldReader = rawModePanel(p).reader;
+        const oldIndexer = rawModePanel(p).indexer;
+        const probe = attachBinaryProbe(p);
+        probes.push(probe);
+        const click = await probe.send('clickModeToggle');
+        assert.match(String(click.label), /^(Hex view|十六进制视图)$/i, `text-mode label (got "${String(click.label)}")`);
+        assert.match(
+          String(click.title),
+          /^(Switch to hex view|切换到十六进制视图)$/i,
+          `text-mode tooltip title (got "${String(click.title)}")`,
+        );
+        await waitSamePanelMode(p, true, 'labels-title text->binary');
+        assert.equal(p.disposed, false, 'same panel stays open after switch');
+        assert.equal(p.isBinaryMode(), true, 'same panel enters binary mode');
+        assert.equal(p.viewColumnForTest(), initColumn, 'viewColumn unchanged');
+        assert.match(p.panelTitleForTest(), /HEX/, `binary panel title (got "${p.panelTitleForTest()}")`);
+        assert.equal(p.resourceStatsForTest().panels, 1, 'registry holds exactly one panel');
+        assert.notEqual(p.webviewHtmlForTest(), initHtml, 're-init replaces the webview html');
+        const nonceRe = /script-src 'nonce-([0-9a-f-]+)'/;
+        const oldNonce = initHtml.match(nonceRe)?.[1];
+        const newNonce = p.webviewHtmlForTest().match(nonceRe)?.[1];
+        assert.ok(oldNonce && newNonce && oldNonce !== newNonce, 're-init uses a fresh CSP nonce');
+        const raw = rawModePanel(p);
+        assert.notEqual(raw.reader, oldReader, 'switch opens a fresh reader');
+        assert.equal(oldReader?.isClosed, true, 'old reader closed on teardown');
+        assert.ok(oldIndexer && raw.indexer !== oldIndexer, 'old indexer detached on teardown');
+        assert.equal((oldIndexer as { cancelled?: boolean }).cancelled, true, 'old indexer cancelled on teardown');
+        assert.equal(raw.disposables.length, initialListeners, 'host listener count stays constant');
+        const bp = await p.probeWebviewForTest(3000);
+        assert.match(bp.toolbarText, /(Text view|文本视图)/, `binary toolbar label (got "${bp.toolbarText}")`);
+        const click2 = await probe.send('clickModeToggle');
+        assert.match(String(click2.label), /^(Text view|文本视图)$/i, `binary-mode label (got "${String(click2.label)}")`);
+        assert.match(
+          String(click2.title),
+          /^(Switch to text view|切换到文本视图)$/i,
+          `binary-mode tooltip title (got "${String(click2.title)}")`,
+        );
+        await waitSamePanelMode(p, false, 'labels-title binary->text');
+        assert.doesNotMatch(p.panelTitleForTest(), /HEX/, 'text panel title drops HEX');
+        assert.equal(raw.disposables.length, initialListeners, 'listener count constant after switch back');
+        assert.ok(raw.indexer, 'text mode rebuilds the line indexer');
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    await runCheck('text-bin-text-roundtrip-repeat', async () => {
+      const LINE_BYTES = 64;
+      const lineCount = 5000;
+      const f = makeFile('mode-fix-roundtrip.log', fixedLines63(lineCount).join('\n') + '\n');
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(f);
+        panels.push(p);
+        p.reveal();
+        await waitScanDone(p, lineCount);
+        await sleep(180);
+        const column = p.viewColumnForTest();
+        const probe = attachBinaryProbe(p);
+        probes.push(probe);
+        p.gotoLine(1000);
+        const beforeText = await waitProbe(
+          p,
+          (q) => !q.binary && Math.abs(q.firstLine - 1000) <= 1 && q.topByte === q.firstLine * LINE_BYTES,
+          'mode-switch fixture at line 1000',
+          8000,
+        );
+        const beforeTop = beforeText.topByte;
+        assert.ok(beforeTop > 0, `fixture must scroll past byte 0 (got ${beforeTop})`);
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(p, true, 'roundtrip text->binary');
+        assert.equal(p.isBinaryMode(), true);
+        assert.equal(p.viewColumnForTest(), column);
+        assert.match(p.panelTitleForTest(), /HEX/);
+        const bpr = p.bytesPerRowForTest();
+        const expectedRowByte = Math.floor(beforeTop / bpr) * bpr;
+        const afterBinary = await waitProbe(
+          p,
+          (q) => q.binary && q.topByte === expectedRowByte && q.bodyClass.split(/\s+/).includes('binary'),
+          `binary view at byte ${expectedRowByte}`,
+          8000,
+        );
+        assert.ok(afterBinary.topByte <= beforeTop && beforeTop - afterBinary.topByte < bpr);
+        assert.equal(afterBinary.firstLine, Math.floor(beforeTop / bpr));
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(p, false, 'roundtrip binary->text');
+        assert.equal(p.isBinaryMode(), false);
+        const afterText = await waitProbe(
+          p,
+          (q) =>
+            !q.binary &&
+            q.topByte >= 0 &&
+            q.topByte === q.firstLine * LINE_BYTES &&
+            q.topByte <= afterBinary.topByte &&
+            afterBinary.topByte - q.topByte < LINE_BYTES,
+          `text view within one line of byte ${afterBinary.topByte}`,
+          8000,
+        );
+        console.log(
+          `T12a-MEASURE|mode-switch|text-bin-text|beforeText=${beforeTop}|binTop=${afterBinary.topByte}|textTop=${afterText.topByte}|lineBytes=${LINE_BYTES}|bpr=${bpr}`,
+        );
+        // repeated switches in the SAME panel: listener count constant, resources released
+        const identityPanels = p.resourceStatsForTest().panels;
+        const listenersAtStart = rawModePanel(p).disposables.length;
+        let switches = 2;
+        for (let i = 0; i < 4; i++) {
+          const expectBinary = !p.isBinaryMode();
+          const prevReader = rawModePanel(p).reader;
+          const prevIndexer = rawModePanel(p).indexer;
+          const listenersBefore = rawModePanel(p).disposables.length;
+          await probe.send('clickModeToggle');
+          await waitSamePanelMode(p, expectBinary, `repeat switch ${switches + 1}`);
+          assert.equal(p.disposed, false, `switch ${switches + 1}: same panel open`);
+          assert.equal(p.isBinaryMode(), expectBinary, `switch ${switches + 1}: mode flipped in place`);
+          assert.equal(p.resourceStatsForTest().panels, identityPanels, `switch ${switches + 1}: panel registry count`);
+          assert.equal(rawModePanel(p).disposables.length, listenersBefore, `switch ${switches + 1}: listener count stable`);
+          assert.equal(rawModePanel(p).disposables.length, listenersAtStart, `switch ${switches + 1}: listeners equal initial`);
+          assert.equal(prevReader?.isClosed, true, `switch ${switches + 1}: previous reader released`);
+          assert.notEqual(rawModePanel(p).reader, prevReader, `switch ${switches + 1}: fresh reader`);
+          if (prevIndexer) {
+            assert.equal((prevIndexer as { cancelled?: boolean }).cancelled, true, `switch ${switches + 1}: previous indexer cancelled`);
+            assert.notEqual(rawModePanel(p).indexer, prevIndexer, `switch ${switches + 1}: indexer replaced`);
+          }
+          if (expectBinary) {
+            assert.equal(rawModePanel(p).indexer, undefined, `switch ${switches + 1}: binary mode holds no indexer`);
+          } else {
+            assert.ok(rawModePanel(p).indexer, `switch ${switches + 1}: text mode builds indexer`);
+          }
+          assert.notEqual(p.viewColumnForTest(), -1, `switch ${switches + 1}: viewColumn remains valid`);
+          switches++;
+        }
+        console.log(`T12a-MEASURE|mode-switch|repeat|switches=${switches}|panels=1|listeners=${listenersAtStart}`);
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    await runCheck('nonaligned-line-rounding', async () => {
+      const lens = [7, 13, 19, 25, 31, 37, 43, 11];
+      const lines: string[] = [];
+      for (let i = 0; i < 320; i++) {
+        const len = lens[i % lens.length];
+        const prefix = `L${String(i).padStart(3, '0')}:`;
+        lines.push(prefix + 'b'.repeat(Math.max(0, len - prefix.length)));
+      }
+      const offsets: number[] = [];
+      let acc = 0;
+      for (const l of lines) {
+        offsets.push(acc);
+        acc += Buffer.byteLength(l, 'utf8') + 1;
+      }
+      const fileText = lines.join('\n') + '\n';
+      const targetLine = 137;
+      const targetOffset = offsets[targetLine];
+      assert.ok(targetOffset % 16 !== 0, `fixture must be non-16-aligned (got ${targetOffset})`);
+      const f = makeFile('mode-fix-nonaligned.log', fileText);
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(f);
+        panels.push(p);
+        p.reveal();
+        await waitScanDone(p, lines.length);
+        await sleep(160);
+        const probe = attachBinaryProbe(p);
+        probes.push(probe);
+        p.gotoLine(targetLine);
+        await waitProbe(
+          p,
+          (q) => !q.binary && q.firstLine === targetLine && q.topByte === targetOffset,
+          `nonaligned text line ${targetLine} at ${targetOffset}`,
+          6000,
+        );
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(p, true, 'nonaligned text->binary');
+        const bpr = p.bytesPerRowForTest();
+        const expectedRow = Math.floor(targetOffset / bpr);
+        const expectedRowByte = expectedRow * bpr;
+        assert.ok(expectedRowByte < targetOffset, `floor rounding must truncate when unaligned (rowByte=${expectedRowByte}, offset=${targetOffset})`);
+        const afterBinary = await waitProbe(
+          p,
+          (q) => q.binary && q.firstLine === expectedRow && q.topByte === expectedRowByte,
+          `nonaligned binary row ${expectedRow} at ${expectedRowByte}`,
+          6000,
+        );
+        assert.equal(afterBinary.topByte, Math.floor(targetOffset / bpr) * bpr);
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(p, false, 'nonaligned binary->text');
+        let expectedLine = 0;
+        for (let i = 0; i < offsets.length && offsets[i] <= expectedRowByte; i++) expectedLine = i;
+        const expectedTextOffset = offsets[expectedLine];
+        await waitProbe(
+          p,
+          (q) => !q.binary && q.firstLine === expectedLine && q.topByte === expectedTextOffset,
+          `nonaligned text line containing ${expectedRowByte} (line ${expectedLine})`,
+          6000,
+        );
+        console.log(
+          `T12a-MEASURE|mode-switch|nonaligned|line=${targetLine}|offset=${targetOffset}|bpr=${bpr}|row=${expectedRow}|rowByte=${expectedRowByte}|backLine=${expectedLine}`,
+        );
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    const roundTripAt = async (
+      label: string,
+      file: string,
+      line: number,
+      lineBytes: number,
+      setup?: (p: PanelBridge) => Promise<void>,
+      totalLines = 0,
+    ): Promise<void> => {
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(file);
+        panels.push(p);
+        p.reveal();
+        if (totalLines > 0) await waitScanDone(p, totalLines);
+        if (setup) await setup(p);
+        await sleep(160);
+        const offset = line * lineBytes;
+        p.gotoLine(line);
+        await waitProbe(p, (q) => !q.binary && q.firstLine === line && q.topByte === offset, `${label} top line ${line}`, 6000);
+        const probe = attachBinaryProbe(p);
+        probes.push(probe);
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(p, true, `${label} text->binary`);
+        const bpr = p.bytesPerRowForTest();
+        const row = Math.floor(offset / bpr);
+        const rowByte = row * bpr;
+        await waitProbe(p, (q) => q.binary && q.firstLine === row && q.topByte === rowByte, `${label} binary row ${row}`, 6000);
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(p, false, `${label} binary->text`);
+        await waitProbe(p, (q) => !q.binary && q.firstLine === line && q.topByte === offset, `${label} text roundtrip line ${line}`, 6000);
+        console.log(`T12a-MEASURE|mode-switch|render-path|${label}|line=${line}|offset=${offset}|row=${row}|rowByte=${rowByte}|bpr=${bpr}`);
+      } finally {
+        await cleanupModeCheck([file], probes, panels);
+      }
+    };
+
+    await runCheck('render-path-fullwrap', async () => {
+      const lineCount = 120;
+      const f = makeFile('mode-fix-fullwrap.log', fixedLines63(lineCount).join('\n') + '\n');
+      await roundTripAt(
+        'fullwrap',
+        f,
+        77,
+        64,
+        async (p) => {
+          p.setWordWrap(true);
+          await waitProbe(
+            p,
+            (q) => !q.binary && q.bodyClass.split(/\s+/).includes('fullwrap'),
+            'fullwrap body class',
+            4000,
+          );
+        },
+        lineCount,
+      );
+    });
+
+    await runCheck('render-path-nowrap', async () => {
+      const lineCount = 600;
+      const f = makeFile('mode-fix-nowrap.log', fixedLines63(lineCount).join('\n') + '\n');
+      await roundTripAt(
+        'nowrap',
+        f,
+        400,
+        64,
+        async (p) => {
+          p.setWordWrap(false);
+          await waitProbe(
+            p,
+            (q) => {
+              const cls = q.bodyClass.split(/\s+/);
+              return !q.binary && !cls.includes('wrap') && !cls.includes('fullwrap');
+            },
+            'nowrap body class',
+            4000,
+          );
+        },
+        lineCount,
+      );
+    });
+
+    await runCheck('render-path-wraplines', async () => {
+      const lineCount = 4200;
+      const f = makeFile('mode-fix-wraplines.log', fixedLines63(lineCount).join('\n') + '\n');
+      const prevWrap = await setGlobalSetting('wordWrap', true);
+      const prevWrapLines = await setGlobalSetting('wrapLines', 2);
+      try {
+        await roundTripAt(
+          'wraplines',
+          f,
+          3500,
+          64,
+          async (p) => {
+            await waitProbe(
+              p,
+              (q) => {
+                const cls = q.bodyClass.split(/\s+/);
+                return !q.binary && cls.includes('wrap') && !cls.includes('fullwrap');
+              },
+              'wrapLines>0 body class',
+              5000,
+            );
+          },
+          lineCount,
+        );
+      } finally {
+        await restoreGlobalSetting('wrapLines', prevWrapLines);
+        await restoreGlobalSetting('wordWrap', prevWrap);
+      }
+    });
+
+    await runCheck('first-line-uncached-switch', async () => {
+      const lineCount = 3000;
+      const f = makeFile('mode-fix-uncached.log', fixedLines63(lineCount).join('\n') + '\n');
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(f);
+        panels.push(p);
+        p.reveal();
+        await waitScanDone(p, lineCount);
+        p.setWordWrap(false);
+        await waitProbe(
+          p,
+          (q) => {
+            const cls = q.bodyClass.split(/\s+/);
+            return !q.binary && !cls.includes('wrap') && !cls.includes('fullwrap');
+          },
+          'uncached fixture nowrap',
+          4000,
+        );
+        await sleep(160);
+        const snap = await p.probeTextForTest({ op: 'snapshot' });
+        assert.ok(snap.lineCacheSize < lineCount, `line cache must not hold all lines (got ${snap.lineCacheSize})`);
+        const targetLine = 2500;
+        const scrollTop = lineToScroll(targetLine, snap.totalLines, snap.spacerH, snap.rowH, snap.scrollerClientHeight);
+        assert.ok(scrollTop > 0, 'target line must map to a positive scrollTop');
+        await p.probeTextForTest({ op: 'setScroll', scrollTop, scrollLeft: 0, render: false });
+        const probe = attachBinaryProbe(p);
+        probes.push(probe);
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(p, true, 'uncached-line switch');
+        const bpr = p.bytesPerRowForTest();
+        const expectedOffset = targetLine * 64;
+        const expectedRow = Math.floor(expectedOffset / bpr);
+        const after = await waitProbe(
+          p,
+          (q) => q.binary && q.topByte > 0 && q.firstLine === expectedRow && q.topByte === expectedRow * bpr,
+          `uncached top line must resolve from host line lookup (want row ${expectedRow})`,
+        );
+        console.log(
+          `T12a-MEASURE|mode-switch|uncached|targetLine=${targetLine}|wantRow=${expectedRow}|gotRow=${after.firstLine}|topByte=${after.topByte}`,
+        );
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    await runCheck('save-switch-success-line-offset', async () => {
+      const LINE_BYTES = 64;
+      const lineCount = 260;
+      const f = makeFile('mode-fix-save-switch.log', fixedLines63(lineCount).join('\n') + '\n');
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(f);
+        panels.push(p);
+        p.reveal();
+        await waitScanDone(p, lineCount);
+        await sleep(160);
+        const topLine = 100;
+        const oldTop = topLine * LINE_BYTES;
+        p.gotoLine(topLine);
+        await waitProbe(
+          p,
+          (q) => !q.binary && q.firstLine === topLine && q.topByte === oldTop,
+          `save-switch initial top line ${topLine}`,
+          5000,
+        );
+        p.enableEditForTest();
+        await p.editLineForTest(10, 'short');
+        const newTop = oldTop - 58; // old content 63 bytes -> 5 bytes
+        await waitProbe(
+          p,
+          (q) => !q.binary && q.topByte === newTop,
+          `lineUpdated must shift cached top-line offset ${oldTop} -> ${newTop}`,
+          2500,
+        );
+        const initialListeners = rawModePanel(p).disposables.length;
+        const oldReader = rawModePanel(p).reader;
+        const oldIndexer = rawModePanel(p).indexer;
+        let promptCalls = 0;
+        p.setModeSwitchPromptForTest((_title, _detail, options) => {
+          promptCalls++;
+          return options[0];
+        });
+        const probe = attachBinaryProbe(p);
+        probes.push(probe);
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(p, true, 'save-switch success same panel');
+        assert.equal(promptCalls, 1, 'one dirty confirmation for save-and-switch');
+        assert.equal(fs.readFileSync(f, 'utf8').split('\n')[10], 'short', 'save must write the edited line to disk');
+        const bpr = p.bytesPerRowForTest();
+        const expectedRow = Math.floor(newTop / bpr);
+        const expectedRowByte = expectedRow * bpr;
+        const after = await waitProbe(
+          p,
+          (q) => q.binary && q.firstLine === expectedRow && q.topByte === expectedRowByte,
+          `save-and-switch must land on the post-save line offset (want row ${expectedRow} at ${expectedRowByte})`,
+        );
+        const raw = rawModePanel(p);
+        assert.equal(raw.disposables.length, initialListeners, 'listener count constant after save-switch');
+        assert.equal(oldReader?.isClosed, true, 'old reader released after save-switch');
+        assert.equal((oldIndexer as { cancelled?: boolean } | undefined)?.cancelled, true, 'old indexer cancelled after save-switch');
+        console.log(
+          `T12a-MEASURE|mode-switch|save-switch|oldTop=${oldTop}|newTop=${newTop}|row=${after.firstLine}|topByte=${after.topByte}|bpr=${bpr}`,
+        );
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    await runCheck('save-switch-failure-keeps-old-mode', async () => {
+      const lineCount = 100;
+      const f = makeFile('mode-fix-save-fail.log', fixedLines63(lineCount).join('\n') + '\n');
+      const original = fs.readFileSync(f);
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(f);
+        panels.push(p);
+        p.reveal();
+        await waitScanDone(p, lineCount);
+        await sleep(140);
+        p.enableEditForTest();
+        await p.editLineForTest(5, 'short-fail');
+        const st = fs.statSync(f);
+        const bumped = new Date(st.mtimeMs + 7000);
+        fs.utimesSync(f, bumped, bumped);
+        let promptCalls = 0;
+        p.setModeSwitchPromptForTest((_title, _detail, options) => {
+          promptCalls++;
+          return options[0];
+        });
+        const probe = attachBinaryProbe(p);
+        probes.push(probe);
+        await probe.send('clickModeToggle');
+        await sleep(500);
+        assert.equal(promptCalls, 1, 'dirty save prompt shown once');
+        assert.equal(p.disposed, false, 'failed save-and-switch keeps the panel open');
+        assert.equal(p.isBinaryMode(), false, 'failed save-and-switch stays in text mode');
+        assert.equal(p.nextPanelForTest(), undefined, 'failed save-and-switch creates no replacement');
+        assert.equal(p.getState().dirty, true, 'failed save leaves edits pending');
+        assert.deepEqual(fs.readFileSync(f), original, 'failed save must not touch the file');
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    await runCheck('discard-text-edits-same-panel', async () => {
+      const LINE_BYTES = 64;
+      const lineCount = 100;
+      const f = makeFile('mode-fix-discard.log', fixedLines63(lineCount).join('\n') + '\n');
+      const original = fs.readFileSync(f);
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(f);
+        panels.push(p);
+        p.reveal();
+        await waitScanDone(p, lineCount);
+        await sleep(150);
+        p.gotoLine(30);
+        await waitProbe(p, (q) => !q.binary && q.firstLine === 30, 'discard initial line 30', 4000);
+        p.enableEditForTest();
+        await p.editLineForTest(5, 'short');
+        await waitProbe(p, (q) => !q.binary && q.topByte === 30 * LINE_BYTES - 58, 'discard edit shifts cached offset', 2500);
+        let promptCalls = 0;
+        p.setModeSwitchPromptForTest((_title, _detail, options) => {
+          promptCalls++;
+          return options[1]; // discard
+        });
+        const probe = attachBinaryProbe(p);
+        probes.push(probe);
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(p, true, 'discard text->binary same panel');
+        assert.equal(promptCalls, 1);
+        assert.equal(p.getState().dirty, false, 'discard clears dirty state');
+        assert.deepEqual(fs.readFileSync(f), original, 'discard must not write the edited line');
+        const bpr = p.bytesPerRowForTest();
+        const expectedRow = Math.floor((30 * LINE_BYTES) / bpr);
+        await waitProbe(
+          p,
+          (q) => q.binary && q.firstLine === expectedRow && q.topByte === expectedRow * bpr,
+          `discard must use original line offset (want row ${expectedRow})`,
+        );
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    await runCheck('dirty-binary-prompt-cancel-affordance-doubleclick', async () => {
+      const binDirtyOriginal = Buffer.from(Array.from({ length: 512 }, (_, i) => (i * 37) & 0xff));
+      const f = makeFile('mode-fix-dirty-bin.dat', binDirtyOriginal);
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const bp = (await vscode.commands.executeCommand('viewbigfile.openAsBinary', vscode.Uri.file(f))) as
+          | PanelBridge
+          | undefined;
+        assert.ok(bp, 'openAsBinary must return a panel');
+        panels.push(bp);
+        bp.reveal();
+        await bp.getReady();
+        await sleep(180);
+        bp.enableEditForTest();
+        bp.editByteForTest(4, 0x5a);
+        assert.equal(bp.getState().dirty, true, 'binary edit marks dirty');
+
+        const promptCalls: {
+          title: string;
+          detail: string;
+          options: string[];
+          items: readonly { title: string; isCloseAffordance?: boolean }[] | undefined;
+        }[] = [];
+        bp.setModeSwitchPromptForTest((title, detail, options, items) => {
+          promptCalls.push({
+            title,
+            detail,
+            options: options.slice(),
+            items: items ? items.map((it) => ({ ...it })) : undefined,
+          });
+          return options[2]; // cancel
+        });
+        const bprobe = attachBinaryProbe(bp);
+        probes.push(bprobe);
+        await bprobe.send('clickModeToggle');
+        await waitUntil(() => promptCalls.length === 1, 'dirty binary mode-switch prompt (cancel branch)');
+        await sleep(200);
+        assert.equal(promptCalls[0].options.length, 3, 'dirty prompt offers save/discard/cancel');
+        assert.ok(promptCalls[0].items && promptCalls[0].items.length === 3, 'dirty prompt passes MessageItem options');
+        assert.equal(
+          promptCalls[0].items[2].isCloseAffordance,
+          true,
+          'cancel option must carry isCloseAffordance for default/Enter/ESC',
+        );
+        assert.notEqual(promptCalls[0].items[0].isCloseAffordance, true, 'save option is not the close affordance');
+        assert.notEqual(promptCalls[0].items[1].isCloseAffordance, true, 'discard option is not the close affordance');
+        assert.equal(bp.disposed, false, 'cancel keeps panel open');
+        assert.equal(bp.isBinaryMode(), true, 'cancel stays in binary mode');
+        assert.equal(bp.nextPanelForTest(), undefined, 'cancel does not replace panel');
+        assert.equal(bp.getState().dirty, true, 'cancel keeps pending binary edits');
+
+        // Rapid double click while the confirmation is still pending: one prompt only.
+        let resolvePending: ((value: string | undefined) => void) | undefined;
+        const pending = new Promise<string | undefined>((resolve) => {
+          resolvePending = resolve;
+        });
+        const slowCalls: string[][] = [];
+        bp.setModeSwitchPromptForTest((_title, _detail, options) => {
+          slowCalls.push(options.slice());
+          return pending;
+        });
+        await bprobe.send('clickModeToggle');
+        await waitUntil(() => slowCalls.length === 1, 'slow dirty prompt opens once');
+        await bprobe.send('clickModeToggle');
+        await sleep(250);
+        assert.equal(slowCalls.length, 1, 'rapid double click must not open a second confirm');
+        resolvePending!(slowCalls[0][2]);
+        await sleep(180);
+        assert.equal(bp.disposed, false, 'cancel after double-click keeps panel open');
+        assert.equal(bp.isBinaryMode(), true, 'cancel after double-click stays binary');
+
+        const listenersBefore = rawModePanel(bp).disposables.length;
+        const oldReader = rawModePanel(bp).reader;
+        bp.setModeSwitchPromptForTest((_title, _detail, options) => options[1]); // discard
+        await bprobe.send('clickModeToggle');
+        await waitSamePanelMode(bp, false, 'dirty binary discard same panel');
+        assert.equal(bp.isBinaryMode(), false, 'discard-and-switch lands on text mode');
+        assert.equal(bp.getState().dirty, false, 'discard clears dirty state');
+        assert.equal(fs.readFileSync(f)[4], binDirtyOriginal[4], 'discard must not write byte edits');
+        assert.equal(oldReader?.isClosed, true, 'discard switch releases old reader');
+        assert.equal(rawModePanel(bp).disposables.length, listenersBefore, 'listener count constant on dirty discard');
+        assert.equal(bp.resourceStatsForTest().panels, 1, 'registry keeps one panel');
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    await runCheck('dirty-text-prompt-cancel', async () => {
+      const f = makeFile('mode-fix-dirty-text.log', fixedLines63(120).join('\n') + '\n');
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const tp = await openPanel(f);
+        panels.push(tp);
+        tp.reveal();
+        await waitScanDone(tp, 120);
+        await sleep(150);
+        tp.enableEditForTest();
+        await tp.editLineForTest(10, 'edited-line-for-mode-switch');
+        assert.equal(tp.getState().dirty, true, 'text line edit marks dirty');
+        let promptCalls = 0;
+        tp.setModeSwitchPromptForTest((_title, _detail, options) => {
+          promptCalls++;
+          return options[2];
+        });
+        const probe = attachBinaryProbe(tp);
+        probes.push(probe);
+        await probe.send('clickModeToggle');
+        await waitUntil(() => promptCalls === 1, 'dirty text mode-switch prompt (cancel branch)');
+        await sleep(220);
+        assert.equal(tp.disposed, false, 'text cancel keeps panel open');
+        assert.equal(tp.isBinaryMode(), false, 'text cancel stays in text mode');
+        assert.equal(tp.nextPanelForTest(), undefined, 'text cancel creates no replacement');
+        assert.equal(tp.getState().dirty, true, 'text cancel keeps unsaved edit');
+        assert.equal(fs.readFileSync(f, 'utf8').split('\n')[10], fixedLines63(120)[10], 'cancel must not write edit');
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    await runCheck('command-entries-same-panel', async () => {
+      const f = makeFile('mode-fix-commands.log', fixedLines63(200).join('\n') + '\n');
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(f);
+        panels.push(p);
+        p.reveal();
+        await waitScanDone(p, 200);
+        await sleep(220);
+        const column = p.viewColumnForTest();
+        await vscode.commands.executeCommand('viewbigfile.switchToBinary');
+        await waitSamePanelMode(p, true, 'command switchToBinary');
+        assert.equal(p.isBinaryMode(), true, 'switchToBinary command enters binary in place');
+        assert.equal(p.viewColumnForTest(), column);
+        p.reveal();
+        await sleep(180);
+        await vscode.commands.executeCommand('viewbigfile.switchToText');
+        await waitSamePanelMode(p, false, 'command switchToText');
+        assert.equal(p.isBinaryMode(), false, 'switchToText command enters text in place');
+        assert.equal(p.viewColumnForTest(), column);
+        p.reveal();
+        await sleep(180);
+        await vscode.commands.executeCommand('viewbigfile.toggleMode');
+        await waitSamePanelMode(p, true, 'command toggleMode');
+        assert.equal(p.isBinaryMode(), true, 'toggleMode command flips to binary in place');
+        assert.equal(p.disposed, false, 'commands keep the panel object alive');
+        const probe = attachBinaryProbe(p);
+        probes.push(probe);
+        p.reveal();
+        await sleep(180);
+        await vscode.commands.executeCommand('viewbigfile.toggleMode');
+        await waitSamePanelMode(p, false, 'command toggleMode back');
+        assert.equal(p.isBinaryMode(), false);
+      } finally {
+        await cleanupModeCheck([f], probes, panels);
+      }
+    });
+
+    await runCheck('non-bigfile-active-ignored', async () => {
+      const f = makeFile('mode-fix-ignore-big.log', fixedLines63(120).join('\n') + '\n');
+      const other = makeFile('mode-fix-other.txt', 'plain text file\n');
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      try {
+        const p = await openPanel(f);
+        panels.push(p);
+        p.reveal();
+        await waitScanDone(p, 120);
+        await sleep(200);
+        const doc = await vscode.window.showTextDocument(vscode.Uri.file(other), {
+          preview: false,
+          viewColumn: vscode.ViewColumn.Beside,
+        });
+        await sleep(350);
+        await vscode.commands.executeCommand('viewbigfile.toggleMode');
+        await vscode.commands.executeCommand('viewbigfile.switchToText');
+        await vscode.commands.executeCommand('viewbigfile.switchToBinary');
+        await sleep(350);
+        assert.equal(p.disposed, false, 'non-bigfile active must not dispose panel');
+        assert.equal(p.isBinaryMode(), false, 'non-bigfile active must not switch mode');
+        assert.equal(p.nextPanelForTest(), undefined, 'non-bigfile active creates no replacement');
+        const html = p.webviewHtmlForTest();
+        assert.ok(html.length > 0, 'panel html remains');
+        void doc;
+        await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+        await sleep(120);
+      } finally {
+        await cleanupModeCheck([f, other], probes, panels);
+      }
+    });
+
+    await runCheck('estimate-locate-and-correction', async () => {
+      const { file, targetOffset, targetLine } = ensureLarge();
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      // Nowrap keeps the 4.9M-line target out of the wrap-tracked prefix;
+      // the estimate/correction path is independent of wrapping.
+      const prevWrap = await setGlobalSetting('wordWrap', false);
+      await sleep(120);
+      try {
+        const bp = (await vscode.commands.executeCommand('viewbigfile.openAsBinary', vscode.Uri.file(file))) as
+          | PanelBridge
+          | undefined;
+        assert.ok(bp, 'large binary panel must open');
+        panels.push(bp);
+        bp.reveal();
+        await bp.getReady();
+        await sleep(150);
+        const bpr = bp.bytesPerRowForTest();
+        bp.gotoOffsetForTest(targetOffset);
+        const afterGoto = await waitProbe(
+          bp,
+          (q) => q.binary && q.topByte >= 0 && Math.abs(q.topByte - targetOffset) <= bpr * 64,
+          `large binary goto near ${targetOffset}`,
+          8000,
+        );
+        const binaryOffset = afterGoto.topByte;
+        const expected = fixtureLineAtOffset(binaryOffset);
+        const probe = attachBinaryProbe(bp);
+        probes.push(probe);
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(bp, false, 'large binary->text same panel', 12000);
+        // The text panel must show an estimated location + label BEFORE the scan completes.
+        const deadline = Date.now() + 2500;
+        let estProbe: WebviewProbeResult | undefined;
+        let estStateScanDone = true;
+        while (Date.now() < deadline) {
+          const st = bp.getState();
+          let q: WebviewProbeResult | undefined;
+          try {
+            q = await bp.probeWebviewForTest(500);
+          } catch {
+            q = undefined;
+          }
+          if (q && !q.binary && q.firstLine > 1000 && /estimated|估算/i.test(q.toolbarText)) {
+            estProbe = q;
+            estStateScanDone = st.scanDone;
+            break;
+          }
+          if (st.scanDone) break;
+          await sleep(5);
+        }
+        assert.ok(
+          estProbe,
+          `text view must position at an estimated line with an "indexing/estimated" label before scanDone (scanDone=${bp.getState().scanDone})`,
+        );
+        assert.equal(estStateScanDone, false, 'estimate must be observed while the background scan is still running');
+        assert.notEqual(estProbe.firstLine, targetLine, `estimated line must be an estimate (exact=${targetLine}, got=${estProbe.firstLine})`);
+        await waitUntil(() => bp.getState().scanDone, 'large text scan completion', 20000, 25);
+        const final = await waitProbe(
+          bp,
+          (q) => !q.binary && q.firstLine === expected.line && q.topByte === expected.lineStart,
+          `exact correction to line ${expected.line} at ${expected.lineStart} (from binary offset ${binaryOffset})`,
+          8000,
+        );
+        assert.doesNotMatch(final.toolbarText, /estimated|估算/i, 'estimate label clears after correction');
+        console.log(
+          `T12a-MEASURE|mode-switch|estimate|binaryOffset=${binaryOffset}|estLine=${estProbe.firstLine}|exactLine=${expected.line}|lineStart=${expected.lineStart}|bpr=${bpr}|scanDoneAtEstimate=${estStateScanDone}`,
+        );
+      } finally {
+        await cleanupModeCheck([], probes, panels);
+        await restoreGlobalSetting('wordWrap', prevWrap);
+      }
+    });
+
+    await runCheck('user-scroll-invalidates-correction', async () => {
+      const { file, targetOffset } = ensureLarge();
+      const panels: PanelBridge[] = [];
+      const probes: BinaryProbeHost[] = [];
+      const prevWrap = await setGlobalSetting('wordWrap', false);
+      await sleep(120);
+      try {
+        const bp = (await vscode.commands.executeCommand('viewbigfile.openAsBinary', vscode.Uri.file(file))) as
+          | PanelBridge
+          | undefined;
+        assert.ok(bp, 'large binary panel must open');
+        panels.push(bp);
+        bp.reveal();
+        await bp.getReady();
+        await sleep(150);
+        const bpr = bp.bytesPerRowForTest();
+        bp.gotoOffsetForTest(targetOffset);
+        const afterGoto = await waitProbe(
+          bp,
+          (q) => q.binary && q.topByte >= 0 && Math.abs(q.topByte - targetOffset) <= bpr * 64,
+          `large binary goto for scroll near ${targetOffset}`,
+          8000,
+        );
+        const expected = fixtureLineAtOffset(afterGoto.topByte);
+        const probe = attachBinaryProbe(bp);
+        probes.push(probe);
+        await probe.send('clickModeToggle');
+        await waitSamePanelMode(bp, false, 'user-scroll switch to text', 12000);
+        const deadline = Date.now() + 2500;
+        let estimated = false;
+        while (Date.now() < deadline) {
+          const st = bp.getState();
+          let q: WebviewProbeResult | undefined;
+          try {
+            q = await bp.probeWebviewForTest(500);
+          } catch {
+            q = undefined;
+          }
+          if (q && !q.binary && q.firstLine > 1000 && /estimated|估算/i.test(q.toolbarText)) {
+            estimated = true;
+            break;
+          }
+          if (st.scanDone) break;
+          await sleep(5);
+        }
+        assert.ok(estimated, 'estimated locate must be visible before the user scrolls');
+        // Immediately drag the scrollbar to the top: the raw scrollTop move plus
+        // scroll event must invalidate the pending post-scan correction.
+        await probeUserScroll(bp, 0);
+        await sleep(40);
+        await waitUntil(() => bp.getState().scanDone, 'large scan completion after user scroll', 20000, 25);
+        await sleep(350);
+        const final = await bp.probeWebviewForTest(3000);
+        assert.ok(final.firstLine <= 2, `post-scan correction must not pull the view back (got firstLine=${final.firstLine})`);
+        assert.ok(final.scrollTop <= 5, `user scroll position must stay at the top (got scrollTop=${final.scrollTop})`);
+        console.log(
+          `T12a-MEASURE|mode-switch|user-scroll|binaryOffset=${afterGoto.topByte}|wouldBeLine=${expected.line}|finalLine=${final.firstLine}|finalScrollTop=${final.scrollTop}`,
+        );
+      } finally {
+        await cleanupModeCheck([], probes, panels);
+        await restoreGlobalSetting('wordWrap', prevWrap);
+      }
+    });
+  } finally {
+    if (largeFixture) {
+      try {
+        rm(largeFixture.file);
+      } catch (e) {
+        console.log(`mode-switch large fixture cleanup warning: ${String(e)}`);
+      }
+    }
+    await restoreGlobalSetting('saveBackup', prevSaveBackup);
+  }
+
+  if (failures.length > 0) {
+    throw new Error(`mode-switch fix checks failed (${failures.length}): ${failures.slice(0, 30).join(' ; ')}`);
+  }
+  console.log('mode-switch-fix PASS: same-panel switch, offsets, render paths, prompts, commands, estimate and interaction');
 }
 
 export async function main(): Promise<void> {

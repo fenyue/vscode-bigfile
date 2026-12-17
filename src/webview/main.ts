@@ -34,6 +34,7 @@ import {
   wrapStateChanged,
   wrapStateOf,
 } from './scrollMath.js';
+import { createScrollTracker } from './scrollInteract.js';
 import { formatFileSize } from './sizeFormat.js';
 import { formatOffset, parseOffsetInput } from '../hexFormat.js';
 import {
@@ -121,6 +122,10 @@ type WebviewStringsEx = WebviewStrings & {
   paste: string;
   switchToHex: string;
   switchToText: string;
+  switchToHexTitle: string;
+  switchToTextTitle: string;
+  modeSwitchLocating: string;
+  modeSwitchIndexEstimate: string;
 };
 
 const ROW_H = 18;
@@ -151,6 +156,8 @@ const MIN_EFFECTIVE_CHARS = 8;
 const WRAP_MEASURE_DEBOUNCE_MS = 100;
 const SAMPLE_CHAR_BUDGET = 4096;
 const SAMPLE_RATIO_REBUILD_THRESHOLD = 0.02;
+/** Lines requested for a mode-switch initial locate / post-scan correction. */
+const LOCATE_LINES_BATCH = 60;
 /** Degradation counters for formerly-empty catches (observable in probe). */
 const degradationCounts = {
   wrapMeasure: 0,
@@ -231,8 +238,12 @@ let STR: WebviewStringsEx = {
   copyByteString: 'Copy byte string',
   cut: 'Cut',
   paste: 'Paste',
-  switchToHex: 'Hex',
-  switchToText: 'Text',
+  switchToHex: 'Hex view',
+  switchToText: 'Text view',
+  switchToHexTitle: 'Switch to hex view',
+  switchToTextTitle: 'Switch to text view',
+  modeSwitchLocating: 'Locating…',
+  modeSwitchIndexEstimate: 'indexing — position is estimated',
 };
 
 let totalLines = 0;
@@ -445,14 +456,26 @@ interface PendingInitialLocate {
   gen: number;
   located: boolean;
   correcting: boolean;
+  /** True when positioned from a scanning-index estimate (needs post-scan correction). */
+  estimated: boolean;
 }
 let pendingInitialLocate: PendingInitialLocate | null = null;
+/** Waiting for the host to resolve a top-line start offset (uncached row). */
+interface PendingModeLocate {
+  target: 'text' | 'binary';
+  line: number;
+}
+let pendingModeLocate: PendingModeLocate | null = null;
 let pendingSelRestore: SavedSel | null = null;
 /** User-initiated scroll/goto supersedes any queued wrap re-anchor. */
 function invalidatePendingWrapNavigation(): void {
   bumpInteractionGen();
   pendingReloadWrapAnchor = null;
   pendingWrapJumpLine = null;
+  const hadPending = pendingInitialLocate !== null || pendingModeLocate !== null;
+  pendingInitialLocate = null;
+  pendingModeLocate = null;
+  if (hadPending) updateToolbar();
 }
 const USER_SCROLL_KEYS = new Set([
   'ArrowUp',
@@ -475,6 +498,30 @@ const rowsEl = document.getElementById('rows') as HTMLElement;
 const statusBar = document.getElementById('status') as HTMLElement;
 const dialogLayer = document.getElementById('dialogLayer') as HTMLElement;
 const toastLayer = document.getElementById('toastLayer') as HTMLElement;
+/** Classifies DOM scroll events as programmatic (expected) or user-initiated. */
+const scrollTracker = createScrollTracker(scroller.scrollTop, scroller.scrollLeft);
+function setScrollerTop(value: number): void {
+  if (!Number.isFinite(value)) return;
+  const beforeTop = scroller.scrollTop;
+  const beforeLeft = scroller.scrollLeft;
+  scroller.scrollTop = Math.max(0, value);
+  const afterTop = scroller.scrollTop;
+  const afterLeft = scroller.scrollLeft;
+  if (Math.abs(afterTop - beforeTop) > 0.01 || Math.abs(afterLeft - beforeLeft) > 0.01) {
+    scrollTracker.markProgrammatic(afterTop, afterLeft);
+  }
+}
+function setScrollerLeft(value: number): void {
+  if (!Number.isFinite(value)) return;
+  const beforeTop = scroller.scrollTop;
+  const beforeLeft = scroller.scrollLeft;
+  scroller.scrollLeft = Math.max(0, value);
+  const afterTop = scroller.scrollTop;
+  const afterLeft = scroller.scrollLeft;
+  if (Math.abs(afterTop - beforeTop) > 0.01 || Math.abs(afterLeft - beforeLeft) > 0.01) {
+    scrollTracker.markProgrammatic(afterTop, afterLeft);
+  }
+}
 
 const searchInput = document.createElement('input');
 searchInput.type = 'text';
@@ -654,7 +701,17 @@ function applyStrings(): void {
   closeBtn.textContent = STR.close;
   searchBtn.textContent = STR.search;
   editBtn.textContent = STR.edit;
-  modeToggleBtn.textContent = binaryMode ? STR.switchToText : STR.switchToHex;
+  modeToggleBtn.disabled = pendingModeLocate !== null;
+  modeToggleBtn.textContent = pendingModeLocate
+    ? STR.modeSwitchLocating
+    : binaryMode
+      ? STR.switchToText
+      : STR.switchToHex;
+  modeToggleBtn.title = pendingModeLocate
+    ? STR.modeSwitchLocating
+    : binaryMode
+      ? STR.switchToTextTitle
+      : STR.switchToHexTitle;
   saveBtn.textContent = STR.save;
   copyHexBtn.textContent = STR.copyHex;
   copyTextBtn.textContent = STR.copyText;
@@ -674,33 +731,94 @@ function applyStrings(): void {
 
 // ---- toolbar wiring ----
 /** Top visible row's start byte offset: hex row × bytesPerRow, or the top
- * text line's start (loaded cache wins, then the wrap offset table). */
-function topByteOffsetForSwitch(): number {
+ * text line's start when known (loaded cache wins, then the wrap offset table).
+ * `null` means unknown — fast scroll ahead of the fetched batch / before any
+ * wrap offsets exist — and must be resolved via the host before switching. */
+function topByteOffsetForSwitch(): number | null {
   const first = Math.max(0, firstVisible());
   if (binaryMode) return byteOffsetOfRow(first, bytesPerRow);
   const cached = lineCache.get(first)?.offset;
   if (typeof cached === 'number' && Number.isFinite(cached) && cached >= 0) return cached;
   const tracked = first < lineOffsets.length ? lineOffsets[first] : -1;
-  return tracked >= 0 ? tracked : 0;
+  return tracked >= 0 ? tracked : null;
 }
 
-/** Toolbar button + host command entry: commit any open inline edit first so
- * the host sees it, then report target/offset/dirty via toggleMode. */
-function requestModeSwitch(target: 'text' | 'binary'): void {
-  const wasEditing = editingLine >= 0;
-  if (wasEditing) commitEdit();
-  const dirty = dirtyFlag || wasEditing;
+/** Byte offset inside the top text line when the viewport cuts through it in
+ * wrap mode (0 when the line starts at the viewport top / non-wrapped mode). */
+function topLineInnerByteOffset(line: number): number {
+  if (binaryMode) return 0;
+  const top = scroller.scrollTop;
+  let lineTop: number;
+  let lineHeight: number;
+  if (fullWrap) {
+    const r = rowEls.get(line);
+    if (!r) return 0;
+    lineTop = r.root.offsetTop;
+    lineHeight = r.root.offsetHeight;
+  } else {
+    if (!wrapPerLine() || line < 0 || line >= rowTops.length) return 0;
+    lineTop = rowTops[line];
+    const nextTop = line + 1 < rowTops.length ? rowTops[line + 1] : undefined;
+    lineHeight =
+      nextTop !== undefined && nextTop > lineTop
+        ? nextTop - lineTop
+        : Math.max(unitRowH, visLinesAt(line) * unitRowH);
+  }
+  if (!(lineHeight > 0)) return 0;
+  const into = top - lineTop;
+  if (!(into > 0.5) || into >= lineHeight) return 0;
+  const entry = lineCache.get(line);
+  if (!entry) return 0;
+  const tableOff = line < lineOffsets.length ? lineOffsets[line] : -1;
+  const nextOff = line + 1 < lineOffsets.length ? lineOffsets[line + 1] : -1;
+  let lineBytes = tableOff >= 0 && nextOff > tableOff ? nextOff - tableOff : -1;
+  if (!(lineBytes > 0)) {
+    lineBytes = entry.total >= 0 ? Math.max(entry.total, entry.text.length) : entry.text.length;
+  }
+  if (!(lineBytes > 0)) return 0;
+  const approx = Math.floor((into / lineHeight) * lineBytes);
+  return Math.max(0, Math.min(lineBytes - 1, approx));
+}
+
+function sendModeToggle(
+  target: 'text' | 'binary',
+  topLine: number,
+  topByteOffset: number,
+  innerOffset: number,
+): void {
   const msg: ToggleModeMsg = {
     type: 'toggleMode',
     target,
-    topByteOffset: topByteOffsetForSwitch(),
-    dirty,
+    topByteOffset,
+    dirty: dirtyFlag,
+    topLine,
+    topLineInnerOffset: innerOffset,
   };
   vscode.postMessage(msg);
 }
 
+/** Toolbar button + host command entry: commit any open inline edit first so
+ * the host sees it, then report target/top line/offset via toggleMode. If the
+ * top line's start offset is not known yet, ask the host for it by line number
+ * and keep a locating hint on the button; never send a made-up 0. */
+function requestModeSwitch(target: 'text' | 'binary'): void {
+  const wasEditing = editingLine >= 0;
+  if (wasEditing) commitEdit();
+  const line = Math.max(0, firstVisible());
+  const offset = topByteOffsetForSwitch();
+  if (offset === null) {
+    pendingModeLocate = { target, line };
+    updateToolbar();
+    vscode.postMessage({ type: 'lineOffsetRequest', line });
+    return;
+  }
+  pendingModeLocate = null;
+  sendModeToggle(target, line, offset, topLineInnerByteOffset(line));
+}
+
 /** True when a batch's offsets prove `offset` starts inside line `idx` of the
- * batch (not merely beyond the last known line of a partial window). */
+ * batch (not merely beyond the last known line of a partial window). A single
+ * trailing line needs EOF evidence (scan done + last line + offset < size). */
 function batchContainsOffset(msg: LinesMsg, idx: number, offset: number): boolean {
   if (idx < 0 || idx >= msg.offsets.length) return false;
   const start = msg.offsets[idx];
@@ -709,15 +827,35 @@ function batchContainsOffset(msg: LinesMsg, idx: number, offset: number): boolea
     const next = msg.offsets[idx + 1];
     return typeof next === 'number' && Number.isFinite(next) && next > offset;
   }
+  const line = msg.firstLine + idx;
   return (
-    msg.offsets.length === 1 ||
-    (msg.scanDone && msg.firstLine + msg.offsets.length >= msg.totalLines)
+    msg.scanDone &&
+    line >= msg.totalLines - 1 &&
+    typeof size === 'number' &&
+    Number.isFinite(size) &&
+    offset < size
   );
 }
 
 function requestInitialCorrection(p: PendingInitialLocate): void {
   p.correcting = true;
-  vscode.postMessage({ type: 'reqLinesAtOffset', offset: p.offset, count: 60 });
+  vscode.postMessage({
+    type: 'reqLinesAtOffset',
+    offset: p.offset,
+    count: LOCATE_LINES_BATCH,
+    initialLocate: true,
+  });
+}
+
+/** Position the viewport on a located line (programmatic write, wrap anchor). */
+function scrollToLocatedLine(line: number, gen: number): void {
+  updateSpacerHeight();
+  setScrollerTop(scrollToY(line));
+  pendingReloadWrapAnchor = null;
+  pendingWrapJumpLine =
+    wrapPerLine() && line < WRAP_TRACK_MAX && line >= rowTops.length
+      ? { line, gen, frac: 0 }
+      : null;
 }
 
 /** Binary-search the restored text viewport offset in a processed lines batch. */
@@ -728,35 +866,28 @@ function advancePendingInitialLocate(msg: LinesMsg): void {
     pendingInitialLocate = null;
     return;
   }
-  if (!p.located) {
+  if (p.correcting) {
+    // Correction reply covers the offset's line: verify containment by offsets.
     const idx = lineForByteOffset(msg.offsets, p.offset);
     if (!batchContainsOffset(msg, idx, p.offset)) return;
-    const line = msg.firstLine + idx;
-    p.located = true;
-    updateSpacerHeight();
-    scroller.scrollTop = scrollToY(line);
-    pendingReloadWrapAnchor = null;
-    pendingWrapJumpLine =
-      wrapPerLine() && line < WRAP_TRACK_MAX && line >= rowTops.length
-        ? { line, gen: p.gen, frac: 0 }
-        : null;
-    if (msg.scanDone) pendingInitialLocate = null;
-    return;
-  }
-  if (!p.correcting) {
-    if (msg.scanDone) requestInitialCorrection(p);
-    return;
-  }
-  // Correction reply starts at the offset's line: the first span must contain it.
-  const first = msg.offsets[0];
-  const next = msg.offsets.length > 1 ? msg.offsets[1] : Infinity;
-  if (typeof first === 'number' && first >= 0 && first <= p.offset && p.offset < next) {
-    updateSpacerHeight();
-    scroller.scrollTop = scrollToY(msg.firstLine);
-    pendingReloadWrapAnchor = null;
-    pendingWrapJumpLine = null;
+    // Clear the estimate label BEFORE scrolling: the toolbar may reflow when
+    // the label disappears, and scrollToY reads clientHeight — scrolling
+    // first would land with the old viewport height and drift after reflow.
     pendingInitialLocate = null;
+    updateToolbar();
+    scrollToLocatedLine(msg.firstLine + idx, p.gen);
+    return;
   }
+  if (p.estimated) return; // positioned from estimate; wait for scanDone correction
+  if (p.located) return;
+  const idx = lineForByteOffset(msg.offsets, p.offset);
+  if (!batchContainsOffset(msg, idx, p.offset)) return;
+  const line = msg.firstLine + idx;
+  p.located = true;
+  p.estimated = false;
+  scrollToLocatedLine(line, p.gen);
+  // Exact line from real offsets: no redundant post-scan correction.
+  pendingInitialLocate = null;
 }
 
 /** All lines are cached in fullWrap: binary-search the line containing offset. */
@@ -1296,10 +1427,22 @@ function rowBoxH(i: number): number {
 
 function updateSpacerHeight(): void {
   if (fullWrap) return;
-  spacerH = wrapPerLine()
+  const nextH = wrapPerLine()
     ? wrapSpacerHeight(rowTops, estRowH(), totalLines, SPACER_MAX)
     : spacerHeight(totalLines, rowH, SPACER_MAX);
+  if (nextH === spacerH && spacer.style.height !== '') return; // avoids forcing layout on unchanged scans
+  const beforeTop = scroller.scrollTop;
+  const beforeLeft = scroller.scrollLeft;
+  spacerH = nextH;
   spacer.style.height = `${spacerH}px`;
+  // Shrinking the spacer (e.g. the scan refining totalLines) makes the DOM
+  // clamp scrollTop; that layout-induced move is programmatic, not a user
+  // scroll, so it must not invalidate a pending post-scan correction.
+  const afterTop = scroller.scrollTop;
+  const afterLeft = scroller.scrollLeft;
+  if (Math.abs(afterTop - beforeTop) > 0.01 || Math.abs(afterLeft - beforeLeft) > 0.01) {
+    scrollTracker.markProgrammatic(afterTop, afterLeft);
+  }
 }
 
 /** Rebuild every rowTops entry from lineOffsets + current estimates. */
@@ -1405,7 +1548,7 @@ function scrollTopForLineFrac(line: number, frac: number): number {
 
 function restoreScrollAnchor(a: ScrollAnchor | null): void {
   if (!a || a.line < 0 || a.line >= totalLines) return;
-  scroller.scrollTop = scrollTopForLineFrac(a.line, a.frac);
+  setScrollerTop(scrollTopForLineFrac(a.line, a.frac));
 }
 
 /** Rewrite the rowTops suffix from `from` using the current row heights. */
@@ -1795,14 +1938,14 @@ function applyFontSize(size: number, anchor?: FontAnchor): void {
   if (fullWrap) {
     restoreContentLeft();
     const topRow = rowEls.get(top);
-    scroller.scrollTop = topRow ? topRow.root.offsetTop : Math.round(prevTop * rowScale);
+    setScrollerTop(topRow ? topRow.root.offsetTop : Math.round(prevTop * rowScale));
   } else if (anchor) {
     // The anchored offset was measured at the old unit row height; scale it
     // with the new row height so the same point inside the line stays under
     // the pointer.
-    scroller.scrollTop = Math.max(0, scrollToY(anchor.line) + anchor.offset * rowScale - anchor.cursorY);
+    setScrollerTop(Math.max(0, scrollToY(anchor.line) + anchor.offset * rowScale - anchor.cursorY));
   } else {
-    scroller.scrollTop = scrollToY(top);
+    setScrollerTop(scrollToY(top));
   }
   render();
 }
@@ -1836,7 +1979,7 @@ function restoreContentLeft(): void {
   const saved = pendingScrollLeft;
   pendingScrollLeft = null;
   const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
-  scroller.scrollLeft = Math.min(saved, maxLeft);
+  setScrollerLeft(Math.min(saved, maxLeft));
 }
 
 /** Grow (never shrink) the horizontal scroll range to the widest rendered
@@ -1922,7 +2065,7 @@ function applyBinaryContentWidth(): void {
     rowsEl.style.width = `${contentWidth}px`;
   }
   const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
-  scroller.scrollLeft = Math.min(savedLeft, maxLeft);
+  setScrollerLeft(Math.min(savedLeft, maxLeft));
 }
 
 // ---- natural-height wrap for small files ----
@@ -1996,10 +2139,10 @@ function renderFullWrap(): void {
   spacer.style.height = '0px';
   if (fullPendingTop !== null) {
     const r = rowEls.get(fullPendingTop);
-    scroller.scrollTop = r ? r.root.offsetTop : 0;
+    setScrollerTop(r ? r.root.offsetTop : 0);
     fullPendingTop = null;
   } else {
-    scroller.scrollTop = savedScrollTop;
+    setScrollerTop(savedScrollTop);
   }
   if (capturedSel) {
     pendingSelRestore = null;
@@ -2050,7 +2193,7 @@ function firstVisibleFull(): number {
 
 function scrollToFullLine(line: number): void {
   const r = rowEls.get(line);
-  if (r) scroller.scrollTop = r.root.offsetTop;
+  if (r) setScrollerTop(r.root.offsetTop);
 }
 
 // ---- virtual scroll ----
@@ -2069,9 +2212,10 @@ scroller.addEventListener('wheel', invalidatePendingWrapNavigation, { passive: t
 scroller.addEventListener('touchstart', invalidatePendingWrapNavigation, { passive: true });
 scroller.addEventListener(
   'pointerdown',
-  (e) => {
-    const target = e.target;
-    if (!(target instanceof Node) || !rowsEl.contains(target)) invalidatePendingWrapNavigation();
+  () => {
+    // Any pointer press on the scrollbar or content supersedes queued
+    // wrap re-anchors / pending post-scan corrections.
+    invalidatePendingWrapNavigation();
   },
   true,
 );
@@ -2096,6 +2240,11 @@ window.addEventListener(
 );
 let rafPending = false;
 scroller.addEventListener('scroll', () => {
+  // Classify before the full-wrap early return: a user drag/track click or
+  // horizontal scroll invalidates pending post-scan corrections; only the
+  // matching programmatic write is ignored.
+  const observation = scrollTracker.observe(scroller.scrollTop, scroller.scrollLeft);
+  if (observation.user) invalidatePendingWrapNavigation();
   if (fullWrap) return; // natural flow: the browser already scrolled the rows
   if (rafPending) return;
   rafPending = true;
@@ -2142,7 +2291,7 @@ scroller.addEventListener('keydown', (e: KeyboardEvent) => {
     if (fullLinesReady) scrollToFullLine(line);
     return;
   }
-  scroller.scrollTop = scrollToY(line);
+  setScrollerTop(scrollToY(line));
   render();
 });
 
@@ -2153,7 +2302,7 @@ window.addEventListener('resize', () => {
   resetContentWidth();
   relayout();
   if (wrapLayoutChanged || rowH !== prevRowH) {
-    scroller.scrollTop = scrollToY(top);
+    setScrollerTop(scrollToY(top));
     render();
   }
   // fullWrap's relayout/render return before applyContentWidth, so the
@@ -2832,8 +2981,8 @@ function applyLocalBinaryEdit(offset: number, value: number): void {
 function ensureBinaryRowVisible(r: number): void {
   const top = lineAtY(scroller.scrollTop);
   const visible = Math.max(1, Math.floor((scroller.clientHeight || 400) / rowH));
-  if (r < top) scroller.scrollTop = scrollToY(r);
-  else if (r >= top + visible) scroller.scrollTop = scrollToY(Math.max(0, r - visible + 1));
+  if (r < top) setScrollerTop(scrollToY(r));
+  else if (r >= top + visible) setScrollerTop(scrollToY(Math.max(0, r - visible + 1)));
 }
 
 /** Drop cached binary rows overlapping [from, to]; render re-requests them. */
@@ -3729,7 +3878,18 @@ function updateStatus(): void {
 
 function updateToolbar(): void {
   if (binaryMode) binaryGridGeomDirty = true;
-  modeToggleBtn.textContent = binaryMode ? STR.switchToText : STR.switchToHex;
+  const locating = pendingModeLocate !== null;
+  modeToggleBtn.disabled = locating;
+  modeToggleBtn.textContent = locating
+    ? STR.modeSwitchLocating
+    : binaryMode
+      ? STR.switchToText
+      : STR.switchToHex;
+  modeToggleBtn.title = locating
+    ? STR.modeSwitchLocating
+    : binaryMode
+      ? STR.switchToTextTitle
+      : STR.switchToHexTitle;
   modeToggleBtn.style.display = '';
   saveBtn.classList.toggle('dirty', dirtyFlag);
   editBtn.classList.toggle('on', editMode);
@@ -3757,6 +3917,14 @@ function updateToolbar(): void {
   };
   for (const part of base) add(part, 'v');
   if (!binaryMode && !scanDone) add(STR.indexingFmt.replace('{p}', String(indexPct)), 'v');
+  if (
+    !binaryMode &&
+    pendingInitialLocate &&
+    pendingInitialLocate.gen === interactionGen &&
+    pendingInitialLocate.estimated
+  ) {
+    add(STR.modeSwitchIndexEstimate, 'sel');
+  }
   if (searchPct >= 0) add(STR.searchingFmt.replace('{p}', String(searchPct)), 'sel');
   if (editMode) {
     add(STR.editing, 'v');
@@ -3848,6 +4016,8 @@ interface TextProbeReq {
   scrollTop?: number;
   scrollLeft?: number;
   render?: boolean;
+  /** Probe-only: treat setScroll as a user-initiated scroll (no expected mark). */
+  userScroll?: boolean;
   fromLine?: number;
   fromChar?: number;
   toLine?: number;
@@ -4081,15 +4251,22 @@ function handleTextProbe(req: TextProbeReq): void {
   const errors: string[] = [];
   try {
     switch (req.op) {
-      case 'setScroll':
-        if (typeof req.scrollTop === 'number' && Number.isFinite(req.scrollTop)) {
-          scroller.scrollTop = Math.max(0, req.scrollTop);
-        }
-        if (typeof req.scrollLeft === 'number' && Number.isFinite(req.scrollLeft)) {
-          scroller.scrollLeft = Math.max(0, req.scrollLeft);
+      case 'setScroll': {
+        const hasTop = typeof req.scrollTop === 'number' && Number.isFinite(req.scrollTop);
+        const hasLeft = typeof req.scrollLeft === 'number' && Number.isFinite(req.scrollLeft);
+        if (req.userScroll === true) {
+          // Simulate a user scroll: move the position WITHOUT marking it as a
+          // programmatic expectation, then dispatch the scroll event.
+          if (hasTop) scroller.scrollTop = Math.max(0, req.scrollTop as number);
+          if (hasLeft) scroller.scrollLeft = Math.max(0, req.scrollLeft as number);
+          scroller.dispatchEvent(new Event('scroll'));
+        } else {
+          if (hasTop) setScrollerTop(Math.max(0, req.scrollTop as number));
+          if (hasLeft) setScrollerLeft(Math.max(0, req.scrollLeft as number));
         }
         if (req.render !== false) render();
         break;
+      }
       case 'markTextNodes': {
         const marks = new Map<number, ChildNode>();
         for (const [line, r] of rowEls) {
@@ -4259,7 +4436,7 @@ function handleTextProbe(req: TextProbeReq): void {
 
 function handleWebviewProbe(req: ProbeWebviewMsg): void {
   if (typeof req.setScrollLeft === 'number' && Number.isFinite(req.setScrollLeft)) {
-    scroller.scrollLeft = Math.max(0, req.setScrollLeft);
+    setScrollerLeft(Math.max(0, req.setScrollLeft));
   }
   const firstRowIdx = firstVisible();
   const topRow = rowEls.get(firstRowIdx);
@@ -4284,7 +4461,12 @@ function handleWebviewProbe(req: ProbeWebviewMsg): void {
     bodyClass: document.body.className,
     statusText: statusBar.textContent ?? '',
     binary: binaryMode,
-    topByte: binaryMode && totalRows > 0 ? (rowCache.get(firstRowIdx)?.offset ?? firstRowIdx * bytesPerRow) : binaryMode ? -1 : topByteOffsetForSwitch(),
+    topByte:
+      binaryMode && totalRows > 0
+        ? (rowCache.get(firstRowIdx)?.offset ?? firstRowIdx * bytesPerRow)
+        : binaryMode
+          ? -1
+          : (topByteOffsetForSwitch() ?? -1),
     firstRowGapCount: binaryMode && topRow ? topRow.ct.querySelectorAll('.cell.gap').length : 0,
     rowContentWidth,
     scrollWidth: scroller.scrollWidth,
@@ -4336,6 +4518,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
         initialByteOffset?: number;
       };
       pendingInitialLocate = null;
+      pendingModeLocate = null;
       pendingReloadWrapAnchor = null;
       pendingWrapJumpLine = null;
       const initOffset =
@@ -4396,6 +4579,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
             gen: interactionGen,
             located: false,
             correcting: false,
+            estimated: false,
           };
         }
       }
@@ -4406,15 +4590,20 @@ window.addEventListener('message', (ev: MessageEvent) => {
       if (!binaryMode) updateFullWrapMode();
       if (initialBinaryRow !== undefined) {
         updateSpacerHeight(); // scrollToY reads the current capped spacer height
-        scroller.scrollTop = scrollToY(initialBinaryRow);
+        setScrollerTop(scrollToY(initialBinaryRow));
       }
       relayout();
       applyFontSize(m.fontSize); // persisted zoom lands before the first paint
       if (pendingInitialLocate !== null && !fullWrap) {
         // Ask for the batch starting at the line containing the offset; the
-        // lines handler binary-searches it and re-anchors before painting.
-        // fullWrap loads every line anyway and resolves the offset from cache.
-        vscode.postMessage({ type: 'reqLinesAtOffset', offset: pendingInitialLocate.offset, count: 60 });
+        // host answers with an in-progress line estimate when the target lies
+        // beyond the scanned prefix, else an exact lines batch.
+        vscode.postMessage({
+          type: 'reqLinesAtOffset',
+          offset: pendingInitialLocate.offset,
+          count: LOCATE_LINES_BATCH,
+          initialLocate: true,
+        });
       }
       break;
     }
@@ -4462,7 +4651,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       pendingWrapJumpLine = null;
       if (binaryMode) {
         relayout();
-        scroller.scrollTop = scrollToY(top);
+        setScrollerTop(scrollToY(top));
         render();
         break;
       }
@@ -4480,12 +4669,65 @@ window.addEventListener('message', (ev: MessageEvent) => {
       }
       if (wrapChanged || wrapLayoutChanged || rowH !== prevRowH) {
         relayout();
-        scroller.scrollTop = scrollToY(top);
+        setScrollerTop(scrollToY(top));
         render();
       } else {
         render();
       }
       wrapLayoutChanged = false;
+      break;
+    }
+    case 'initialEstimate': {
+      const p = pendingInitialLocate;
+      if (
+        p &&
+        p.gen === interactionGen &&
+        p.offset === m.offset &&
+        p.located === false
+      ) {
+        if (typeof m.totalLines === 'number' && Number.isFinite(m.totalLines) && m.totalLines > 0) {
+          totalLines = m.totalLines;
+        }
+        const line = Math.max(0, Math.min(Math.floor(m.line), Math.max(0, totalLines - 1)));
+        p.located = true;
+        p.estimated = true;
+        p.correcting = false;
+        // Show the estimate label first so any toolbar reflow is included in
+        // the clientHeight scrollToY reads for the programmatic jump.
+        updateToolbar();
+        updateSpacerHeight();
+        setScrollerTop(scrollToY(line));
+        pendingReloadWrapAnchor = null;
+        pendingWrapJumpLine =
+          wrapPerLine() && line < WRAP_TRACK_MAX && line >= rowTops.length
+            ? { line, gen: p.gen, frac: 0 }
+            : null;
+        render();
+        if (scanDone) requestInitialCorrection(p);
+      }
+      break;
+    }
+    case 'lineOffset': {
+      const p = pendingModeLocate;
+      if (!p || p.line !== m.line) break;
+      pendingModeLocate = null;
+      const currentLine = Math.max(0, firstVisible());
+      if (currentLine === p.line) {
+        const off =
+          typeof m.offset === 'number' && Number.isFinite(m.offset) && m.offset >= 0
+            ? Math.floor(m.offset)
+            : 0;
+        sendModeToggle(p.target, currentLine, off, topLineInnerByteOffset(currentLine));
+      } else {
+        const off = topByteOffsetForSwitch();
+        if (off !== null) {
+          sendModeToggle(p.target, currentLine, off, topLineInnerByteOffset(currentLine));
+        } else {
+          pendingModeLocate = { target: p.target, line: currentLine };
+          vscode.postMessage({ type: 'lineOffsetRequest', line: currentLine });
+        }
+      }
+      updateToolbar();
       break;
     }
     case 'lines': {
@@ -4541,7 +4783,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
             const line = Math.max(0, Math.min(nav.line, Math.max(0, totalLines - 1)));
             if (line < WRAP_TRACK_MAX && line < lineOffsets.length && lineOffsets[line] >= 0) {
               pendingReloadWrapAnchor = null;
-              scroller.scrollTop = scrollTopForLineFrac(line, nav.frac);
+              setScrollerTop(scrollTopForLineFrac(line, nav.frac));
             }
           }
         }
@@ -4553,7 +4795,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
             const line = Math.max(0, Math.min(nav.line, Math.max(0, totalLines - 1)));
             if (line < WRAP_TRACK_MAX && line < lineOffsets.length && lineOffsets[line] >= 0) {
               pendingWrapJumpLine = null;
-              scroller.scrollTop = scrollTopForLineFrac(line, nav.frac);
+              setScrollerTop(scrollTopForLineFrac(line, nav.frac));
             }
           }
         }
@@ -4576,10 +4818,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
         !binaryMode &&
         pendingInitialLocate &&
         pendingInitialLocate.gen === interactionGen &&
-        pendingInitialLocate.located &&
         !pendingInitialLocate.correcting
       ) {
-        requestInitialCorrection(pendingInitialLocate);
+        if (pendingInitialLocate.located && !pendingInitialLocate.estimated) {
+          // Initial batch found the exact line while scanning: no correction.
+          pendingInitialLocate = null;
+        } else {
+          requestInitialCorrection(pendingInitialLocate);
+        }
       }
       break;
     case 'searchProgress':
@@ -4649,7 +4895,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       if (binaryMode) {
         curHit = m.index;
         pendingMark = null; // no decoded text marks in byte space
-        scroller.scrollTop = scrollToY(m.line); // m.line is the hex row
+        setScrollerTop(scrollToY(m.line)); // m.line is the hex row
         render();
         updateToolbar();
         break;
@@ -4672,14 +4918,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
         updateToolbar();
         break;
       }
-      scroller.scrollTop = scrollToY(m.line);
+      setScrollerTop(scrollToY(m.line));
       bumpInteractionGen();
       pendingReloadWrapAnchor = null;
       pendingWrapJumpLine =
         wrapPerLine() && m.line < WRAP_TRACK_MAX && m.line >= rowTops.length
           ? { line: m.line, gen: interactionGen, frac: 0 }
           : null;
-      vscode.postMessage({ type: 'reqLinesAtOffset', offset: m.offset, count: 60 });
+      vscode.postMessage({ type: 'reqLinesAtOffset', offset: m.offset, count: LOCATE_LINES_BATCH });
       updateToolbar();
       break;
     }
@@ -4693,7 +4939,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
         if (fullLinesReady) scrollToFullLine(m.line);
         break;
       }
-      scroller.scrollTop = scrollToY(m.line);
+      setScrollerTop(scrollToY(m.line));
       pendingWrapJumpLine =
         wrapPerLine() && m.line < WRAP_TRACK_MAX && m.line >= rowTops.length
           ? { line: m.line, gen: interactionGen, frac: 0 }
@@ -4725,17 +4971,22 @@ window.addEventListener('message', (ev: MessageEvent) => {
       lineCache.set(m.line, { text: m.text, total: m.total, offset: prev?.offset ?? 0 });
       tokenCache.delete(m.line);
       // Variable-length host edit (replace / line edit): every later byte
-      // offset moved by byteDelta. Shift the wrap table so spans (and row
-      // heights) stay true, then only recompute the rowTops suffix below the
-      // edited line (the edited line's own start offset is unchanged).
+      // offset moved by byteDelta — shift both the line-offset table and every
+      // cached line entry after the edited line, so top-line offset lookups
+      // (mode-switch location) stay truthful in all render paths.
       let relaidOut = false;
       const ex = m as typeof m & { byteDelta?: number };
-      if (wrapPerLine() && lineOffsets[m.line] >= 0) {
-        if (typeof ex.byteDelta === 'number' && ex.byteDelta !== 0) {
-          for (let i = m.line + 1; i < lineOffsets.length; i++) {
-            if (lineOffsets[i] >= 0) lineOffsets[i] += ex.byteDelta;
-          }
+      const byteDelta =
+        typeof ex.byteDelta === 'number' && Number.isFinite(ex.byteDelta) ? ex.byteDelta : 0;
+      if (byteDelta !== 0) {
+        for (let i = m.line + 1; i < lineOffsets.length; i++) {
+          if (lineOffsets[i] >= 0) lineOffsets[i] += byteDelta;
         }
+        for (const [ln, entry] of lineCache) {
+          if (ln > m.line) entry.offset += byteDelta;
+        }
+      }
+      if (wrapPerLine() && lineOffsets[m.line] >= 0) {
         visOverrides.delete(m.line);
         recomputeSampleForLine(m.line);
         const newLen = lineDisplayLengthAt(m.line);
@@ -4858,7 +5109,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
             ? { line: top, gen: interactionGen, frac: reloadAnchor?.frac ?? 0 }
             : null;
         updateSpacerHeight();
-        scroller.scrollTop = scrollTopForLineFrac(top, reloadAnchor?.frac ?? 0);
+        setScrollerTop(scrollTopForLineFrac(top, reloadAnchor?.frac ?? 0));
         wrapLayoutChanged = false;
         render();
       }
@@ -5264,7 +5515,7 @@ async function binaryProbeResetTop(): Promise<Record<string, unknown>> {
   anchorByte = -1;
   focusByte = -1;
   dragging = false;
-  scroller.scrollTop = 0;
+  setScrollerTop(0);
   render();
   await binaryProbeWaitTopCells();
   render();
@@ -5383,7 +5634,7 @@ async function binaryProbeDragLarge(params: Record<string, unknown>): Promise<Re
       x = startPt.x + (endPt.x - startPt.x) * t;
       y = startPt.y + (endPt.y - startPt.y) * t;
     } else {
-      scroller.scrollTop = scroller.scrollTop + rowsPerScroll * rowH;
+      setScrollerTop(scroller.scrollTop + rowsPerScroll * rowH);
       rowsScrolled += rowsPerScroll;
       render();
       x = endPt.x;
@@ -5475,7 +5726,7 @@ async function binaryProbeDragBatch(params: Record<string, unknown>): Promise<Re
 async function binaryProbeLoadingClick(params: Record<string, unknown>): Promise<Record<string, unknown>> {
   await binaryProbeResetTop();
   const targetRow = Math.max(0, Math.min(totalLines - 10, Math.floor(binaryProbeParamNumber(params, 'targetRow', 3000))));
-  scroller.scrollTop = scrollToY(targetRow);
+  setScrollerTop(scrollToY(targetRow));
   render();
   const scRect = scroller.getBoundingClientRect();
   const x = Math.round((scRect.left + Math.min(scRect.width - BINARY_PROBE_LOADING_RIGHT_INSET, BINARY_PROBE_LOADING_X)) * 10) / 10;
@@ -5517,7 +5768,7 @@ async function binaryProbeLoadingClick(params: Record<string, unknown>): Promise
 async function binaryProbeBoundsDrag(params: Record<string, unknown>): Promise<Record<string, unknown>> {
   await binaryProbeResetTop();
   const targetRow = Math.max(0, Math.min(totalLines - 60, Math.floor(binaryProbeParamNumber(params, 'targetRow', 10))));
-  scroller.scrollTop = scrollToY(targetRow);
+  setScrollerTop(scrollToY(targetRow));
   render();
   const deadline = Date.now() + 2500;
   let rows = binaryProbeIntersectingRows();
@@ -5708,7 +5959,7 @@ async function binaryProbeStickyGutter(params: Record<string, unknown>): Promise
   await binaryProbeResetTop();
   const requestedScrollLeft = Math.max(0, binaryProbeParamNumber(params, 'scrollLeft', 300));
   const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
-  scroller.scrollLeft = Math.min(requestedScrollLeft, maxLeft);
+  setScrollerLeft(Math.min(requestedScrollLeft, maxLeft));
   const scrollLeft = scroller.scrollLeft;
   const scR = scroller.getBoundingClientRect();
   const rows = binaryProbeVisibleRows();
@@ -5724,7 +5975,7 @@ async function binaryProbeStickyGutter(params: Record<string, unknown>): Promise
   const afterDown = binaryProbeSnapshot();
   const up = binaryProbeDispatch('pointerup', binaryProbeTargetAt(x, y), x, y, 0, 0, false);
   const afterUp = binaryProbeSnapshot();
-  scroller.scrollLeft = 0;
+  setScrollerLeft(0);
   return {
     requestedScrollLeft,
     scrollLeft,
@@ -5794,6 +6045,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
           data = {
             binary: binaryMode,
             label,
+            title: modeToggleBtn.title,
             toolbarFirst: toolbar.firstElementChild === modeToggleBtn,
           };
           window.setTimeout(() => modeToggleBtn.click(), 0);

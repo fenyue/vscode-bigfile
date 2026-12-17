@@ -4,7 +4,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { ChunkReader, RandomReadFile } from '../chunkReader.js';
-import { LineIndexer, detectEncoding, bomLengthFor } from '../lineIndex.js';
+import {
+  LineIndexer,
+  detectEncoding,
+  bomLengthFor,
+  offsetOfLineFromSamples,
+  estimateLineForOffset,
+} from '../lineIndex.js';
 import type { TextEncoding } from '../protocol.js';
 import { decodeTextRaw } from '../encoding.js';
 
@@ -101,6 +107,75 @@ test('sampling boundary matrix: sampleEvery-1 / sampleEvery / sampleEvery+1 line
         fs.rmSync(path.dirname(file), { recursive: true, force: true });
       }
     }
+  }
+});
+
+test('offsetOfLineFromSamples: exact samples, interpolation, extrapolation and scanDone tail', () => {
+  const samples = [0, 100, 200];
+  assert.equal(offsetOfLineFromSamples(samples, 10, 0, 500), 0);
+  assert.equal(offsetOfLineFromSamples(samples, 10, -5, 500), 0);
+  assert.equal(offsetOfLineFromSamples(samples, 10, 10, 500), 100);
+  assert.equal(offsetOfLineFromSamples(samples, 10, 20, 500), 200);
+  assert.equal(offsetOfLineFromSamples(samples, 10, 5, 500), 50);
+  assert.equal(offsetOfLineFromSamples(samples, 10, 15, 500), 150);
+  // Scanning beyond the last sample extrapolates from the last interval.
+  assert.equal(offsetOfLineFromSamples(samples, 10, 25, 500, true), 250);
+  assert.equal(offsetOfLineFromSamples(samples, 10, 35, 500, true), 350);
+  // Legacy scanDone tail interpolates toward endOffset.
+  assert.equal(offsetOfLineFromSamples(samples, 10, 30, 500, false), 500);
+  assert.equal(offsetOfLineFromSamples([], 10, 5, 500), 0);
+});
+
+test('estimateLineForOffset: interpolates, extrapolates, clamps and falls back to file size', () => {
+  const samples = [0, 100, 200];
+  assert.equal(estimateLineForOffset(samples, 10, 0, 100, 1000), 0);
+  assert.equal(estimateLineForOffset(samples, 10, 50, 100, 1000), 5);
+  assert.equal(estimateLineForOffset(samples, 10, 100, 100, 1000), 10);
+  assert.equal(estimateLineForOffset(samples, 10, 150, 100, 1000), 15);
+  // Offset beyond the last sample: extrapolate using its interval, clamp to totalLines-1.
+  assert.equal(estimateLineForOffset(samples, 10, 250, 100, 1000), 25);
+  assert.equal(estimateLineForOffset(samples, 10, 250, 20, 1000), 19);
+  // Fewer than two samples: proportional to file size.
+  assert.equal(estimateLineForOffset([0], 10, 500, 100, 1000), 50);
+  assert.equal(estimateLineForOffset([0], 10, 750, 100, 1000), 75);
+  assert.equal(estimateLineForOffset([0], 10, 500, 100, 0), 0);
+  // Invalid inputs never throw.
+  assert.equal(estimateLineForOffset([], 0, Number.NaN, 0, 0), 0);
+});
+
+test('LineIndexer: exact lineOffsetAt, offset scan prefix and in-scan estimate', async () => {
+  const names = Array.from({ length: 200 }, (_, i) => `line-${String(i).padStart(3, '0')}`);
+  const content = Buffer.from(names.join('\n') + '\n');
+  const starts: number[] = [];
+  let acc = 0;
+  for (const nm of names) {
+    starts.push(acc);
+    acc += Buffer.byteLength(nm, 'utf8') + 1;
+  }
+  const { indexer, reader, file } = await makeIndex(content, { sampleEvery: 8 });
+  try {
+    assert.equal(indexer.scanDone, true);
+    assert.equal(indexer.isOffsetScanned(0), true);
+    assert.equal(indexer.isOffsetScanned(content.length + 100), true);
+    for (let line = 0; line < names.length; line += 17) {
+      assert.equal(await indexer.lineOffsetAt(line), starts[line], `lineOffsetAt(${line})`);
+    }
+    assert.equal(await indexer.lineOffsetAt(199), starts[199]);
+    // estimateLineAtOffset returns the containing line for uniform lines.
+    const uniform = Buffer.from(Array.from({ length: 100 }, () => 'abcdefghij').join('\n') + '\n');
+    const uni = await makeIndex(uniform, { sampleEvery: 8 });
+    try {
+      for (const line of [0, 1, 7, 8, 37, 99]) {
+        const offset = line * 11;
+        assert.equal(uni.indexer.estimateLineAtOffset(offset), line, `uniform estimate line ${line}`);
+      }
+    } finally {
+      uni.reader.close();
+      fs.rmSync(path.dirname(uni.file), { recursive: true, force: true });
+    }
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
   }
 });
 
