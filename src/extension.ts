@@ -19,6 +19,15 @@ function parseBytesPerRow(v: unknown): number {
   return v === 8 || v === 16 || v === 32 ? v : 16;
 }
 
+/** 0 = unlimited display (default); an explicit positive value still truncates
+ * (floored to the legacy 16-char minimum). Invalid/negative values fall back to
+ * the default unlimited display. */
+function parseMaxLineDisplayChars(v: unknown): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.max(16, Math.floor(n));
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const S = loadStrings(vscode.env.language);
 
@@ -26,7 +35,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const cfg = vscode.workspace.getConfiguration('viewbigfile');
     return {
       autoOpenThresholdMB: Number(cfg.get('autoOpenThresholdMB', 100)) || 0,
-      maxLineDisplayChars: Math.max(16, Math.floor(Number(cfg.get('maxLineDisplayChars', 2000)) || 2000)),
+      maxLineDisplayChars: parseMaxLineDisplayChars(cfg.get('maxLineDisplayChars', 0)),
       encoding: String(cfg.get('encoding', 'auto')),
       syntaxHighlight: cfg.get<boolean>('syntaxHighlight', true) !== false,
       wordWrap: cfg.get<boolean>('wordWrap', true) !== false,

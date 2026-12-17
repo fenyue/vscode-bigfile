@@ -184,7 +184,7 @@
         },
         "viewbigfile.maxLineDisplayChars": {
           "type": "number",
-          "default": 2000,
+          "default": 0,
           "description": "%viewbigfile.maxLineDisplayChars.description%"
         },
         "viewbigfile.encoding": {

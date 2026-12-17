@@ -101,7 +101,8 @@ export interface InitMsg {
 export interface LinesMsg {
   type: 'lines';
   firstLine: number;
-  /** Host-side truncated line text (≤ maxLineDisplayChars chars). */
+  /** Host-side truncated line text (≤ maxLineDisplayChars chars); unlimited
+   * mode delivers short lines complete and long lines as a bounded prefix. */
   lines: string[];
   /** Full char count per line, or -1 when the line exceeds the fetch cap. */
   totals: number[];
@@ -109,6 +110,11 @@ export interface LinesMsg {
   offsets: number[];
   totalLines: number;
   scanDone: boolean;
+  /** Unlimited display: true when lines[i] is only a slice of the line and the
+   * rest must be requested through reqLineSlice. */
+  partial?: boolean[];
+  /** Content bytes per line (excluding terminator), for wrap layout estimates. */
+  contentBytes?: number[];
 }
 export interface ScanProgressMsg {
   type: 'scanProgress';
@@ -210,6 +216,20 @@ export interface ToastMsg {
   kind: 'info' | 'warn' | 'error';
 }
 
+/** On-demand text slice of one (possibly very long) line. Char offsets are
+ * UTF-16 code units of the decoded line. */
+export interface LineSliceMsg {
+  type: 'lineSlice';
+  id: number;
+  line: number;
+  charStart: number;
+  text: string;
+  /** Full char count of the line, or -1 when unknown (multibyte). */
+  total: number;
+  /** True when this slice reaches the end of the line. */
+  done: boolean;
+}
+
 export type HostToWebviewMsg =
   | InitMsg
   | LinesMsg
@@ -227,6 +247,7 @@ export type HostToWebviewMsg =
   | ToastMsg
   | LineOffsetMsg
   | InitialEstimateMsg
+  | LineSliceMsg
   | { type: 'openSearch' }
   | { type: 'openGoto' }
   | { type: 'doSearchNext' }
@@ -306,6 +327,28 @@ export interface SetFontSizeMsg {
   size: number;
 }
 
+/** Ask the host for a text slice of a long line (only emitted for sliced rows). */
+export interface ReqLineSliceMsg {
+  type: 'reqLineSlice';
+  id: number;
+  line: number;
+  charStart: number;
+  charCount: number;
+  mode?: 'text' | 'binary';
+}
+
+/** Copy a character range across lines; the host fills in complete line text
+ * (expanding sliced endpoints when asked) and writes it to the clipboard. */
+export interface CopyRangeTextMsg {
+  type: 'copyRangeText';
+  fromLine: number;
+  fromChar: number;
+  toLine: number;
+  toChar: number;
+  expandFrom?: boolean;
+  expandTo?: boolean;
+}
+
 /** T12a: toolbar button / host mode-switch request reports the current mode
  * target, the top visible row's start byte offset, and the webview dirty flag.
  * The host re-resolves the offset from `topLine` + `topLineInnerOffset` after
@@ -339,4 +382,6 @@ export type WebviewToHostMsg =
   | GotoLineRequestMsg
   | SetWordWrapMsg
   | SetFontSizeMsg
-  | ToggleModeMsg;
+  | ToggleModeMsg
+  | ReqLineSliceMsg
+  | CopyRangeTextMsg;

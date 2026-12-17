@@ -13,9 +13,11 @@ import {
   lineToScroll,
   maxDisplayBytesFor,
   newlineBytesOf,
+  pickEvictionLines,
   scrollToLine,
   seedWrapTops,
   shouldUseFullWrap,
+  sliceRangeForVisualBand,
   spacerHeight,
   maxScrollOf,
   textColumns,
@@ -518,4 +520,47 @@ test('wrapStateOf/wrapStateChanged: any wrap toggle flips the state machine', ()
   // fullWrap only counts while wordWrap is on.
   assert.equal(wrapStateOf(false, 0, true).fullWrap, false);
   assert.equal(wrapStateChanged(wrapStateOf(false, 0, false), wrapStateOf(false, 0, true)), false);
+});
+
+test('unlimited display (maxChars = 0): full column/length branches + slice window mapping', () => {
+  // cap=0 formatting branch: no truncation for any encoding family.
+  assert.equal(displayLengthOfLine(5001, 0, 'windows-1252'), 5000);
+  assert.equal(displayLengthOfLine(4002, 0, 'utf16le', 2, 2), 4000);
+  assert.equal(displayLengthOfLine(1002, 0, 'utf16be', 2, 1), 500);
+  assert.equal(displayLengthOfLine(6001, 0, 'utf8', 3, 2), 4000);
+  assert.equal(displayLengthOfLine(1001, 0, 'gbk', 2, 2), 1000);
+  // visLinesOf uncapped branch allocates the full column estimate.
+  assert.equal(visLinesOf(1_000_000, 100, 0), 10_000);
+  assert.equal(visLinesOf(4_000, 40, 0), 100);
+  assert.equal(visLinesOf(0, 40, 0), 1);
+  assert.equal(visLinesOf(1e12, 1, 0), 1_500_000, 'pathological line hits the safety cap');
+  // Positive caps still truncate (explicit user cap keeps legacy behavior).
+  assert.equal(displayLengthOfLine(6001, 2000, 'windows-1252'), 2000);
+  assert.equal(visLinesOf(1_000_000, 100, 2000), Math.min(100, Math.max(100, Math.ceil(4000 / 100) + 2)));
+  // sliceRangeForVisualBand: margins around the visible band, snap to tail.
+  const mid = sliceRangeForVisualBand(1000, 10, 2, 4, 10);
+  assert.deepEqual(mid, { start: 190, end: 410 });
+  const tail = sliceRangeForVisualBand(1000, 10, 8, 10, 10);
+  assert.equal(tail.end, 1000, 'reaching the last visual lines snaps to line end');
+  assert.equal(tail.start, 790);
+  assert.deepEqual(sliceRangeForVisualBand(0, 10, 0, 1, 10), { start: 0, end: 0 });
+  const clamped = sliceRangeForVisualBand(50, 5, 0, 99, 1000);
+  assert.deepEqual(clamped, { start: 0, end: 50 });
+});
+
+test('pickEvictionLines: longest entries leave first, visible window is never evicted', () => {
+  const entries = [
+    { line: 0, chars: 100 },
+    { line: 1, chars: 50_000 },
+    { line: 2, chars: 10 },
+    { line: 3, chars: 20_000 },
+    { line: 4, chars: 30_000 },
+  ];
+  // Under limit -> nothing evicted.
+  assert.deepEqual(pickEvictionLines(entries, 0, 2, 200_000, 100_000), []);
+  // Visible [0,2) protects lines 0-1 even though line 1 is longest.
+  const dropped = pickEvictionLines(entries, 0, 2, 60_000, 40_000);
+  assert.deepEqual(dropped, [4, 3, 2], 'longest non-visible lines evicted until target');
+  // Zero limit disables char eviction safely.
+  assert.deepEqual(pickEvictionLines(entries, 0, 2, 0, 0), []);
 });

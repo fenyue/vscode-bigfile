@@ -70,6 +70,11 @@ export const MAX_DISPLAY_COLS_PER_CHAR = 2;
  * derived from the maximum display columns (maxChars × wide-column factor,
  * default 2 for CJK/UTF-16) so narrow viewports and high zoom never truncate
  * the allocation and overflow hidden. */
+/** Safety ceiling for an unlimited line's visual-line allocation (~1.5M rows,
+ * still below Chromium's element-height limit) — only hit by pathological
+ * lines on extremely narrow viewports. */
+export const UNLIMITED_VIS_LINES_CAP = 1_500_000;
+
 export function visLinesOf(
   lineLength: number,
   effectiveChars: number,
@@ -78,6 +83,10 @@ export function visLinesOf(
 ): number {
   const b = Number.isFinite(lineLength) && lineLength > 0 ? lineLength : 0;
   const e = Number.isFinite(effectiveChars) && effectiveChars > 0 ? effectiveChars : 1;
+  // Explicit 0 = unlimited display (R6): allocate by the full column estimate.
+  if (maxChars === 0) {
+    return Math.min(UNLIMITED_VIS_LINES_CAP, Math.max(1, Math.ceil(b / e)));
+  }
   const mc = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : MAX_LINE_DISPLAY_CHARS_DEFAULT;
   const maxCols =
     typeof maxDisplayCols === 'number' && Number.isFinite(maxDisplayCols) && maxDisplayCols > 0
@@ -151,12 +160,19 @@ export function displayLengthOfLine(
 ): number {
   const content = contentBytesOf(spanBytes, encoding);
   if (content <= 0) return 0;
+  const cp = clampRatio(colsPerChar, 0.5, 4, DEFAULT_COLS_PER_CHAR);
+  const family = encodingFamilyOf(encoding);
+  // Explicit 0 = unlimited display (R6): no maxChars truncation cap.
+  if (maxChars === 0) {
+    if (family === 'single') return content;
+    if (family === 'utf16') return (content / 2) * cp;
+    const bpc = clampRatio(bytesPerChar, 1, 4, DEFAULT_BYTES_PER_CHAR);
+    return (content / bpc) * cp;
+  }
   const mc =
     Number.isFinite(maxChars) && maxChars > 0
       ? Math.floor(maxChars)
       : MAX_LINE_DISPLAY_CHARS_DEFAULT;
-  const cp = clampRatio(colsPerChar, 0.5, 4, DEFAULT_COLS_PER_CHAR);
-  const family = encodingFamilyOf(encoding);
   if (family === 'single') {
     return Math.min(content, mc);
   }
@@ -167,6 +183,62 @@ export function displayLengthOfLine(
   const bpc = clampRatio(bytesPerChar, 1, 4, DEFAULT_BYTES_PER_CHAR);
   const chars = Math.min(content / bpc, mc);
   return chars * cp;
+}
+
+/**
+ * Character window to render for a sliced long line: maps the visible visual
+ * band (in estimated visual lines) to char offsets, adds `marginChars` on both
+ * sides, and snaps to the line end when the band reaches the last visual line.
+ * Pure so the slicing math is unit-testable without a DOM.
+ */
+export function sliceRangeForVisualBand(
+  totalChars: number,
+  totalVisLines: number,
+  firstVis: number,
+  lastVis: number,
+  marginChars: number,
+): { start: number; end: number } {
+  const total = Number.isFinite(totalChars) && totalChars > 0 ? Math.floor(totalChars) : 0;
+  if (total <= 0) return { start: 0, end: 0 };
+  const vis = Number.isFinite(totalVisLines) && totalVisLines > 0 ? totalVisLines : 1;
+  const margin = Number.isFinite(marginChars) && marginChars > 0 ? Math.floor(marginChars) : 0;
+  const firstClamped = Math.max(0, Math.min(vis, Math.floor(Number.isFinite(firstVis) ? firstVis : 0)));
+  const lastClamped = Math.max(firstClamped, Math.min(vis, Math.ceil(Number.isFinite(lastVis) ? lastVis : firstClamped)));
+  const charsPerVis = total / vis;
+  let start = Math.floor(firstClamped * charsPerVis) - margin;
+  let end = Math.ceil(lastClamped * charsPerVis) + margin;
+  if (lastClamped >= vis - 2) end = total;
+  start = Math.max(0, Math.min(total, start));
+  end = Math.max(start, Math.min(total, end));
+  return { start, end };
+}
+
+/**
+ * Pick evicted lines from a char-budgeted line cache: longest entries leave
+ * first, skipping the visible window, until the remaining char total fits the
+ * target. Pure helper shared with the webview cache trimmer.
+ */
+export function pickEvictionLines(
+  entries: readonly { line: number; chars: number }[],
+  visibleLo: number,
+  visibleHi: number,
+  charLimit: number,
+  targetChars: number,
+): number[] {
+  let chars = 0;
+  for (const e of entries) chars += Math.max(0, e.chars);
+  const target = Number.isFinite(targetChars) && targetChars > 0 ? targetChars : charLimit * 0.75;
+  if (!(charLimit > 0) || chars <= charLimit) return [];
+  const candidates = entries
+    .filter((e) => !(e.line >= visibleLo && e.line < visibleHi) && e.chars > 0)
+    .sort((a, b) => b.chars - a.chars || a.line - b.line);
+  const out: number[] = [];
+  for (const c of candidates) {
+    if (chars <= target) break;
+    out.push(c.line);
+    chars -= c.chars;
+  }
+  return out;
 }
 
 /** Wrap layout inputs whose change requires a relayout + top-line re-anchor. */

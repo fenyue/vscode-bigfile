@@ -8,6 +8,8 @@ import {
   LineIndexer,
   detectEncoding,
   bomLengthFor,
+  estimateLineForOffsetAdaptive,
+  offsetOfLineFromAdaptiveSamples,
   offsetOfLineFromSamples,
   estimateLineForOffset,
 } from '../lineIndex.js';
@@ -669,6 +671,220 @@ test('spanCache: UTF-16 path replays cached spans without re-walking chunks', as
       contentBytes: 4 * 2,
       terminatorBytes: 2,
     });
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+// ---- T12b: adaptive sampling, UTF-16 chunked newline search, sliced reads ----
+
+test('adaptive sampling pure helpers: interpolation, scan-time extrapolation, tail fit', () => {
+  const samples = [0, 1000, 2500];
+  const lines = [0, 100, 250];
+  assert.equal(offsetOfLineFromAdaptiveSamples(samples, lines, 0, 10000, 1000), 0);
+  assert.equal(offsetOfLineFromAdaptiveSamples(samples, lines, 100, 10000, 1000), 1000, 'exact on sample');
+  assert.equal(offsetOfLineFromAdaptiveSamples(samples, lines, 50, 10000, 1000), 500, 'interpolates bracket');
+  assert.equal(offsetOfLineFromAdaptiveSamples(samples, lines, 175, 10000, 1000), 1750);
+  assert.equal(offsetOfLineFromAdaptiveSamples(samples, lines, 300, 10000, 1000, true), 3000, 'scan-time last-interval extrapolation');
+  const expectedTail = Math.round(2500 + ((300 - 250) / (999 - 250)) * (10000 - 2500));
+  assert.equal(offsetOfLineFromAdaptiveSamples(samples, lines, 300, 10000, 1000, false), expectedTail);
+  assert.equal(estimateLineForOffsetAdaptive(samples, lines, 0, 1000, 10000), 0);
+  assert.equal(estimateLineForOffsetAdaptive(samples, lines, 500, 1000, 10000), 50);
+  assert.equal(estimateLineForOffsetAdaptive(samples, lines, 1750, 1000, 10000), 175);
+  assert.equal(estimateLineForOffsetAdaptive(samples, lines, 3000, 1000, 10000), 300, 'beyond last sample uses last interval');
+});
+
+test('adaptive indexer (default, >1MB): far-offset lookup is exact and reads stay bounded', async () => {
+  const lens = [100, 200, 300, 400];
+  const lines: string[] = [];
+  const offsets: number[] = [];
+  let off = 0;
+  for (let i = 0; i < 8000; i++) {
+    offsets.push(off);
+    const s = String.fromCharCode(97 + (i % 26)).repeat(lens[i % 4]);
+    lines.push(s);
+    off += s.length + 1;
+  }
+  const content = Buffer.from(lines.join('\n') + '\n');
+  assert.ok(content.length > 1.5 * 1024 * 1024, 'fixture must span several 1MB sample intervals');
+  const file = tmpFile(content);
+  const counting = new CountingReader(new ChunkReader(file));
+  // No sampleEvery option -> byte-adaptive default layout.
+  const indexer = new LineIndexer(counting, 'utf8', { bomLength: 0 });
+  try {
+    await indexer.startScan();
+    assert.equal(indexer.totalLines, 8000);
+    counting.reads = 0;
+    counting.bytes = 0;
+    const target = 7000;
+    const r = await indexer.getLinesAtOffset(offsets[target], 2);
+    assert.equal(r.firstLine, target);
+    assert.equal(r.lines[0], lines[target]);
+    assert.equal(r.lines[1], lines[target + 1]);
+    assert.ok(counting.bytes > 0);
+    assert.ok(counting.bytes <= 4 * 1024 * 1024, `adaptive jump read ${counting.bytes} bytes (must stay bounded)`);
+    const o0 = indexer.offsetOfLine(7000);
+    const o1 = indexer.offsetOfLine(7001);
+    assert.ok(o0 <= o1 && o1 <= content.length, 'offsets remain monotone and in range');
+  } finally {
+    counting.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
+test('UTF-16LE/BE: CRLF and lone CR straddling the 256KB chunk boundary keep span semantics', async () => {
+  const CHUNK_BYTES = 256 * 1024;
+  const UNITS_IN_CHUNK = CHUNK_BYTES / 2;
+  const pack = (enc: TextEncoding, units: number[]): Buffer => {
+    const buf = Buffer.alloc(2 + units.length * 2);
+    if (enc === 'utf16le') {
+      buf[0] = 0xff;
+      buf[1] = 0xfe;
+    } else {
+      buf[0] = 0xfe;
+      buf[1] = 0xff;
+    }
+    for (let i = 0; i < units.length; i++) {
+      if (enc === 'utf16le') buf.writeUInt16LE(units[i], 2 + i * 2);
+      else buf.writeUInt16BE(units[i], 2 + i * 2);
+    }
+    return buf;
+  };
+  for (const enc of ['utf16le', 'utf16be'] as const) {
+    // CRLF case: CR is the last code unit of the first 256KB read chunk.
+    {
+      const units: number[] = [];
+      for (let i = 0; i < UNITS_IN_CHUNK - 1; i++) units.push(0x61);
+      units.push(0x0d, 0x0a);
+      for (let i = 0; i < 1000; i++) units.push(0x62);
+      units.push(0x0a);
+      const { indexer, reader, file } = await makeIndex(pack(enc, units), {
+        encoding: enc,
+        bomLength: 2,
+        sampleEvery: 10,
+      });
+      try {
+        assert.equal(indexer.totalLines, 2);
+        const batch = await indexer.getLines(0, 2);
+        assert.equal(batch.lines[0].length, UNITS_IN_CHUNK - 1);
+        assert.equal(batch.lines[1], 'b'.repeat(1000));
+        assert.deepEqual(await indexer.lineSpan(0), {
+          offset: 2,
+          contentBytes: (UNITS_IN_CHUNK - 1) * 2,
+          terminatorBytes: 4,
+        });
+        assert.deepEqual(await indexer.lineSpan(1), {
+          offset: 2 + (UNITS_IN_CHUNK + 1) * 2,
+          contentBytes: 1000 * 2,
+          terminatorBytes: 2,
+        });
+      } finally {
+        reader.close();
+        fs.rmSync(path.dirname(file), { recursive: true, force: true });
+      }
+    }
+    // Lone CR case: CR at the chunk end is followed by a non-LF code unit.
+    {
+      const units: number[] = [];
+      for (let i = 0; i < UNITS_IN_CHUNK - 1; i++) units.push(0x61);
+      units.push(0x0d);
+      for (let i = 0; i < 10; i++) units.push(0x63);
+      units.push(0x0a, 0x64);
+      const { indexer, reader, file } = await makeIndex(pack(enc, units), {
+        encoding: enc,
+        bomLength: 2,
+        sampleEvery: 10,
+      });
+      try {
+        assert.equal(indexer.totalLines, 3);
+        const batch = await indexer.getLines(0, 3);
+        assert.equal(batch.lines[0].length, UNITS_IN_CHUNK - 1);
+        assert.equal(batch.lines[1], 'c'.repeat(10));
+        assert.equal(batch.lines[2], 'd');
+        assert.deepEqual(await indexer.lineSpan(0), {
+          offset: 2,
+          contentBytes: (UNITS_IN_CHUNK - 1) * 2,
+          terminatorBytes: 2,
+        });
+      } finally {
+        reader.close();
+        fs.rmSync(path.dirname(file), { recursive: true, force: true });
+      }
+    }
+  }
+});
+
+test('getLinesSliced / getLineSlice: long single-byte and UTF-16 lines slice exactly', async () => {
+  // > FULL_RELOAD_DIRECT_BYTES (256KB) so long lines arrive as bounded prefixes.
+  const longChars = 300000;
+  const body = Buffer.alloc(longChars + 1 + 20);
+  body.fill(0x61);
+  body[0] = 0x41; // 'A'
+  body[longChars] = 0x0a;
+  body.fill(0x62, longChars + 1);
+  const { indexer, reader, file } = await makeIndex(body, { encoding: 'windows-1252', sampleEvery: 1024 });
+  try {
+    const sliced = await indexer.getLinesSliced(0, 2, 1000);
+    assert.equal(sliced.partial[0], true);
+    assert.equal(sliced.lines[0].length, 1000);
+    assert.equal(sliced.lines[0][0], 'A');
+    assert.equal(sliced.totals[0], longChars);
+    assert.equal(sliced.contentBytes[0], longChars);
+    assert.equal(sliced.partial[1], false);
+    assert.equal(sliced.lines[1], 'b'.repeat(20));
+    const mid = await indexer.getLineSlice(0, 5000, 7);
+    assert.equal(mid.text, 'a'.repeat(7));
+    assert.equal(mid.total, longChars);
+    assert.equal(mid.done, false);
+    const tail = await indexer.getLineSlice(0, longChars - 5, 100);
+    assert.equal(tail.text, 'a'.repeat(5));
+    assert.equal(tail.done, true);
+  } finally {
+    reader.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+  const utf16Chars = 150000;
+  const utf16 = Buffer.concat([
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from('Z'.repeat(utf16Chars) + '\n', 'utf16le'),
+  ]);
+  {
+    const m = await makeIndex(utf16, { encoding: 'utf16le', bomLength: 2, sampleEvery: 1024 });
+    try {
+      const sl = await m.indexer.getLinesSliced(0, 1, 256);
+      assert.equal(sl.partial[0], true);
+      assert.equal(sl.lines[0], 'Z'.repeat(256));
+      assert.equal(sl.totals[0], utf16Chars);
+      const mid = await m.indexer.getLineSlice(0, 100000, 5);
+      assert.equal(mid.text, 'ZZZZZ');
+      assert.equal(mid.total, utf16Chars);
+      assert.equal(mid.done, false);
+      const tail = await m.indexer.getLineSlice(0, utf16Chars - 5, 100);
+      assert.equal(tail.text, 'ZZZZZ');
+      assert.equal(tail.done, true);
+    } finally {
+      m.reader.close();
+      fs.rmSync(path.dirname(m.file), { recursive: true, force: true });
+    }
+  }
+});
+
+test('adaptive scan span index: CRLF and lone CR terminators stay exact', async () => {
+  const content = Buffer.from('aa\r\nbb\rcc\nlast');
+  const file = tmpFile(content);
+  const reader = new ChunkReader(file);
+  // Omitted sampleEvery -> adaptive sampling + scan span index enabled.
+  const indexer = new LineIndexer(reader, 'utf8', { bomLength: 0 });
+  try {
+    await indexer.startScan();
+    assert.equal(indexer.totalLines, 4);
+    const all = await indexer.getLines(0, 4);
+    assert.deepEqual(all.lines, ['aa', 'bb', 'cc', 'last']);
+    assert.deepEqual(await indexer.lineSpan(0), { offset: 0, contentBytes: 2, terminatorBytes: 2 });
+    assert.deepEqual(await indexer.lineSpan(1), { offset: 4, contentBytes: 2, terminatorBytes: 1 });
+    assert.deepEqual(await indexer.lineSpan(2), { offset: 7, contentBytes: 2, terminatorBytes: 1 });
+    assert.deepEqual(await indexer.lineSpan(3), { offset: 10, contentBytes: 4, terminatorBytes: 0 });
   } finally {
     reader.close();
     fs.rmSync(path.dirname(file), { recursive: true, force: true });

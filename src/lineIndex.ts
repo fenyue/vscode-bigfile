@@ -14,7 +14,7 @@
  */
 import type { RandomReadFile } from './chunkReader.js';
 import type { TextEncoding } from './protocol.js';
-import { decodeTextRaw, newlineStep, resolveAutoEncoding, scanCompatible } from './encoding.js';
+import { decodeTextRaw, newlineStep, resolveAutoEncoding, scanCompatible, textDecoderLabel } from './encoding.js';
 
 export type { TextEncoding };
 
@@ -64,6 +64,14 @@ export interface LinesResult {
   offsets: number[];
 }
 
+/** Unlimited-display batch: `lines` carries the full text for normal lines and
+ * a bounded visible prefix for long lines (`partial[i] === true`). Full text of
+ * a partial line is fetched on demand through `getLineSlice`. */
+export interface SlicedLinesResult extends LinesResult {
+  partial: boolean[];
+  contentBytes: number[];
+}
+
 export interface ScanProgress {
   bytesDone: number;
   totalBytes: number;
@@ -79,6 +87,158 @@ const WALK_BYTE_CAP = 8 * 1024 * 1024;
 /** Bounded line → span cache; repeated getLines() over long lines answer
  * from here instead of re-walking from the nearest sample each time. */
 const SPAN_CACHE_LIMIT = 8192;
+/** Adaptive sampling: record a reference point every ~1MB of bytes, or every
+ * half the span-cache window of lines, so any jump walks at most one bracket
+ * (≤ ~1MB bytes, ≤ SPAN_CACHE_LIMIT/2 lines) and reads ≤ 16MB. */
+const SAMPLE_BYTE_INTERVAL = 1024 * 1024;
+const SAMPLE_LINE_INTERVAL = SPAN_CACHE_LIMIT / 2;
+/** Exact spans recorded for the first lines during the scan. Sparse-long-line
+ * files (ISO images) fit completely, so line-jumps read only the visible
+ * prefixes; dense files fall back to the bounded sample brackets. */
+const MAX_INDEXED_LINES = 1 << 16;
+/** Chunk size for uncached sequential reads (long line reads yield between
+ * chunks so one host event-loop turn never blocks for long). */
+const STREAM_CHUNK = 512 * 1024;
+/** Lines up to this many content bytes are delivered in full even in
+ * unlimited mode; longer lines are sliced on demand. */
+export const DIRECT_LINE_BYTES = 32 * 1024;
+/** Whole files up to this size use the natural-flow wrap view, so every line
+ * can be delivered in full (keeps sliced rendering out of the full-wrap path). */
+const FULL_RELOAD_DIRECT_BYTES = 256 * 1024;
+/** Prefix chars delivered with a sliced line batch (covers a first screen;
+ * bounded so a viewport of random UTF-16 wide chars shapes quickly). */
+export const INITIAL_SLICE_CHARS = 2048;
+/** Bounded decoded-line cache for variable-width encodings in getLineSlice. */
+const LINE_TEXT_CACHE_CHARS = 16 * 1024 * 1024;
+
+function yieldEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function greatestSampleLineIndex(sampleLines: ArrayLike<number>, n: number, line: number): number {
+  let lo = 0;
+  let hi = n - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sampleLines[mid] <= line) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/**
+ * Adaptive (non-uniform) counterpart of `offsetOfLineFromSamples`: exact on
+ * recorded sample lines, linear interpolation between samples, last-interval
+ * extrapolation while scanning, and (after scanDone) tail interpolation toward
+ * `endOffset` using `totalLines`.
+ */
+export function offsetOfLineFromAdaptiveSamples(
+  samples: ArrayLike<number>,
+  sampleLines: ArrayLike<number>,
+  line: number,
+  endOffset: number,
+  totalLines = 0,
+  extrapolate = false,
+): number {
+  const n = Math.min(samples.length, sampleLines.length);
+  if (n === 0) return 0;
+  const l = Math.floor(line);
+  if (!(l > 0)) return samples[0];
+  const k = Math.max(0, greatestSampleLineIndex(sampleLines, n, l));
+  if (sampleLines[k] === l) return samples[k];
+  if (k + 1 < n) {
+    const l0 = sampleLines[k];
+    const l1 = sampleLines[k + 1];
+    const o0 = samples[k];
+    const o1 = samples[k + 1];
+    if (l1 > l0) return Math.round(o0 + ((l - l0) / (l1 - l0)) * (o1 - o0));
+    return o0;
+  }
+  const last = n - 1;
+  const lastLine = sampleLines[last];
+  const lastOff = samples[last];
+  if (extrapolate) {
+    if (n >= 2) {
+      const dl = sampleLines[last] - sampleLines[last - 1];
+      const doff = samples[last] - samples[last - 1];
+      if (dl > 0 && doff > 0) {
+        const est = Math.round(lastOff + ((l - lastLine) * doff) / dl);
+        return Math.max(lastOff, Math.min(est, Math.max(lastOff, endOffset)));
+      }
+    }
+    if (totalLines > 1) {
+      const frac = Math.min(l, totalLines - 1) / (totalLines - 1);
+      return Math.max(lastOff, Math.min(endOffset, Math.round(frac * endOffset)));
+    }
+    return lastOff;
+  }
+  const total = Math.max(1, Math.floor(totalLines));
+  if (total > 1 && l > lastLine) {
+    const frac = (Math.min(l, total - 1) - lastLine) / Math.max(1, total - 1 - lastLine);
+    return Math.max(lastOff, Math.min(endOffset, Math.round(lastOff + frac * (endOffset - lastOff))));
+  }
+  return lastOff;
+}
+
+/** Adaptive counterpart of `estimateLineForOffset`. */
+export function estimateLineForOffsetAdaptive(
+  samples: ArrayLike<number>,
+  sampleLines: ArrayLike<number>,
+  offset: number,
+  totalLines: number,
+  fileSize = 0,
+  scannedBytes?: number,
+  completedLines?: number,
+): number {
+  const total = Math.max(1, Math.floor(totalLines));
+  const clamp = (v: number): number => Math.max(0, Math.min(total - 1, Math.floor(v)));
+  if (!Number.isFinite(offset) || offset <= 0) return 0;
+  const n = Math.min(samples.length, sampleLines.length);
+  if (n >= 1) {
+    if (offset <= samples[0]) return 0;
+    let lo = 0;
+    let hi = n - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (samples[mid] <= offset) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best < n - 1) {
+      const s0 = samples[best];
+      const s1 = samples[best + 1];
+      const l0 = sampleLines[best];
+      const l1 = sampleLines[best + 1];
+      if (s1 > s0 && l1 > l0) return clamp(l0 + ((offset - s0) / (s1 - s0)) * (l1 - l0));
+      return clamp(l0);
+    }
+    if (n >= 2) {
+      const s0 = samples[n - 2];
+      const s1 = samples[n - 1];
+      const l0 = sampleLines[n - 2];
+      const l1 = sampleLines[n - 1];
+      if (s1 > s0 && l1 > l0) return clamp(l1 + ((offset - s1) / (s1 - s0)) * (l1 - l0));
+      return clamp(l1);
+    }
+  }
+  if (scannedBytes !== undefined && completedLines !== undefined) {
+    if (!(scannedBytes > 0) || !(completedLines > 0)) return 0;
+    return clamp((offset / scannedBytes) * completedLines);
+  }
+  if (fileSize > 0 && Number.isFinite(fileSize)) {
+    return clamp((offset / fileSize) * total);
+  }
+  return 0;
+}
 
 /**
  * Pure line-start estimator shared by the indexer and unit tests.
@@ -195,6 +355,7 @@ export class LineIndexer {
   readonly sampleEvery: number;
   readonly dataStart: number;
   private readonly reader: RandomReadFile;
+  private readonly adaptiveSampling: boolean;
   /**
    * Mutable via `updateEncoding`: the decoder can be swapped in place only
    * when the newline width is unchanged (1↔1 or 2↔2). A width change would
@@ -202,9 +363,15 @@ export class LineIndexer {
    */
   encoding: TextEncoding;
   private samples = new Float64Array(1024);
+  private sampleLines = new Float64Array(1024);
   private sampleCount = 0;
   /** Recently walked complete spans (bounded, FIFO eviction via Map order). */
   private spanCache = new Map<number, LineSpan>();
+  /** Exact spans recorded during the scan (bounded prefix, see MAX_INDEXED_LINES). */
+  private scanOffsets = new Float64Array(1024);
+  private scanContentBytes = new Float64Array(1024);
+  private scanTerminators = new Uint8Array(1024);
+  private scanSpanCount = 0;
   private scanPromise: Promise<void> | undefined;
   private scanDoneFlag = false;
   private totalExact = 0;
@@ -213,6 +380,9 @@ export class LineIndexer {
   private progressCb?: (p: ScanProgress) => void;
   /** Longest line content in bytes (used to size wrap-mode rows). */
   private maxContentBytes = 0;
+  /** Bounded decoded-line cache for variable-width encodings (slice service). */
+  private lineTextCache = new Map<number, { text: string }>();
+  private lineTextCacheChars = 0;
   /** Set by cancel(): an abandoned scanner stops at the next chunk boundary. */
   private cancelled = false;
 
@@ -220,9 +390,13 @@ export class LineIndexer {
     this.reader = reader;
     this.encoding = encoding;
     this.sampleEvery = Math.max(1, Math.floor(opts?.sampleEvery ?? 1024));
+    // An explicit sampleEvery keeps the legacy fixed-line sampling (unit
+    // tests + callers that need exact arithmetic samples); omitted selects the
+    // byte-adaptive layout used for large files (K1-a).
+    this.adaptiveSampling = opts?.sampleEvery === undefined;
     this.dataStart = Math.max(0, Math.min(opts?.bomLength ?? 0, reader.size));
     this.scannedBytes = this.dataStart;
-    this.appendSample(this.dataStart); // sample[0] = start of line 0
+    this.appendSample(this.dataStart, 0); // sample[0] = start of line 0
   }
 
   get scanDone(): boolean {
@@ -256,6 +430,8 @@ export class LineIndexer {
   updateEncoding(encoding: TextEncoding): boolean {
     if (!scanCompatible(this.encoding, encoding)) return false;
     this.encoding = encoding;
+    this.lineTextCache.clear();
+    this.lineTextCacheChars = 0;
     return true;
   }
 
@@ -299,12 +475,13 @@ export class LineIndexer {
     }
     const o = Math.max(0, Math.min(offset, size - 1));
     const k = this.greatestSampleAtOrBefore(o);
+    const fromLine = this.adaptiveSampling ? this.sampleLines[k] : k * this.sampleEvery;
     let started = false;
     const out: string[] = [];
     const totals: number[] = [];
     const offsets: number[] = [];
     let first = -1;
-    for await (const e of this.spansFrom(k * this.sampleEvery)) {
+    for await (const e of this.spansFrom(fromLine)) {
       const end = e.span.offset + e.span.contentBytes + e.span.terminatorBytes;
       if (!started && o < end) started = true;
       if (!started && e.span.offset > o) break; // past the region (safety)
@@ -315,6 +492,106 @@ export class LineIndexer {
       }
     }
     return { firstLine: first < 0 ? 0 : first, lines: out, totals, offsets };
+  }
+
+  /** Unlimited-display batch starting at `startLine` (long lines carry a
+   * bounded prefix + partial flag; full text comes from getLineSlice). */
+  async getLinesSliced(
+    startLine: number,
+    count: number,
+    initialChars = INITIAL_SLICE_CHARS,
+  ): Promise<SlicedLinesResult> {
+    count = Math.max(0, Math.min(500, Math.floor(count)));
+    await this.ensureAvailable(startLine, count);
+    const begin = this.clampLine(startLine);
+    return this.collectSlicedFrom(begin, count, initialChars);
+  }
+
+  /** Unlimited-display counterpart of getLinesAtOffset. */
+  async getLinesAtOffsetSliced(
+    offset: number,
+    count: number,
+    initialChars = INITIAL_SLICE_CHARS,
+  ): Promise<SlicedLinesResult> {
+    count = Math.max(0, Math.min(500, Math.floor(count)));
+    this.ensureScanStarted();
+    if (!this.scanDoneFlag && offset > this.scannedBytes) await this.scanPromise;
+    const size = this.reader.size;
+    const empty: SlicedLinesResult = {
+      firstLine: 0,
+      lines: [],
+      totals: [],
+      offsets: [],
+      partial: [],
+      contentBytes: [],
+    };
+    if (size <= this.dataStart || count === 0) return empty;
+    const o = Math.max(0, Math.min(offset, size - 1));
+    const k = this.greatestSampleAtOrBefore(o);
+    const fromLine = this.adaptiveSampling ? this.sampleLines[k] : k * this.sampleEvery;
+    let started = false;
+    const out: string[] = [];
+    const totals: number[] = [];
+    const offsets: number[] = [];
+    const partial: boolean[] = [];
+    const contentBytes: number[] = [];
+    let first = -1;
+    for await (const e of this.spansFrom(fromLine)) {
+      const end = e.span.offset + e.span.contentBytes + e.span.terminatorBytes;
+      if (!started && o < end) started = true;
+      if (!started && e.span.offset > o) break;
+      if (started) {
+        if (first < 0) first = e.line;
+        await this.pushLineSliced(e.span, initialChars, out, totals, offsets, partial, contentBytes);
+        if (out.length >= count) break;
+      }
+    }
+    return { firstLine: first < 0 ? 0 : first, lines: out, totals, offsets, partial, contentBytes };
+  }
+
+  /** On-demand text slice of one line (char offsets are UTF-16 code units of
+   * the decoded line). Chunked reads yield between chunks so one call cannot
+   * block the host event loop for long (long lines: K1/R6). */
+  async getLineSlice(
+    line: number,
+    charStart: number,
+    charCount: number,
+  ): Promise<{ line: number; charStart: number; text: string; total: number; done: boolean }> {
+    const start = Math.max(0, Math.floor(Number.isFinite(charStart) ? charStart : 0));
+    const count = Number.isFinite(charCount) ? Math.max(0, Math.floor(charCount)) : Number.MAX_SAFE_INTEGER;
+    await this.ensureAvailable(line, 1);
+    const target = this.clampLine(line);
+    let span: LineSpan | undefined;
+    for await (const e of this.spansFrom(target)) {
+      if (e.line === target) {
+        span = e.span;
+        break;
+      }
+      if (e.line > target) break;
+    }
+    if (!span) return { line, charStart: start, text: '', total: 0, done: true };
+    const unit = this.fixedCharBytes();
+    if (unit !== null) {
+      const total = Math.floor(span.contentBytes / unit);
+      const s = Math.min(start, total);
+      const want = count === Number.MAX_SAFE_INTEGER ? total - s : Math.min(total - s, count);
+      if (want <= 0) return { line, charStart: s, text: '', total, done: true };
+      const raw = await this.readBytes(span.offset + s * unit, want * unit);
+      const text = this.decodeBytes(raw.subarray(0, Math.min(raw.length, want * unit))).slice(0, want);
+      return { line, charStart: s, text, total, done: s + text.length >= total };
+    }
+    const full = await this.fullLineText(line, span);
+    const total = full.length;
+    const s = Math.min(start, total);
+    const e = count === Number.MAX_SAFE_INTEGER ? total : Math.min(total, s + count);
+    const text = full.slice(s, e);
+    return { line, charStart: s, text, total, done: e >= total };
+  }
+
+  /** Invalidate the decoded-line cache (used by tests / encoding swaps). */
+  clearTextCaches(): void {
+    this.lineTextCache.clear();
+    this.lineTextCacheChars = 0;
   }
 
   /** Exact byte span of one line (edit patches are built from it). */
@@ -335,6 +612,27 @@ export class LineIndexer {
   offsetOfLine(line: number): number {
     if (line <= 0) return this.dataStart;
     const samples = this.samples.subarray(0, this.sampleCount);
+    if (this.adaptiveSampling) {
+      const sampleLines = this.sampleLines.subarray(0, this.sampleCount);
+      if (this.scanDoneFlag) {
+        return offsetOfLineFromAdaptiveSamples(
+          samples,
+          sampleLines,
+          line,
+          this.reader.size,
+          this.totalExact,
+        );
+      }
+      const est = offsetOfLineFromAdaptiveSamples(
+        samples,
+        sampleLines,
+        line,
+        this.reader.size,
+        this.totalLines,
+        true,
+      );
+      return Math.max(this.dataStart, Math.min(this.reader.size, est));
+    }
     if (this.scanDoneFlag) {
       return offsetOfLineFromSamples(samples, this.sampleEvery, line, this.reader.size);
     }
@@ -387,15 +685,25 @@ export class LineIndexer {
   estimateLineAtOffset(offset: number): number {
     const total = Math.max(1, this.totalLines);
     const samples = this.samples.subarray(0, this.sampleCount);
-    const est = estimateLineForOffset(
-      samples,
-      this.sampleEvery,
-      offset,
-      total,
-      this.reader.size,
-      this.scannedBytes,
-      this.completedLines,
-    );
+    const est = this.adaptiveSampling
+      ? estimateLineForOffsetAdaptive(
+          samples,
+          this.sampleLines.subarray(0, this.sampleCount),
+          offset,
+          total,
+          this.reader.size,
+          this.scannedBytes,
+          this.completedLines,
+        )
+      : estimateLineForOffset(
+          samples,
+          this.sampleEvery,
+          offset,
+          total,
+          this.reader.size,
+          this.scannedBytes,
+          this.completedLines,
+        );
     return Math.max(0, Math.min(total - 1, Math.floor(est)));
   }
 
@@ -428,6 +736,29 @@ export class LineIndexer {
     return { firstLine: first < 0 ? begin : first, lines: out, totals, offsets };
   }
 
+  private async collectSlicedFrom(
+    begin: number,
+    count: number,
+    initialChars: number,
+  ): Promise<SlicedLinesResult> {
+    const out: string[] = [];
+    const totals: number[] = [];
+    const offsets: number[] = [];
+    const partial: boolean[] = [];
+    const contentBytes: number[] = [];
+    if (count === 0) {
+      return { firstLine: begin, lines: out, totals, offsets, partial, contentBytes };
+    }
+    let first = -1;
+    for await (const e of this.spansFrom(begin)) {
+      if (e.line < begin) continue;
+      if (first < 0) first = e.line;
+      await this.pushLineSliced(e.span, initialChars, out, totals, offsets, partial, contentBytes);
+      if (out.length >= count) break;
+    }
+    return { firstLine: first < 0 ? begin : first, lines: out, totals, offsets, partial, contentBytes };
+  }
+
   private async pushLine(
     span: LineSpan,
     maxChars: number,
@@ -438,12 +769,175 @@ export class LineIndexer {
     const capBytes =
       maxChars === Infinity ? WALK_BYTE_CAP : Math.min(WALK_BYTE_CAP, Math.floor(maxChars) * 4 + 64);
     const want = Math.min(span.contentBytes, capBytes);
-    const raw = want > 0 ? await this.reader.read(span.offset, want) : Buffer.alloc(0);
+    const raw = want > 0 ? await this.readBytes(span.offset, want) : Buffer.alloc(0);
     const text = this.decodeBytes(raw);
     const full = span.contentBytes <= raw.length;
     totals.push(full ? text.length : -1);
     offsets.push(span.offset);
     out.push(maxChars === Infinity ? text : text.length > maxChars ? text.slice(0, maxChars) : text);
+  }
+
+  /** Unlimited-display row push: short lines arrive complete, long lines carry
+   * a bounded prefix and `partial[i] = true`. */
+  private async pushLineSliced(
+    span: LineSpan,
+    initialChars: number,
+    out: string[],
+    totals: number[],
+    offsets: number[],
+    partial: boolean[],
+    contentBytes: number[],
+  ): Promise<void> {
+    offsets.push(span.offset);
+    contentBytes.push(span.contentBytes);
+    if (this.reader.size <= FULL_RELOAD_DIRECT_BYTES || span.contentBytes <= DIRECT_LINE_BYTES) {
+      const decoded = await this.decodeSpanChunked(span, span.contentBytes, Infinity);
+      partial.push(false);
+      totals.push(decoded.text.length);
+      out.push(decoded.text);
+      return;
+    }
+    const pref = await this.readLinePrefixText(span, Math.max(1, initialChars));
+    partial.push(true);
+    totals.push(pref.total === null ? -1 : pref.total);
+    out.push(pref.text);
+  }
+
+  /** Byte width of one decoded UTF-16 code unit when the encoding has a fixed
+   * ratio (single-byte or UTF-16); null for variable-width multibyte codecs. */
+  private fixedCharBytes(): 1 | 2 | null {
+    if (this.encoding === 'utf16le' || this.encoding === 'utf16be') return 2;
+    if (
+      this.encoding === 'ascii' ||
+      this.encoding === 'windows-1252' ||
+      this.encoding === 'iso-8859-1'
+    ) {
+      return 1;
+    }
+    return null;
+  }
+
+  /** Reads a byte range through the reader, chunked above STREAM_CHUNK with
+   * event-loop yields so a long line never blocks the host for long. */
+  private async readBytes(offset: number, length: number): Promise<Buffer> {
+    if (length <= 0) return Buffer.alloc(0);
+    if (length <= STREAM_CHUNK) return this.reader.read(offset, length);
+    const parts: Buffer[] = [];
+    let done = 0;
+    while (done < length) {
+      const take = Math.min(STREAM_CHUNK, length - done);
+      const b = await this.reader.read(offset + done, take);
+      if (b.length === 0) break;
+      parts.push(b);
+      done += b.length;
+      if (done < length) await yieldEventLoop();
+    }
+    return Buffer.concat(parts, done);
+  }
+
+  /** Streaming decoder that handles chunk boundaries correctly for every
+   * supported encoding (multibyte sequences / UTF-16 pairs never split into
+   * replacement characters). */
+  private createStreamDecoder(): { push: (buf: Buffer) => string; finish: () => string } {
+    const enc = this.encoding;
+    if (enc === 'utf16be' || enc === 'utf16le') {
+      const dec = new TextDecoder('utf-16le', { fatal: false });
+      return {
+        push: (buf: Buffer): string => {
+          const even = buf.length & ~1;
+          if (even <= 0) return '';
+          let b = buf.subarray(0, even);
+          if (enc === 'utf16be') {
+            const swapped = Buffer.allocUnsafe(even);
+            for (let i = 0; i < even; i += 2) {
+              swapped[i] = b[i + 1];
+              swapped[i + 1] = b[i];
+            }
+            b = swapped;
+          }
+          return dec.decode(b, { stream: true });
+        },
+        finish: () => dec.decode(),
+      };
+    }
+    const dec = new TextDecoder(textDecoderLabel(enc), { fatal: false });
+    return {
+      push: (buf: Buffer): string => dec.decode(buf, { stream: true }),
+      finish: () => dec.decode(),
+    };
+  }
+
+  /** Decodes up to `maxBytes` from the span start, stopping once `maxChars`
+   * code units are available (chunked; yields between chunks). */
+  private async decodeSpanChunked(
+    span: LineSpan,
+    maxBytes: number,
+    maxChars: number,
+  ): Promise<{ text: string; consumedBytes: number }> {
+    const total = Math.max(0, Math.min(span.contentBytes, Math.floor(maxBytes)));
+    if (total <= 0) return { text: '', consumedBytes: 0 };
+    const dec = this.createStreamDecoder();
+    const parts: string[] = [];
+    let chars = 0;
+    let pos = 0;
+    while (pos < total) {
+      const take = Math.min(STREAM_CHUNK, total - pos);
+      const raw = await this.reader.read(span.offset + pos, take);
+      if (raw.length === 0) break;
+      const piece = dec.push(raw);
+      if (piece) {
+        parts.push(piece);
+        chars += piece.length;
+      }
+      pos += raw.length;
+      if (Number.isFinite(maxChars) && chars >= maxChars) break;
+      if (pos < total) await yieldEventLoop();
+    }
+    const tail = dec.finish();
+    if (tail) parts.push(tail);
+    const text = parts.join('');
+    return { text: Number.isFinite(maxChars) ? text.slice(0, maxChars) : text, consumedBytes: pos };
+  }
+
+  /** Bounded prefix decode for unlimited display batches. */
+  private async readLinePrefixText(
+    span: LineSpan,
+    maxChars: number,
+  ): Promise<{ text: string; total: number | null }> {
+    const unit = this.fixedCharBytes();
+    if (unit !== null) {
+      const total = Math.floor(span.contentBytes / unit);
+      const want = Math.min(total, maxChars);
+      if (want <= 0) return { text: '', total };
+      const raw = await this.readBytes(span.offset, want * unit);
+      const text = this.decodeBytes(raw.subarray(0, Math.min(raw.length, want * unit))).slice(0, want);
+      return { text, total };
+    }
+    const maxBytes = Math.min(span.contentBytes, maxChars * 4 + 64);
+    const raw = await this.readBytes(span.offset, maxBytes);
+    const text = this.decodeBytes(raw).slice(0, maxChars);
+    return { text, total: null };
+  }
+
+  /** Cached full decoded line for variable-width encodings (line slice service). */
+  private async fullLineText(line: number, span: LineSpan): Promise<string> {
+    const hit = this.lineTextCache.get(line);
+    if (hit) {
+      this.lineTextCache.delete(line);
+      this.lineTextCache.set(line, hit);
+      return hit.text;
+    }
+    const { text } = await this.decodeSpanChunked(span, span.contentBytes, Infinity);
+    this.lineTextCache.set(line, { text });
+    this.lineTextCacheChars += text.length;
+    while (this.lineTextCacheChars > LINE_TEXT_CACHE_CHARS && this.lineTextCache.size > 1) {
+      const oldest = this.lineTextCache.keys().next().value as number | undefined;
+      if (oldest === undefined) break;
+      const old = this.lineTextCache.get(oldest);
+      this.lineTextCache.delete(oldest);
+      if (old) this.lineTextCacheChars -= old.text.length;
+    }
+    return text;
   }
 
   /** Walks line spans starting at the nearest sample ≤ startLine. Cached spans
@@ -453,22 +947,52 @@ export class LineIndexer {
   private async *spansFrom(startLine: number): AsyncGenerator<{ line: number; span: LineSpan }> {
     const size = this.reader.size;
     const step = newlineStep(this.encoding);
-    let k = Math.floor(startLine / this.sampleEvery);
-    if (k >= this.sampleCount) k = this.sampleCount - 1;
-    if (k < 0) k = 0;
-    const sampleLine = k * this.sampleEvery;
-    let pos = this.samples[k];
-    let nextLine = sampleLine;
-    let contentStart = pos;
-    const cached = this.cachedSpanInBracket(sampleLine, startLine);
-    if (cached) {
-      // Replay through the same yield contract, then resume after its
-      // complete terminator (the cache only stores finished spans).
-      yield { line: cached.line, span: cached.span };
-      const end = cached.span.offset + cached.span.contentBytes + cached.span.terminatorBytes;
-      nextLine = cached.line + 1;
-      pos = end;
-      contentStart = end;
+    const first = Math.max(0, Math.floor(startLine));
+    let pos: number;
+    let nextLine: number;
+    let contentStart: number;
+    if (this.adaptiveSampling && this.scanSpanCount > 0 && first < this.scanSpanCount) {
+      // Spans recorded during the scan are exact and cost zero reads; if the
+      // request continues past the indexed prefix the raw walk resumes from
+      // the end of the last recorded span.
+      for (let line = first; line < this.scanSpanCount; line++) {
+        const span: LineSpan = {
+          offset: this.scanOffsets[line],
+          contentBytes: this.scanContentBytes[line],
+          terminatorBytes: this.scanTerminators[line],
+        };
+        this.rememberSpan(line, span);
+        yield { line, span };
+      }
+      const last = this.scanSpanCount - 1;
+      pos = this.scanOffsets[last] + this.scanContentBytes[last] + this.scanTerminators[last];
+      nextLine = this.scanSpanCount;
+      contentStart = pos;
+      if (pos >= size) return;
+    } else {
+      let k: number;
+      if (this.adaptiveSampling) {
+        k = greatestSampleLineIndex(this.sampleLines, this.sampleCount, first);
+        if (k < 0) k = 0;
+      } else {
+        k = Math.floor(first / this.sampleEvery);
+        if (k >= this.sampleCount) k = this.sampleCount - 1;
+        if (k < 0) k = 0;
+      }
+      const sampleLine = this.adaptiveSampling ? this.sampleLines[k] : k * this.sampleEvery;
+      pos = this.samples[k];
+      nextLine = sampleLine;
+      contentStart = pos;
+      const cached = this.cachedSpanInBracket(sampleLine, first);
+      if (cached) {
+        // Replay through the same yield contract, then resume after its
+        // complete terminator (the cache only stores finished spans).
+        yield { line: cached.line, span: cached.span };
+        const end = cached.span.offset + cached.span.contentBytes + cached.span.terminatorBytes;
+        nextLine = cached.line + 1;
+        pos = end;
+        contentStart = end;
+      }
     }
     // Replay contiguous cached spans (a repeated getLines over a scanned prefix
     // costs zero reads). A span is only reused when it starts at `pos`.
@@ -572,25 +1096,21 @@ export class LineIndexer {
       return;
     }
 
-    // UTF-16LE/BE keep the code-unit walk (2-byte grid, same semantics).
+    // UTF-16LE/BE: typed-array newline search on the 2-byte grid (same span
+    // semantics as the code-unit walk, without one JS iteration per unit).
+    const u16 = this.newlineUnits();
     let pendingCR: number | undefined; // absolute offset of an unpaired \r
-    let buf = await this.reader.read(pos, Math.min(WALK_CHUNK, Math.max(0, size - pos)));
-    let bi = 0;
-    while (true) {
-      if (bi + step > buf.length) {
-        if (pos + buf.length >= size) break;
-        pos += buf.length;
-        buf = await this.reader.read(pos, Math.min(WALK_CHUNK, size - pos));
-        bi = 0;
-        continue;
-      }
-      const cu = this.codeAt(buf, bi);
-      const abs = pos + bi;
+    while (pos < size) {
+      const buf = await this.reader.read(pos, Math.min(WALK_CHUNK, size - pos));
+      const units = this.unitsOf(buf);
+      const uCount = units.length;
+      let cursor = 0;
       if (pendingCR !== undefined) {
         const crAbs = pendingCR;
         pendingCR = undefined;
-        if (cu === 0x0a) {
-          // CRLF: one terminator spanning both code units
+        if (uCount > 0 && units[0] === u16.lf) {
+          // CRLF spanning the chunk boundary
+          const abs = pos;
           const span: LineSpan = {
             offset: contentStart,
             contentBytes: crAbs - contentStart,
@@ -599,25 +1119,67 @@ export class LineIndexer {
           this.rememberSpan(nextLine, span);
           yield { line: nextLine++, span };
           contentStart = abs + step;
-          bi += step;
+          cursor = 1;
+        } else {
+          // lone \r ended the line right after the CR
+          const span: LineSpan = { offset: contentStart, contentBytes: crAbs - contentStart, terminatorBytes: step };
+          this.rememberSpan(nextLine, span);
+          yield { line: nextLine++, span };
+          contentStart = crAbs + step;
+        }
+      }
+      let nextLf = -2; // -2 = not searched yet, -1 = none left in chunk
+      let nextCr = -2;
+      while (cursor < uCount) {
+        if (nextLf !== -1 && nextLf < cursor) nextLf = units.indexOf(u16.lf, cursor);
+        if (nextCr !== -1 && nextCr < cursor) nextCr = units.indexOf(u16.cr, cursor);
+        if (nextLf < 0 && nextCr < 0) break;
+        let idx: number;
+        let isLf: boolean;
+        if (nextLf >= 0 && (nextCr < 0 || nextLf < nextCr)) {
+          idx = nextLf;
+          isLf = true;
+          nextLf = -2;
+        } else {
+          idx = nextCr;
+          isLf = false;
+          nextCr = -2;
+        }
+        const abs = pos + idx * step;
+        if (isLf) {
+          const span: LineSpan = { offset: contentStart, contentBytes: abs - contentStart, terminatorBytes: step };
+          this.rememberSpan(nextLine, span);
+          yield { line: nextLine++, span };
+          contentStart = abs + step;
+          cursor = idx + 1;
           continue;
         }
-        // lone \r ended the line right after the CR
-        const span: LineSpan = { offset: contentStart, contentBytes: crAbs - contentStart, terminatorBytes: step };
-        this.rememberSpan(nextLine, span);
-        yield { line: nextLine++, span };
-        contentStart = crAbs + step;
-        // fall through: the current code unit starts the next line
+        if (idx + 1 < uCount) {
+          if (units[idx + 1] === u16.lf) {
+            // CRLF: one terminator spanning both code units
+            const span: LineSpan = {
+              offset: contentStart,
+              contentBytes: abs - contentStart,
+              terminatorBytes: 2 * step,
+            };
+            this.rememberSpan(nextLine, span);
+            yield { line: nextLine++, span };
+            contentStart = abs + 2 * step;
+            cursor = idx + 2;
+          } else {
+            // lone \r ended the line right after the CR
+            const span: LineSpan = { offset: contentStart, contentBytes: abs - contentStart, terminatorBytes: step };
+            this.rememberSpan(nextLine, span);
+            yield { line: nextLine++, span };
+            contentStart = abs + step;
+            cursor = idx + 1;
+          }
+        } else {
+          pendingCR = abs; // next chunk decides CRLF vs lone
+          cursor = idx + 1;
+        }
       }
-      if (cu === 0x0a) {
-        const span: LineSpan = { offset: contentStart, contentBytes: abs - contentStart, terminatorBytes: step };
-        this.rememberSpan(nextLine, span);
-        yield { line: nextLine++, span };
-        contentStart = abs + step;
-      } else if (cu === 0x0d) {
-        pendingCR = abs;
-      }
-      bi += step;
+      pos += buf.length;
     }
     if (pendingCR !== undefined) {
       const span: LineSpan = { offset: contentStart, contentBytes: pendingCR - contentStart, terminatorBytes: step };
@@ -667,6 +1229,30 @@ export class LineIndexer {
     return buf[i];
   }
 
+  /** Aligned view of a buffer as UTF-16 code units (copies only if the
+   * buffer's byteOffset is odd; Node chunk buffers are normally aligned). */
+  private unitsOf(buf: Buffer): Uint16Array {
+    if ((buf.byteOffset & 1) === 0) {
+      return new Uint16Array(buf.buffer, buf.byteOffset, buf.length >>> 1);
+    }
+    const aligned = new Uint8Array(buf.length);
+    aligned.set(buf);
+    return new Uint16Array(aligned.buffer, 0, buf.length >>> 1);
+  }
+
+  /** Code-unit values of LF/CR as read through Uint16Array on this host. */
+  private newlineUnits(): { lf: number; cr: number } {
+    if (this.encoding === 'utf16le') {
+      return { lf: 0x000a, cr: 0x000d };
+    }
+    const lfBytes = new Uint8Array([0x00, 0x0a]);
+    const crBytes = new Uint8Array([0x00, 0x0d]);
+    return {
+      lf: new Uint16Array(lfBytes.buffer)[0],
+      cr: new Uint16Array(crBytes.buffer)[0],
+    };
+  }
+
   /** Line text in the current encoding; control chars are kept verbatim. */
   private decodeBytes(raw: Buffer): string {
     return decodeTextRaw(raw, this.encoding);
@@ -688,13 +1274,18 @@ export class LineIndexer {
     return best;
   }
 
-  private appendSample(offset: number): void {
+  private appendSample(offset: number, lineNo: number): void {
     if (this.sampleCount === this.samples.length) {
       const grown = new Float64Array(this.samples.length * 2);
       grown.set(this.samples);
       this.samples = grown;
+      const grownLines = new Float64Array(this.sampleLines.length * 2);
+      grownLines.set(this.sampleLines);
+      this.sampleLines = grownLines;
     }
-    this.samples[this.sampleCount++] = offset;
+    this.samples[this.sampleCount] = offset;
+    this.sampleLines[this.sampleCount] = lineNo;
+    this.sampleCount++;
   }
 
   private async doScan(): Promise<void> {
@@ -705,6 +1296,16 @@ export class LineIndexer {
     let lineNo = 0;
     let lineStart = this.dataStart;
     let contentStart = this.dataStart;
+    // Deferred span for a CR at the end of a line (terminator width 1 vs 2 is
+    // only known when the next terminator/code unit is seen).
+    let pendingSpanLine = -1;
+    let pendingSpanOffset = 0;
+    let pendingSpanContentBytes = 0;
+    const finishPendingSpan = (terminatorBytes: number): void => {
+      if (pendingSpanLine < 0) return;
+      this.recordScanSpan(pendingSpanLine, pendingSpanOffset, pendingSpanContentBytes, terminatorBytes);
+      pendingSpanLine = -1;
+    };
     while (pos < this.reader.size) {
       if (this.cancelled) return; // abandoned indexer — leave scanDone false
       let len = Math.min(SCAN_CHUNK, this.reader.size - pos);
@@ -740,58 +1341,92 @@ export class LineIndexer {
             if (cu === 0x0a && abs === expectedLF) {
               // CRLF: the \n completes the terminator — the next line starts
               // AFTER it, and a deferred sample must use that corrected start
+              finishPendingSpan(2 * step);
               lineStart = abs + step;
               contentStart = abs + step;
               this.maybeSample(lineNo, lineStart);
               continue;
             }
             // lone \r: the provisional start after the \r is now final
+            finishPendingSpan(step);
             this.maybeSample(lineNo, lineStart);
             // fall through: cu starts the next line and is processed below
           }
-          this.noteLineLength(abs - contentStart);
+          const spanOffset = contentStart;
+          const spanContentBytes = abs - contentStart;
+          this.noteLineLength(spanContentBytes);
           lineNo++;
           lineStart = abs + step;
           contentStart = abs + step;
           if (cu === 0x0a) {
+            this.recordScanSpan(lineNo - 1, spanOffset, spanContentBytes, step);
             this.maybeSample(lineNo, lineStart);
           } else {
             // provisional — corrected when a \n follows; sample deferred
             pendingCR = true;
             expectedLF = abs + step;
+            pendingSpanLine = lineNo - 1;
+            pendingSpanOffset = spanOffset;
+            pendingSpanContentBytes = spanContentBytes;
           }
         }
       } else {
-        // UTF-16LE/BE keep the code-unit loop (2-byte grid, same semantics).
-        for (let i = 0; i + step <= buf.length; i += step) {
-          const cu = this.codeAt(buf, i);
-          const abs = pos + i;
+        // UTF-16LE/BE: 2-byte grid, terminator search via typed-array indexOf
+        // (same semantics as the removed per-code-unit loop).
+        const u16 = this.newlineUnits();
+        const units = this.unitsOf(buf);
+        let cursor = 0;
+        let nextLf = -2; // cached next terminator positions (-2 = unsearched, -1 = none)
+        let nextCr = -2;
+        while (cursor < units.length) {
+          if (nextLf !== -1 && nextLf < cursor) nextLf = units.indexOf(u16.lf, cursor);
+          if (nextCr !== -1 && nextCr < cursor) nextCr = units.indexOf(u16.cr, cursor);
+          if (nextLf < 0 && nextCr < 0) break;
+          let idx: number;
+          let cu: number;
+          if (nextLf >= 0 && (nextCr < 0 || nextLf < nextCr)) {
+            idx = nextLf;
+            cu = 0x0a;
+            nextLf = -2;
+          } else {
+            idx = nextCr;
+            cu = 0x0d;
+            nextCr = -2;
+          }
+          const abs = pos + idx * step;
+          cursor = idx + 1;
           if (pendingCR) {
             pendingCR = false;
-            if (cu === 0x0a) {
+            if (cu === 0x0a && abs === expectedLF) {
               // CRLF: the \n completes the terminator — the next line starts
               // AFTER it, and a deferred sample must use that corrected start
+              finishPendingSpan(2 * step);
               lineStart = abs + step;
               contentStart = abs + step;
               this.maybeSample(lineNo, lineStart);
               continue;
             }
             // lone \r: the provisional start after the \r is now final
+            finishPendingSpan(step);
             this.maybeSample(lineNo, lineStart);
             // fall through: cu starts the next line and is processed below
           }
+          const spanOffset = contentStart;
+          const spanContentBytes = abs - contentStart;
+          this.noteLineLength(spanContentBytes);
+          lineNo++;
+          lineStart = abs + step;
+          contentStart = abs + step;
           if (cu === 0x0a) {
-            this.noteLineLength(abs - contentStart);
-            lineNo++;
-            lineStart = abs + step;
-            contentStart = abs + step;
+            this.recordScanSpan(lineNo - 1, spanOffset, spanContentBytes, step);
             this.maybeSample(lineNo, lineStart);
-          } else if (cu === 0x0d) {
-            this.noteLineLength(abs - contentStart);
-            lineNo++;
-            lineStart = abs + step; // provisional — corrected when a \n follows
-            contentStart = abs + step;
-            pendingCR = true; // sample deferred until the terminator resolves
+          } else {
+            // provisional — corrected when a \n follows; sample deferred
+            pendingCR = true;
+            expectedLF = abs + step;
+            pendingSpanLine = lineNo - 1;
+            pendingSpanOffset = spanOffset;
+            pendingSpanContentBytes = spanContentBytes;
           }
         }
       }
@@ -806,11 +1441,15 @@ export class LineIndexer {
       });
     }
     if (pendingCR) {
+      finishPendingSpan(step);
       this.maybeSample(lineNo, lineStart); // \r at EOF: start is final
     }
     if (this.dataStart < this.reader.size && lineStart < this.reader.size) {
-      this.noteLineLength(this.reader.size - contentStart);
+      const spanOffset = contentStart;
+      const spanContentBytes = this.reader.size - contentStart;
+      this.noteLineLength(spanContentBytes);
       lineNo++;
+      this.recordScanSpan(lineNo - 1, spanOffset, spanContentBytes, 0);
     }
     this.totalExact = lineNo;
     this.completedLines = lineNo;
@@ -825,12 +1464,50 @@ export class LineIndexer {
     });
   }
 
+  /** Records one exact finished span into the bounded scan index. */
+  private recordScanSpan(
+    line: number,
+    offset: number,
+    contentBytes: number,
+    terminatorBytes: number,
+  ): void {
+    if (!this.adaptiveSampling || line < 0 || line >= MAX_INDEXED_LINES) return;
+    if (line >= this.scanOffsets.length) {
+      let nextCap = this.scanOffsets.length;
+      while (nextCap <= line) nextCap = Math.min(MAX_INDEXED_LINES, nextCap * 2);
+      const offsets = new Float64Array(nextCap);
+      offsets.set(this.scanOffsets);
+      this.scanOffsets = offsets;
+      const content = new Float64Array(nextCap);
+      content.set(this.scanContentBytes);
+      this.scanContentBytes = content;
+      const terms = new Uint8Array(nextCap);
+      terms.set(this.scanTerminators);
+      this.scanTerminators = terms;
+    }
+    this.scanOffsets[line] = offset;
+    this.scanContentBytes[line] = contentBytes;
+    this.scanTerminators[line] = terminatorBytes;
+    if (line + 1 > this.scanSpanCount) this.scanSpanCount = line + 1;
+  }
+
   private noteLineLength(bytes: number): void {
     if (bytes > this.maxContentBytes) this.maxContentBytes = bytes;
   }
 
   /** Appends a sample when `lineNo` is a sample boundary (line start final). */
   private maybeSample(lineNo: number, start: number): void {
-    if (lineNo > 0 && lineNo % this.sampleEvery === 0) this.appendSample(start);
+    if (lineNo <= 0) return;
+    if (this.adaptiveSampling) {
+      const last = this.sampleCount - 1;
+      if (
+        start - this.samples[last] >= SAMPLE_BYTE_INTERVAL ||
+        lineNo - this.sampleLines[last] >= SAMPLE_LINE_INTERVAL
+      ) {
+        this.appendSample(start, lineNo);
+      }
+      return;
+    }
+    if (lineNo % this.sampleEvery === 0) this.appendSample(start, lineNo);
   }
 }

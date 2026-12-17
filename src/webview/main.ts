@@ -21,8 +21,11 @@ import {
   WALK_BYTE_CAP,
   displayLengthOfLine,
   lineToScroll,
+  MAX_LINE_DISPLAY_CHARS_DEFAULT,
+  pickEvictionLines,
   scrollToLine,
   shouldUseFullWrap,
+  sliceRangeForVisualBand,
   spacerHeight,
   textColumns,
   topOfLine,
@@ -134,6 +137,18 @@ const ROW_H = 18;
  * height, so wrap mode's tall rows shrink the margin instead of overshooting. */
 const OVERSCAN_PX = 300;
 const SPACER_MAX = 1 << 20;
+/** Wrap-layout spacer cap: high enough for a 16 MB single-line row (~3M px)
+ * to stay in the native scroll regime so its tail is reachable (R6); still
+ * far below Chromium's ~33.5M px scroll limit. Uniform grids keep SPACER_MAX. */
+const WRAP_SPACER_MAX = 8 << 20;
+/** Character budget for cached line text: long entries leave first (R6). */
+const LINE_CACHE_CHAR_LIMIT = 12 * 1024 * 1024;
+/** Sliced-line window request sizing (chars; keeps DOM text bounded).
+ * The first slice only needs the visible visual band: rendering several
+ * thousand off-screen complex-script characters costs browser layout time
+ * before a jump can run (T12b UTF-16 ISO jump latency). */
+const SLICE_REQ_CHARS = 2048;
+const SLICE_MARGIN_CHARS = 512;
 /** Cap on tracked wrap-layout lines (lineOffsets/rowTops): bounds memory no
  * matter how far a search hit or goto jumps ahead of the viewport. Lines
  * beyond the cap stay in the estimate segment — no worse than the old uniform
@@ -177,6 +192,13 @@ interface LineEntry {
   measuredLines?: number;
   /** Pre-measure estimator result captured before DOM measurement. */
   preMeasureVis?: number;
+  /** Unlimited display (R6): line is longer than the delivered text slice;
+   * only the visible window is materialized in the DOM. */
+  sliced?: boolean;
+  sliceStart?: number;
+  sliceEnd?: number;
+  contentBytes?: number;
+  sliceRev?: number;
 }
 
 interface Mark {
@@ -270,7 +292,77 @@ let contentWidth = 0; // historical max horizontal content width (text mode)
 let contentWidthApplied = 0;
 /** Horizontal position captured by resetContentWidth, restored after layout. */
 let pendingScrollLeft: number | null = null;
-let maxChars = 2000;
+let maxChars = 0;
+/** Cached viewport metrics (resize/zoom/toolbar-wrap refresh): render must not
+ * read clientHeight/clientWidth per frame (T12b K2-a). */
+let viewportH = 400;
+let viewportW = 800;
+/** Cached scroller document rect geometry (refreshed with viewport metrics). */
+let viewportClientLeft = 0;
+let viewportClientTop = 0;
+let viewportCacheDirty = true;
+/** True once the host init message landed (block pre-init resize renders). */
+let initReceived = false;
+/** Last requested lines window (dedupe identical/in-flight requests, K1-c). */
+let lastReqRange: { lo: number; hi: number } | null = null;
+/** In-flight reqLines ranges (dedupe identical/covered windows, K1-c). */
+let pendingTextReqs: { lo: number; hi: number }[] = [];
+/** True once the very first lines window was requested (init gate). */
+let initialLinesRequested = false;
+/** Text slices for long lines: pending requests and request ids (R6). */
+let sliceSeq = 0;
+const sliceInflight = new Map<number, { id: number; start: number; end: number }>();
+/** Total cached line text chars across lineCache (bounded, R6). */
+let lineCacheChars = 0;
+/** Optional render timing hook (set only by the test probe block). */
+let renderProfiler: { begin(): number; end(token: number, ms: number): void } | undefined;
+/** Hold follow-up slice expansion briefly after the first long-line batch:
+ * a viewport of random UTF-16 characters takes Chromium ~0.6s to shape/
+ * layout, and immediately expanding to the full visible band would queue a
+ * second layout pass that blocks any jump arriving in the meantime (T12b).
+ * Cleared by real user input; the timer retries the fetch after it settles. */
+const SLICE_EXPAND_HOLD_MS = 1000;
+let sliceExpandHoldArmed = false;
+let sliceExpandHoldUntil = 0;
+let sliceExpandHoldTimer = 0;
+function armSliceExpandHold(): void {
+  if (sliceExpandHoldArmed) return;
+  sliceExpandHoldArmed = true;
+  sliceExpandHoldUntil = Date.now() + SLICE_EXPAND_HOLD_MS;
+  sliceExpandHoldTimer = window.setTimeout(() => {
+    sliceExpandHoldTimer = 0;
+    sliceExpandHoldUntil = 0;
+    render();
+  }, SLICE_EXPAND_HOLD_MS);
+}
+function clearSliceExpandHold(): void {
+  if (sliceExpandHoldTimer !== 0) {
+    window.clearTimeout(sliceExpandHoldTimer);
+    sliceExpandHoldTimer = 0;
+  }
+  sliceExpandHoldUntil = 0;
+}
+/** Scroll top used by the current render (gotoLine switches it to the target
+ * before writing scroller.scrollTop, so the lines request is posted before a
+ * layout flush on a still-unpainted large row — T12b K1/K2). */
+let renderScrollTopOverride: number | null = null;
+let renderScrollLeftCache: number | null = null;
+function effectiveScrollTop(): number {
+  return renderScrollTopOverride !== null ? renderScrollTopOverride : scroller.scrollTop;
+}
+function effectiveScrollLeft(): number {
+  return renderScrollLeftCache !== null ? renderScrollLeftCache : scroller.scrollLeft;
+}
+/** Geometry of the last virtual render (used by pointer hit-testing without
+ * re-reading layout, T12b K2-b). */
+interface RenderGeom {
+  first: number;
+  baseTop: number;
+  translateY: number;
+  lo: number;
+  hi: number;
+}
+let lastRenderGeom: RenderGeom | null = null;
 // ---- per-line wrap layout (wordWrap + auto wrapLines, virtual branch) ----
 /** Byte offset of each tracked line start, -1 = unknown; fed by `lines` batches. */
 let lineOffsets: number[] = [];
@@ -435,6 +527,11 @@ interface RowRenderSig {
   syntax: string;
   encoding: string;
   reloadCount: number;
+  sliced: boolean;
+  sliceStart: number;
+  sliceEnd: number;
+  sliceRev: number;
+  slicePos: number;
 }
 const rowRenderSig = new WeakMap<HTMLElement, RowRenderSig>();
 /** Text-selection drag/layout deferral (content width + scrollLeft wait for pointerup). */
@@ -532,6 +629,19 @@ function setScrollerLeft(value: number): void {
   if (Math.abs(afterTop - beforeTop) > 0.01 || Math.abs(afterLeft - beforeLeft) > 0.01) {
     scrollTracker.markProgrammatic(afterTop, afterLeft);
   }
+}
+
+/** Refresh cached viewport metrics (only called outside render: init, resize,
+ * zoom/font/config, toolbar updates, ResizeObserver). */
+function refreshViewportMetrics(): void {
+  const h = scroller.clientHeight;
+  const w = scroller.clientWidth;
+  if (h > 0) viewportH = h;
+  if (w > 0) viewportW = w;
+  const r = scroller.getBoundingClientRect();
+  viewportClientLeft = r.left;
+  viewportClientTop = r.top;
+  viewportCacheDirty = false;
 }
 
 const searchInput = document.createElement('input');
@@ -1297,7 +1407,7 @@ function maxWrapDisplayCols(): number {
     wideColsPerChar,
     layoutSampleColsPerChar,
   );
-  return maxChars * factor;
+  return maxChars > 0 ? maxChars * factor : Number.POSITIVE_INFINITY;
 }
 
 function visForDisplayCols(displayCols: number): number {
@@ -1320,9 +1430,13 @@ function estRowH(): number {
 /** Display-column budget of a fully loaded line (host truncates to maxChars
  * code units, shown at the encoding's sampled display width). */
 function maxDisplayLength(): number {
+  // Unknown-line fallback estimate: unlimited display still uses the legacy
+  // nominal budget so unseen lines never allocate giant boxes (first screen
+  // keeps requesting a full viewport of rows, and tail estimates stay sane).
+  const estimateCap = maxChars === 0 ? MAX_LINE_DISPLAY_CHARS_DEFAULT : maxChars;
   return displayLengthOfLine(
     WALK_BYTE_CAP,
-    maxChars,
+    estimateCap,
     encoding,
     sampleBytesPerChar(),
     sampleColsPerChar(),
@@ -1339,6 +1453,7 @@ function sampleColsPerChar(): number {
 
 /** Suffix rendered after truncated lines (same text fillRow appends). */
 function entrySuffixText(entry: LineEntry): string {
+  if (entry.sliced || maxChars === 0) return '';
   if (entry.total > entry.text.length) {
     return STR.moreFmt.replace('{n}', String(entry.total - entry.text.length));
   }
@@ -1350,6 +1465,16 @@ function entrySuffixText(entry: LineEntry): string {
  * eviction drops it; measured DOM columns replace the nominal estimate). */
 function displayedColumnsOfEntry(i: number, entry: LineEntry): number {
   if (entry.cols !== undefined) return entry.cols;
+  if (entry.sliced) {
+    const span = rawSpanBytesAt(i);
+    const bytes =
+      span >= 0
+        ? span
+        : (entry.contentBytes ?? 0) + (encoding === 'utf16le' || encoding === 'utf16be' ? 2 : 1);
+    const cols = displayLengthOfLine(bytes, 0, encoding, sampleBytesPerChar(), sampleColsPerChar());
+    entry.cols = cols;
+    return cols;
+  }
   const cols = textColumns(entry.text + entrySuffixText(entry), wideColsPerChar, tabSize);
   entry.cols = cols;
   return cols;
@@ -1405,6 +1530,7 @@ function estimatedVisForEntry(entry: LineEntry): number {
  * lines when the line was rendered, otherwise the column/encoding estimator. */
 function baseVisForLine(i: number): number {
   const entry = lineCache.get(i);
+  if (entry?.sliced) return visForDisplayCols(displayedColumnsOfEntry(i, entry));
   if (entry?.measuredLines !== undefined) return Math.max(1, entry.measuredLines);
   if (entry) return estimatedVisForEntry(entry);
   const len = lineDisplayLengthAt(i);
@@ -1465,7 +1591,7 @@ function setSpacerZero(): void {
 function updateSpacerHeight(): void {
   if (fullWrap) return;
   const nextH = wrapPerLine()
-    ? wrapSpacerHeight(rowTops, estRowH(), totalLines, SPACER_MAX)
+    ? wrapSpacerHeight(rowTops, estRowH(), totalLines, WRAP_SPACER_MAX)
     : spacerHeight(totalLines, rowH, SPACER_MAX);
   // Compare the height actually written to the DOM (not only the logical
   // spacerH) so a fullWrap zero-height spacer cannot mask a needed rewrite.
@@ -1498,7 +1624,8 @@ function rebuildWrapTopsFromState(): void {
     const base = baseVisForLine(i);
     const v = visWithOverride(i, base);
     acc += unitRowH * v;
-    if (len >= 0) {
+    const entry = lineCache.get(i);
+    if (len >= 0 && !entry?.sliced) {
       visSum += v;
       visCount++;
     }
@@ -1542,7 +1669,7 @@ function recomputeSampleForLine(i: number): void {
   const span = rawSpanBytesAt(i);
   if (span < 0) return;
   const entry = lineCache.get(i);
-  if (!entry || entry.text.length <= 0) return;
+  if (!entry || entry.text.length <= 0 || entry.sliced) return;
   // Total -1 (beyond fetch cap) or total > text.length (display-truncated) is
   // not representative of the full line's byte/char ratio.
   if (entry.total < 0 || entry.total !== entry.text.length) return;
@@ -1578,7 +1705,7 @@ function captureScrollAnchor(): ScrollAnchor {
   const line = firstVisible();
   const base = scrollToY(line);
   const slot = scrollSpanOfLine(line);
-  return { line, frac: Math.max(0, Math.min(1, (scroller.scrollTop - base) / slot)) };
+  return { line, frac: Math.max(0, Math.min(1, (effectiveScrollTop() - base) / slot)) };
 }
 
 function scrollTopForLineFrac(line: number, frac: number): number {
@@ -1627,6 +1754,7 @@ function ingestWrapOffsets(firstLine: number, offsets: number[]): void {
   const oldVis = new Map<number, number>();
   for (let i = from; i < end && i < oldLen; i++) {
     if (lineOffsets[i] < 0) continue;
+    if (lineCache.get(i)?.sliced) continue; // huge line: not an average sample
     const len = lineDisplayLengthAt(i);
     if (len >= 0) oldVis.set(i, visWithOverride(i, baseVisForLine(i)));
   }
@@ -1660,7 +1788,8 @@ function ingestWrapOffsets(firstLine: number, offsets: number[]): void {
   for (let i = from; i < end; i++) {
     const prev = oldVis.get(i);
     const len = lineDisplayLengthAt(i);
-    const next = len >= 0 ? visWithOverride(i, baseVisForLine(i)) : undefined;
+    const isSliced = lineCache.get(i)?.sliced === true;
+    const next = len >= 0 && !isSliced ? visWithOverride(i, baseVisForLine(i)) : undefined;
     if (prev === undefined && next !== undefined) {
       visSum += next;
       visCount++;
@@ -1752,17 +1881,36 @@ function measureRowLayout(r: { ct: HTMLElement }): RowMeasure {
  * estimated first frame never paints clipped. */
 function applyMeasuredWrapRows(candidates: Set<number>, all: boolean): void {
   if (!wrapPerLine() || wrapMeasureInProgress) return;
+  if (textDragActive) {
+    // Defer all wrap measurement while a text drag is active (T12b K2-a):
+    // measuring rows mid-drag forces layout and stalls selection expansion.
+    wrapMeasureAll = wrapMeasureAll || all;
+    for (const line of candidates) pendingWrapMeasureLines.add(line);
+    return;
+  }
+  const measuredLines = all ? Array.from(rowEls.keys()) : Array.from(candidates);
+  let measurable = false;
+  for (const line of measuredLines) {
+    const entry = lineCache.get(line);
+    if (entry && !entry.sliced && rowEls.get(line)?.ct.firstChild) {
+      measurable = true;
+      break;
+    }
+  }
+  // Placeholder rows (entries not yet loaded) must not capture an anchor:
+  // that reads scrollTop and forces a layout of unrelated dirty rows.
+  if (!measurable) return;
   wrapMeasureInProgress = true;
   try {
     const anchor = captureScrollAnchor();
     let minChanged = Infinity;
     let anyChanged = false;
-    const measuredLines = all ? Array.from(rowEls.keys()) : Array.from(candidates);
     for (const line of measuredLines) {
       if (line === editingLine) continue;
       const r = rowEls.get(line);
       if (!r) continue;
       const entry = lineCache.get(line);
+      if (entry?.sliced) continue; // visible slice only — measure would be partial
       const m = measureRowLayout(r);
       if (m.lines <= 0 || !entry) continue;
       if (entry.preMeasureVis === undefined) entry.preMeasureVis = baseVisForLine(line);
@@ -1809,15 +1957,40 @@ function scheduleWrapMeasure(): void {
  * rewrite the rowTops suffix and keep the top line + intra-line offset. */
 function checkWrapMeasuredHeights(): void {
   if (!wrapPerLine()) return;
-  const { lo, hi } = visibleRange();
+  if (textDragActive) {
+    scheduleWrapMeasure();
+    return;
+  }
   const lines = new Set<number>(pendingWrapMeasureLines);
   pendingWrapMeasureLines.clear();
-  for (const line of rowEls.keys()) {
-    if (line >= lo && line < hi) lines.add(line);
+  // Every rendered row is already in rowEls (render creates the visible
+  // window); avoid visibleRange()/firstVisible() here — it reads scrollTop and
+  // would force layout of unrelated dirty rows while only sliced/missing rows
+  // are rendered (T12b K2-a).
+  let measurable = false;
+  for (const line of lines) {
+    if (line === editingLine) continue;
+    const entry = lineCache.get(line);
+    if (entry && !entry.sliced && rowEls.get(line)?.ct.firstChild) {
+      measurable = true;
+      break;
+    }
   }
+  if (!measurable) {
+    for (const line of rowEls.keys()) {
+      if (line === editingLine) continue;
+      const entry = lineCache.get(line);
+      if (entry && !entry.sliced && rowEls.get(line)?.ct.firstChild) {
+        lines.add(line);
+        measurable = true;
+      }
+    }
+  }
+  if (!measurable) return;
   const corrections: { line: number; vis: number }[] = [];
   for (const line of lines) {
     if (line === editingLine) continue;
+    if (lineCache.get(line)?.sliced) continue;
     const r = rowEls.get(line);
     if (!r) continue;
     const m = measureRowLayout(r);
@@ -1901,23 +2074,26 @@ function applyRowMetrics(): void {
   rowH = computeRowH();
   document.documentElement.style.setProperty('--row-h', `${rowH}px`);
   document.body.classList.toggle('wrap', wordWrap);
+  refreshViewportMetrics();
 }
 
 /** Line → scrollTop, choosing the per-line wrap model or the uniform grid.
  * The wrap estimate segment rides on the same rowTops table as the render. */
 function scrollToY(line: number, clientHeight?: number): number {
+  const vh = clientHeight ?? viewportH;
   if (wrapPerLine()) {
-    return wrapLineToScroll(line, rowTops, estRowH(), totalLines, clientHeight ?? scroller.clientHeight, SPACER_MAX);
+    return wrapLineToScroll(line, rowTops, estRowH(), totalLines, vh, WRAP_SPACER_MAX);
   }
-  return lineToScroll(line, totalLines, spacerH, rowH, clientHeight ?? scroller.clientHeight);
+  return lineToScroll(line, totalLines, spacerH, rowH, vh);
 }
 
 /** scrollTop → first visible line, mirroring scrollToY. */
 function lineAtY(y: number, clientHeight?: number): number {
+  const vh = clientHeight ?? viewportH;
   if (wrapPerLine()) {
-    return wrapScrollToLine(y, rowTops, estRowH(), totalLines, clientHeight ?? scroller.clientHeight, SPACER_MAX);
+    return wrapScrollToLine(y, rowTops, estRowH(), totalLines, vh, WRAP_SPACER_MAX);
   }
-  return scrollToLine(y, totalLines, spacerH, rowH, clientHeight ?? scroller.clientHeight);
+  return scrollToLine(y, totalLines, spacerH, rowH, vh);
 }
 
 const FONT_PERSIST_MS = 400;
@@ -2045,6 +2221,9 @@ function applyContentWidth(): void {
     return;
   }
   if (wordWrap) {
+    // Steady-state wrap renders need no horizontal width work; only a pending
+    // reset/restore (layout change) reads scrollWidth/clientWidth (T12b K2-a).
+    if (pendingScrollLeft === null && contentWidthApplied === 0) return;
     resetContentWidth();
     restoreContentLeft();
     return;
@@ -2272,11 +2451,18 @@ function relayout(): void {
   render();
 }
 
-scroller.addEventListener('wheel', invalidatePendingWrapNavigation, { passive: true });
-scroller.addEventListener('touchstart', invalidatePendingWrapNavigation, { passive: true });
+scroller.addEventListener('wheel', () => {
+  clearSliceExpandHold();
+  invalidatePendingWrapNavigation();
+}, { passive: true });
+scroller.addEventListener('touchstart', () => {
+  clearSliceExpandHold();
+  invalidatePendingWrapNavigation();
+}, { passive: true });
 scroller.addEventListener(
   'pointerdown',
   (e) => {
+    clearSliceExpandHold();
     // A press inside the rendered rows is a text/hex interaction (selection,
     // edit cursor) — not a scroll — and must not cancel a pending post-scan
     // correction. Only scrollbar/blank-area presses invalidate.
@@ -2300,6 +2486,7 @@ window.addEventListener(
     if (!USER_SCROLL_KEYS.has(e.key)) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (isEditableKeyTarget(e.target)) return;
+    clearSliceExpandHold();
     invalidatePendingWrapNavigation();
   },
   true,
@@ -2368,6 +2555,11 @@ scroller.addEventListener('keydown', (e: KeyboardEvent) => {
 });
 
 window.addEventListener('resize', () => {
+  viewportCacheDirty = true;
+  refreshViewportMetrics();
+  // Before init the file has no lines yet: a pre-init resize must not trigger
+  // the first-screen render/reqLines (T12b K1-c).
+  if (!initReceived) return;
   const top = firstVisible();
   const prevRowH = rowH;
   applyRowMetrics();
@@ -2384,9 +2576,28 @@ window.addEventListener('resize', () => {
   wrapLayoutChanged = false;
 });
 
+// Toolbar text can wrap and shrink the scroller without a window resize:
+// observe the scroller box itself and refresh the cached viewport height.
+if (typeof ResizeObserver !== 'undefined') {
+  let observedW = -1;
+  let observedH = -1;
+  const ro = new ResizeObserver(() => {
+    const w = scroller.clientWidth;
+    const h = scroller.clientHeight;
+    const changed = w !== observedW || h !== observedH;
+    observedW = w;
+    observedH = h;
+    viewportCacheDirty = true;
+    refreshViewportMetrics();
+    if (!changed || !initReceived) return;
+    render();
+  });
+  ro.observe(scroller);
+}
+
 function firstVisible(clientHeight?: number): number {
   if (fullWrap) return firstVisibleFull();
-  return lineAtY(scroller.scrollTop, clientHeight);
+  return lineAtY(effectiveScrollTop(), clientHeight);
 }
 
 /**
@@ -2396,12 +2607,13 @@ function firstVisible(clientHeight?: number): number {
  */
 function visibleRange(): { lo: number; hi: number } {
   const first = firstVisible();
+  const vh = viewportH > 0 ? viewportH : 400;
   if (!wrapPerLine()) {
-    const visible = Math.ceil((scroller.clientHeight || 400) / rowH) + 1;
+    const visible = Math.ceil(vh / rowH) + 1;
     const os = overscanRows();
     return { lo: Math.max(0, first - os), hi: Math.min(totalLines, first + visible + os) };
   }
-  const budget = (scroller.clientHeight || 400) + OVERSCAN_PX;
+  const budget = vh + OVERSCAN_PX;
   let hi = first;
   let y = 0;
   while (hi < totalLines && y < budget) {
@@ -2497,6 +2709,12 @@ function positionTextRow(
 function cellPositionAt(ct: HTMLElement, charOff: number): { node: Node; offset: number } | null {
   const walker = document.createTreeWalker(ct, NodeFilter.SHOW_TEXT);
   let left = Math.max(0, charOff);
+  // Sliced rows render only a window of the line: char offsets are in full
+  // line coordinates, so translate to the slice's local coordinate space.
+  const root = ct.closest?.('.row') as HTMLElement | null;
+  const line = root ? rowLineByRoot.get(root) : undefined;
+  const entry = line !== undefined ? lineCache.get(line) : undefined;
+  if (entry?.sliced) left = Math.max(0, left - (entry.sliceStart ?? 0));
   let last: Text | null = null;
   let tn: Node | null;
   while ((tn = walker.nextNode())) {
@@ -2525,11 +2743,24 @@ function charOffsetInRowNode(node: Node, offset: number, line: number): number |
     rr.setStart(r.ct, 0);
     if (node === r.ct || r.ct.contains(node)) rr.setEnd(node, offset);
     else return null;
-    return rr.toString().length;
+    const local = rr.toString().length;
+    const entry = lineCache.get(line);
+    return local + (entry?.sliced ? entry.sliceStart ?? 0 : 0);
   } catch {
     degradationCounts.charOffset++;
     return null;
   }
+}
+
+/** Line span of the live DOM selection without Range.toString (layout-free;
+ * used while a drag is active so render never forces layout, T12b K2-a). */
+function currentSelectionLineSpan(): { lo: number; hi: number } | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  const a = sel.anchorNode ? textRowLineOfNode(sel.anchorNode) : null;
+  const f = sel.focusNode ? textRowLineOfNode(sel.focusNode) : null;
+  if (a === null || f === null) return null;
+  return { lo: Math.min(a, f), hi: Math.max(a, f) };
 }
 
 /** Capture a non-empty DOM selection as (line, char offset) pairs. */
@@ -2558,6 +2789,58 @@ function selectionPointsEqual(a: SavedSel | null, b: SavedSel | null): boolean {
     a.focus.char === b.focus.char
   );
 }
+
+/** True when any line spanned by the selection renders a sliced long line. */
+function selectionTouchesSliced(saved: SavedSel): boolean {
+  const lo = Math.min(saved.anchor.line, saved.focus.line);
+  const hi = Math.max(saved.anchor.line, saved.focus.line);
+  for (const [line, entry] of lineCache) {
+    if (entry.sliced && line >= lo && line <= hi) return true;
+  }
+  return false;
+}
+
+/** Ask the host to assemble the complete selected text (sliced endpoint lines
+ * expand to their full line) and write it to the clipboard. */
+function copySelectionFromSaved(saved: SavedSel): void {
+  let a = saved.anchor;
+  let f = saved.focus;
+  if (a.line > f.line || (a.line === f.line && a.char > f.char)) {
+    const t = a;
+    a = f;
+    f = t;
+  }
+  const ea = lineCache.get(a.line);
+  const ef = lineCache.get(f.line);
+  const expandFrom = !!(ea?.sliced && a.char <= (ea.sliceStart ?? 0));
+  const expandTo = !!(ef?.sliced && f.char >= (ef.sliceEnd ?? Number.POSITIVE_INFINITY));
+  vscode.postMessage({
+    type: 'copyRangeText',
+    fromLine: a.line,
+    fromChar: a.char,
+    toLine: f.line,
+    toChar: f.char,
+    expandFrom,
+    expandTo,
+  });
+}
+
+function copyCurrentSelectionToHost(): boolean {
+  const saved = captureTextSelection();
+  if (!saved) return false;
+  copySelectionFromSaved(saved);
+  return true;
+}
+
+// Ctrl+C on a sliced row must copy the full line, not only the DOM slice.
+window.addEventListener('copy', (e: ClipboardEvent) => {
+  if (binaryMode) return;
+  const saved = captureTextSelection();
+  if (!saved) return;
+  if (!selectionTouchesSliced(saved)) return;
+  e.preventDefault();
+  copySelectionFromSaved(saved);
+});
 
 function restoreTextSelection(saved: SavedSel): boolean {
   const sel = window.getSelection();
@@ -2593,12 +2876,9 @@ function restoreTextSelectionIfNeeded(saved: SavedSel | null): void {
 const TEXT_DRAG_FLUSH_RETRY_MS = 16;
 
 function isPointInsideTextCell(x: number, y: number): boolean {
-  const sr = scroller.getBoundingClientRect();
-  // A horizontally scrolled .ct extends under the scrollbar; the scrollbar
-  // zone is outside the visible content client rect even when the element
-  // underneath hits the .ct box.
-  if (x < sr.left || x >= sr.left + scroller.clientWidth) return false;
-  if (y < sr.top || y >= sr.top + scroller.clientHeight) return false;
+  // Cached viewport box: pointer moves must not force layout (T12b K2).
+  if (x < viewportClientLeft || x >= viewportClientLeft + viewportW) return false;
+  if (y < viewportClientTop || y >= viewportClientTop + viewportH) return false;
   const el = document.elementFromPoint(x, y) as HTMLElement | null;
   if (!el || typeof el.closest !== 'function') return false;
   const ct = el.closest('.ct') as HTMLElement | null;
@@ -2620,7 +2900,8 @@ function nearestRenderedTextRow(y: number): { line: number; r: { root: HTMLEleme
   return best;
 }
 
-function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: number } | null {
+/** Natural-flow fullWrap files are small; keep the DOM-rect walk for them. */
+function resolveTextDragEndpointFull(x: number, y: number): { node: Node; offset: number } | null {
   let topCt: HTMLElement | null = null;
   let bottomCt: HTMLElement | null = null;
   let minTop = Infinity;
@@ -2636,8 +2917,6 @@ function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: nu
       bottomCt = r.ct;
     }
   }
-  // Pointer outside every rendered row (blank area below/above content):
-  // clamp to the last/first line boundary rather than the caret nearest x.
   if (bottomCt && y >= maxBottom) {
     const len = bottomCt.textContent?.length ?? 0;
     return cellPositionAt(bottomCt, len);
@@ -2663,11 +2942,109 @@ function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: nu
   if (cr && (cr.startContainer === target.r.ct || target.r.ct.contains(cr.startContainer))) {
     return { node: cr.startContainer, offset: cr.startOffset };
   }
-  // Fallback: clamp to the nearest visual line boundary by the visible
-  // content-width right edge (left of the cell -> line start, right -> line end).
   const textLen = target.r.ct.textContent?.length ?? 0;
   const nearRight = x >= right - 1 || cx >= right - 1;
   return cellPositionAt(target.r.ct, nearRight ? textLen : 0);
+}
+
+/** Find the rendered row under a content-space y using rowTops geometry
+ * (no per-row getBoundingClientRect, T12b K2-b). */
+function virtualRowAtContentY(contentY: number): number | null {
+  const g = lastRenderGeom;
+  if (!g || rowEls.size === 0) return null;
+  let minLine = Infinity;
+  let maxLine = -1;
+  for (const line of rowEls.keys()) {
+    if (line < minLine) minLine = line;
+    if (line > maxLine) maxLine = line;
+  }
+  if (maxLine < 0) return null;
+  const topAt = (line: number): number => g.translateY + topRelativeToFirst(line, g.first, g.baseTop);
+  let lo = minLine;
+  let hi = maxLine;
+  let best = minLine;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (topAt(mid) <= contentY) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (rowEls.has(best)) {
+    const top = topAt(best);
+    if (contentY < top + rowBoxH(best) || best === maxLine) return best;
+  }
+  // Gaps from selection-retained rows or y in a spacing gap: nearest rendered
+  // box by analytic top/height (still no DOM rect reads).
+  let bestLine = -1;
+  let bestDist = Infinity;
+  for (const line of rowEls.keys()) {
+    const top = topAt(line);
+    const h = rowBoxH(line);
+    if (contentY >= top && contentY < top + h) return line;
+    const d = contentY < top ? top - contentY : contentY - (top + h);
+    if (d < bestDist) {
+      bestDist = d;
+      bestLine = line;
+    }
+  }
+  return bestLine >= 0 ? bestLine : null;
+}
+
+function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: number } | null {
+  if (fullWrap || !lastRenderGeom) return resolveTextDragEndpointFull(x, y);
+  if (rowEls.size === 0) return null;
+  const g = lastRenderGeom;
+  const topAt = (line: number): number => g.translateY + topRelativeToFirst(line, g.first, g.baseTop);
+  let minLine = Infinity;
+  let maxLine = -1;
+  for (const line of rowEls.keys()) {
+    if (line < minLine) minLine = line;
+    if (line > maxLine) maxLine = line;
+  }
+  if (maxLine < 0) return null;
+  const contentY = scroller.scrollTop + (y - viewportClientTop);
+  const minTop = topAt(minLine);
+  const maxBottom = topAt(maxLine) + rowBoxH(maxLine);
+  if (contentY >= maxBottom) {
+    const r = rowEls.get(maxLine);
+    if (!r) return null;
+    const len = r.ct.textContent?.length ?? 0;
+    return cellPositionAt(r.ct, len);
+  }
+  if (contentY < minTop) {
+    const r = rowEls.get(minLine);
+    if (!r) return null;
+    return cellPositionAt(r.ct, 0);
+  }
+  const targetLine = virtualRowAtContentY(contentY);
+  if (targetLine === null) return null;
+  const target = rowEls.get(targetLine);
+  if (!target) return null;
+  const viewLeft = viewportClientLeft;
+  const viewRight = Math.max(viewLeft + 1, viewportClientLeft + viewportW);
+  const viewTop = viewportClientTop;
+  const viewBottom = Math.max(viewTop + 1, viewportClientTop + viewportH);
+  const safeX = Math.min(Math.max(x, viewLeft), viewRight - 1);
+  const safeY = Math.min(Math.max(y, viewTop), viewBottom - 1);
+  const rect = target.ct.getBoundingClientRect(); // one constant rect read per move
+  const left = Math.max(rect.left, viewLeft);
+  const right = Math.max(left + 1, Math.min(rect.right, viewRight));
+  const top = Math.max(rect.top, viewTop);
+  const bottom = Math.max(top + 1, Math.min(rect.bottom, viewBottom));
+  const cx = Math.min(Math.max(x, left), Math.max(left, right - 1));
+  const cy = Math.min(Math.max(safeY, top), Math.max(top, bottom - 1));
+  const cr = document.caretRangeFromPoint(cx, cy);
+  if (cr && (cr.startContainer === target.ct || target.ct.contains(cr.startContainer))) {
+    return { node: cr.startContainer, offset: cr.startOffset };
+  }
+  // Fallback: clamp to the nearest visual line boundary by the visible
+  // content-width right edge (left of the cell -> line start, right -> line end).
+  const textLen = target.ct.textContent?.length ?? 0;
+  const nearRight = x >= right - 1 || cx >= right - 1;
+  return cellPositionAt(target.ct, nearRight ? textLen : 0);
 }
 
 function applyClampedTextSelection(x: number, y: number): boolean {
@@ -2744,6 +3121,7 @@ function endTextDrag(): void {
     }
   }
   if (textDragWidthDeferred || textDragResetDeferred) scheduleTextDragFlush();
+  if (wrapPerLine() && (wrapMeasureAll || pendingWrapMeasureLines.size > 0)) scheduleWrapMeasure();
 }
 
 rowsEl.addEventListener('lostpointercapture', (e) => {
@@ -2755,6 +3133,178 @@ window.addEventListener('pointercancel', endTextDrag, true);
 window.addEventListener('blur', endTextDrag, true);
 
 function render(): void {
+  if (renderProfiler) {
+    const token = renderProfiler.begin();
+    const t0 = performance.now();
+    renderCore();
+    renderProfiler.end(token, performance.now() - t0);
+    return;
+  }
+  renderCore();
+}
+
+/** Bump the cached line text char total together with every cache mutation. */
+function cacheLineEntry(line: number, entry: LineEntry): void {
+  const prev = lineCache.get(line);
+  if (prev) lineCacheChars -= prev.text.length;
+  lineCache.set(line, entry);
+  lineCacheChars += entry.text.length;
+}
+
+function removeCachedLine(line: number): void {
+  const prev = lineCache.get(line);
+  if (prev) lineCacheChars -= prev.text.length;
+  lineCache.delete(line);
+  tokenCache.delete(line);
+}
+
+/** Send reqLines once per uncovered window (T12b K1-c dedupe). */
+function requestLinesRange(lo: number, hi: number): void {
+  if (hi <= lo) return;
+  // Any overlapping in-flight window covers part (or all) of this gap: wait
+  // for that batch to land, then the next render requests only what is still
+  // missing. Prevents concurrent near-identical batches (T12b K1-c dedupe).
+  for (const r of pendingTextReqs) {
+    if (lo >= r.lo && hi <= r.hi) return;
+    if (lo < r.hi && hi > r.lo) return;
+  }
+  pendingTextReqs.push({ lo, hi });
+  lastReqRange = { lo, hi };
+  vscode.postMessage({ type: 'reqLines', firstLine: lo, count: hi - lo, mode: 'text' });
+}
+
+function clearPendingTextReqs(): void {
+  pendingTextReqs = [];
+  lastReqRange = null;
+}
+
+/** Release pending reqLines windows covered by a landed batch. */
+function releasePendingTextReqs(firstLine: number, count: number, scanDone: boolean, total: number): void {
+  const end = firstLine + Math.max(0, count);
+  pendingTextReqs = pendingTextReqs.filter((r) => {
+    if (r.lo >= firstLine && r.lo < end) return false;
+    if (r.lo >= firstLine && r.lo < total && count === 0) return false;
+    if (scanDone && count === 0 && r.lo >= firstLine) return false;
+    return true;
+  });
+}
+
+interface SliceLayout {
+  totalChars: number;
+  totalVis: number;
+}
+
+function sliceLayoutForLine(line: number, entry: LineEntry): SliceLayout {
+  const cols = displayedColumnsOfEntry(line, entry);
+  const totalVis = Math.max(1, visForDisplayCols(cols));
+  let totalChars = entry.total >= 0 ? entry.total : 0;
+  if (!(totalChars > 0)) {
+    totalChars = Math.max(1, Math.floor((entry.contentBytes ?? 0) / Math.max(1, sampleBytesPerChar())));
+  }
+  return { totalChars, totalVis };
+}
+
+/** Visual-line top (wrap) or left offset (nowrap) of the slice's first char. */
+function slicedSliceTopPx(line: number, entry: LineEntry): number {
+  const { totalChars, totalVis } = sliceLayoutForLine(line, entry);
+  const start = Math.max(0, Math.min(totalChars, entry.sliceStart ?? 0));
+  const startVis = Math.floor((start / Math.max(1, totalChars)) * totalVis);
+  return startVis * unitRowH;
+}
+
+function desiredSliceWindow(
+  line: number,
+  entry: LineEntry,
+  first: number,
+  baseTop: number,
+  translateY: number,
+): { start: number; end: number; total: number } | null {
+  if (maxChars > 0) return null;
+  const { totalChars, totalVis } = sliceLayoutForLine(line, entry);
+  if (wordWrap) {
+    const rowTop = translateY + topRelativeToFirst(line, first, baseTop);
+    const boxH = rowBoxH(line);
+    const rowViewTop = rowTop - effectiveScrollTop();
+    const localTop = Math.max(0, -rowViewTop);
+    const localBottom = Math.min(boxH, viewportH - rowViewTop);
+    if (localBottom <= localTop) return null;
+    const firstVis = localTop / Math.max(1, unitRowH);
+    const lastVis = localBottom / Math.max(1, unitRowH);
+    const range = sliceRangeForVisualBand(totalChars, totalVis, firstVis, lastVis, SLICE_MARGIN_CHARS);
+    return { start: range.start, end: range.end, total: totalChars };
+  }
+  const cell = Math.max(1, asciiCellPx);
+  const firstChar = Math.floor(Math.max(0, effectiveScrollLeft()) / cell);
+  const visChars = Math.ceil(viewportW / cell);
+  const start = Math.max(0, firstChar - SLICE_MARGIN_CHARS);
+  const end = Math.min(totalChars, firstChar + visChars + SLICE_MARGIN_CHARS);
+  return { start, end: Math.max(start, end), total: totalChars };
+}
+
+function ensureSliceForLine(
+  line: number,
+  entry: LineEntry | undefined,
+  first: number,
+  baseTop: number,
+  translateY: number,
+): void {
+  if (!entry || !entry.sliced || maxChars > 0) return;
+  if (sliceExpandHoldUntil > 0 && Date.now() < sliceExpandHoldUntil) return;
+  const want = desiredSliceWindow(line, entry, first, baseTop, translateY);
+  if (!want) return;
+  const totalKnown = entry.total >= 0;
+  const total = totalKnown ? entry.total : want.total;
+  const wantStart = Math.max(0, Math.min(total, Math.floor(want.start)));
+  let wantEnd = Math.ceil(want.end);
+  wantEnd = totalKnown ? Math.min(total, wantEnd) : Math.max(wantStart + 1, wantEnd);
+  if (wantEnd <= wantStart) return;
+  const curStart = entry.sliceStart ?? 0;
+  const curEnd = entry.sliceEnd ?? entry.text.length;
+  if (curStart <= wantStart && curEnd >= wantEnd) return;
+  const inflight = sliceInflight.get(line);
+  if (inflight) return; // wait for the in-flight slice; its reply re-renders
+  const id = ++sliceSeq;
+  const reqStart = Math.max(0, wantStart);
+  // desiredSliceWindow already includes SLICE_MARGIN_CHARS on both sides.
+  const reqCountDesired = Math.max(SLICE_REQ_CHARS, wantEnd - reqStart);
+  const reqEnd = totalKnown ? Math.min(total, reqStart + reqCountDesired) : reqStart + reqCountDesired;
+  const reqCount = Math.max(1, reqEnd - reqStart);
+  sliceInflight.set(line, { id, start: reqStart, end: reqStart + reqCount });
+  vscode.postMessage({ type: 'reqLineSlice', id, line, charStart: reqStart, charCount: reqCount, mode: 'text' });
+}
+
+function applyLineSliceMessage(line: number, id: number, charStart: number, text: string, total: number): void {
+  const pending = sliceInflight.get(line);
+  if (pending && pending.id !== id) return; // stale reply for a superseded window
+  if (pending && pending.id === id) sliceInflight.delete(line);
+  const entry = lineCache.get(line);
+  if (!entry || !entry.sliced) return;
+  lineCacheChars += text.length - entry.text.length;
+  entry.text = text;
+  entry.sliceStart = Math.max(0, charStart);
+  entry.sliceEnd = Math.max(0, charStart) + text.length;
+  if (total >= 0) entry.total = total;
+  entry.sliceRev = (entry.sliceRev ?? 0) + 1;
+  render();
+}
+
+function renderCore(): void {
+  // Snapshot the tracked scroll position before mutating DOM: render must not
+  // read foot-layout properties once text/style writes are pending (T12b K2-a).
+  const prevTop = renderScrollTopOverride;
+  const prevLeft = renderScrollLeftCache;
+  if (prevTop === null) renderScrollTopOverride = scrollTracker.observed.top;
+  if (prevLeft === null) renderScrollLeftCache = scrollTracker.observed.left;
+  try {
+    renderCoreImpl();
+  } finally {
+    renderScrollTopOverride = prevTop;
+    renderScrollLeftCache = prevLeft;
+  }
+}
+
+function renderCoreImpl(): void {
+  if (!initReceived) return;
   if (totalLines <= 0) {
     for (const [, r] of rowEls) r.root.remove();
     rowEls.clear();
@@ -2776,14 +3326,19 @@ function render(): void {
   }
   const first = firstVisible();
   const { lo, hi } = visibleRange();
-  const capturedSel = captureTextSelection();
-  const savedSel = capturedSel ?? pendingSelRestore;
-  const selSpan = savedSel
-    ? {
-        lo: Math.min(savedSel.anchor.line, savedSel.focus.line),
-        hi: Math.max(savedSel.anchor.line, savedSel.focus.line),
-      }
-    : null;
+  // Active text drag: keep endpoint/intermediate rows alive by line span only
+  // and leave the native selection untouched (no Range.toString / restore —
+  // those force layout inside render and stall drag frames, T12b K2-a).
+  const capturedSel = textDragActive ? null : captureTextSelection();
+  const savedSel = capturedSel ?? (textDragActive ? null : pendingSelRestore);
+  const selSpan = textDragActive
+    ? currentSelectionLineSpan()
+    : savedSel
+      ? {
+          lo: Math.min(savedSel.anchor.line, savedSel.focus.line),
+          hi: Math.max(savedSel.anchor.line, savedSel.focus.line),
+        }
+      : null;
 
   for (const [line, r] of rowEls) {
     if (line < lo || line >= hi) {
@@ -2803,9 +3358,12 @@ function render(): void {
       rowEls.delete(line);
     }
   }
+  const baseTop = wrapPerLine() ? topOfLine(first, rowTops, estRowH()) : 0;
+  const translateY = scrollToY(first);
   // Same source as the scroll mapping: the block's top is exactly where
   // scrollToY(first) puts the viewport (uniform grid included).
-  rowsEl.style.transform = `translateY(${scrollToY(first)}px)`;
+  rowsEl.style.transform = `translateY(${translateY}px)`;
+  lastRenderGeom = { first, baseTop, translateY, lo, hi };
 
   let missing = false;
   let anyFilled = false;
@@ -2813,7 +3371,6 @@ function render(): void {
   const changedRows = new Set<number>();
   const measureAll = wrapMeasureAll;
   wrapMeasureAll = false;
-  const baseTop = wrapPerLine() ? topOfLine(first, rowTops, estRowH()) : 0;
   for (let i = lo; i < hi; i++) {
     const entry = lineCache.get(i);
     if (!entry) missing = true;
@@ -2839,6 +3396,7 @@ function render(): void {
       anyFilled = true;
       changedRows.add(i);
     }
+    if (entry?.sliced) ensureSliceForLine(i, entry, first, baseTop, translateY);
   }
   // Rows retained out of window by a live selection still follow the new
   // anchor/base translate AND refresh stale content through the render signature.
@@ -2846,10 +3404,12 @@ function render(): void {
     for (const [line, r] of rowEls) {
       if (line < lo || line >= hi) {
         positionTextRow(line, r, first, baseTop);
-        if (fillRow(line, r, lineCache.get(line))) {
+        const entry = lineCache.get(line);
+        if (fillRow(line, r, entry)) {
           anyFilled = true;
           changedRows.add(line);
         }
+        if (entry?.sliced) ensureSliceForLine(line, entry, first, baseTop, translateY);
       }
     }
   }
@@ -2857,18 +3417,24 @@ function render(): void {
     applyMeasuredWrapRows(changedRows, measureAll);
   }
   applyContentWidth();
-  if (capturedSel) {
-    pendingSelRestore = null;
-    restoreTextSelectionIfNeeded(capturedSel);
-  } else if (pendingSelRestore) {
-    if (restoreTextSelection(pendingSelRestore)) pendingSelRestore = null;
+  if (!textDragActive) {
+    if (capturedSel) {
+      pendingSelRestore = null;
+      restoreTextSelectionIfNeeded(capturedSel);
+    } else if (pendingSelRestore) {
+      if (restoreTextSelection(pendingSelRestore)) pendingSelRestore = null;
+    }
   }
   if (missing) {
-    const key = `${lo}:${hi}`;
-    if (inflightKey !== key) {
-      inflightKey = key;
-      vscode.postMessage({ type: 'reqLines', firstLine: lo, count: hi - lo, mode: 'text' });
+    let reqHi = hi;
+    // First screen: ask for a full viewport's worth even when the pre-reveal
+    // estimate is small, so the post-reveal resize never issues a second
+    // request for the same top window (T12b K1-c / first screen (0,55)).
+    if (!initialLinesRequested && lo === 0) {
+      initialLinesRequested = true;
+      reqHi = Math.min(totalLines, Math.max(hi, 55));
     }
+    requestLinesRange(lo, reqHi);
   }
   if (wrapPerLine() && (anyFilled || createdAny || measureAll)) {
     for (const line of changedRows) pendingWrapMeasureLines.add(line);
@@ -2888,7 +3454,7 @@ function render(): void {
  */
 function renderBinary(): void {
   const scrollTop = scroller.scrollTop;
-  const clientH = scroller.clientHeight;
+  const clientH = viewportH;
   const first = firstVisible(clientH);
   const baseY = scrollToY(first, clientH);
   binaryRowMap = { scrollTop, first, baseY, clientHeight: clientH };
@@ -3530,7 +4096,12 @@ function sameRowRenderSig(a: RowRenderSig, b: RowRenderSig): boolean {
     a.editorOpen === b.editorOpen &&
     a.syntax === b.syntax &&
     a.encoding === b.encoding &&
-    a.reloadCount === b.reloadCount
+    a.reloadCount === b.reloadCount &&
+    a.sliced === b.sliced &&
+    a.sliceStart === b.sliceStart &&
+    a.sliceEnd === b.sliceEnd &&
+    a.sliceRev === b.sliceRev &&
+    a.slicePos === b.slicePos
   );
 }
 
@@ -3542,6 +4113,15 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
   const hit = entry ? lineHasHit(i, entry) : false;
   const markKey =
     entry && pendingMark && pendingMark.line === i ? `${pendingMark.start}:${pendingMark.end}` : '';
+  const sliced = entry?.sliced === true;
+  const sliceStart = sliced ? entry?.sliceStart ?? 0 : 0;
+  const sliceEnd = sliced ? entry?.sliceEnd ?? entry?.text.length ?? 0 : 0;
+  const sliceRev = sliced ? entry?.sliceRev ?? 0 : 0;
+  const slicePos = sliced
+    ? wordWrap
+      ? slicedSliceTopPx(i, entry as LineEntry)
+      : Math.round(sliceStart * Math.max(1, asciiCellPx))
+    : 0;
   const next: RowRenderSig = {
     missing: !entry,
     text: entry ? entry.text : '',
@@ -3554,6 +4134,11 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
     syntax: syntaxHighlight ? language : 'plain',
     encoding,
     reloadCount,
+    sliced,
+    sliceStart,
+    sliceEnd,
+    sliceRev,
+    slicePos,
   };
   const prev = rowRenderSig.get(r.root);
   if (prev && sameRowRenderSig(prev, next)) return false;
@@ -3561,6 +4146,7 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
   r.ln.textContent = String(i + 1);
   if (!entry) {
     r.ct.textContent = '';
+    r.ct.classList.remove('sliced');
     r.root.classList.remove('has-hit');
     return true;
   }
@@ -3570,17 +4156,37 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
   if (editingLine === i && r.ct.isContentEditable) return false;
 
   const mark = pendingMark && pendingMark.line === i ? pendingMark : null;
-  const text = entry.text;
-  let suffix: string | null = null;
-  if (entry.total > text.length) suffix = STR.moreFmt.replace('{n}', String(entry.total - text.length));
-  else if (entry.total < 0 && text.length >= maxChars) suffix = '…';
+  if (sliced) {
+    // R6: only the visible slice lives in the DOM, absolutely positioned at
+    // its estimated visual-line offset inside the virtual row box.
+    r.ct.classList.add('sliced');
+    r.ct.textContent = '';
+    const sl = document.createElement('span');
+    sl.className = 'sl';
+    if (wordWrap) sl.style.top = `${slicePos}px`;
+    else sl.style.left = `${slicePos}px`;
+    const sliceText = entry.text;
+    let localMark: Mark | null = null;
+    if (mark && mark.end > mark.start) {
+      const ms = Math.max(0, Math.min(sliceText.length, mark.start - sliceStart));
+      const me = Math.max(ms, Math.min(sliceText.length, mark.end - sliceStart));
+      if (me > ms) localMark = { line: i, start: ms, end: me };
+    }
+    renderPlainText(sl, sliceText, localMark);
+    r.ct.appendChild(sl);
+    return true;
+  }
+  r.ct.classList.remove('sliced');
 
+  const suffix = entrySuffixText(entry);
+  const text = entry.text;
   const tokens = tokensFor(i, text);
   if (tokens && tokens.length > 0) renderRichText(r.ct, text, tokens, mark);
   else renderPlainText(r.ct, text, mark);
 
   if (suffix) {
     const sfx = document.createElement('span');
+    sfx.className = 'sfx';
     sfx.textContent = suffix;
     sfx.style.opacity = '0.7';
     r.ct.appendChild(sfx);
@@ -4015,7 +4621,12 @@ function resetCache(): void {
   // Natural-flow wrap rebuilds the whole DOM: keep the current top line.
   if (fullWrap && fullPendingTop === null) fullPendingTop = firstVisible();
   lineCache.clear();
+  lineCacheChars = 0;
   tokenCache.clear();
+  clearPendingTextReqs();
+  sliceInflight.clear();
+  initialLinesRequested = false;
+  lastRenderGeom = null;
   lineSamples.clear();
   wrapSampleBytes = 0;
   wrapSampleChars = 0;
@@ -4049,15 +4660,31 @@ function resetCache(): void {
  * DOM row containers keep following the window via render() as before.
  */
 function evictCache(): void {
-  if (lineCache.size <= CACHE_EVICT_HI) return;
+  const overCount = lineCache.size > CACHE_EVICT_HI;
+  const overChars = lineCacheChars > LINE_CACHE_CHAR_LIMIT;
+  if (!overCount && !overChars) return;
   const { lo, hi } = visibleRange();
+  if (overChars) {
+    // R6: long lines leave first (largest cached text), never the visible
+    // window, until the char budget has headroom again.
+    const entries: { line: number; chars: number }[] = [];
+    for (const [line, entry] of lineCache) entries.push({ line, chars: entry.text.length });
+    const drop = pickEvictionLines(
+      entries,
+      lo,
+      hi,
+      LINE_CACHE_CHAR_LIMIT,
+      Math.floor(LINE_CACHE_CHAR_LIMIT * 0.75),
+    );
+    for (const line of drop) removeCachedLine(line);
+  }
+  if (lineCache.size <= CACHE_EVICT_HI) return;
   // Map iteration is insertion-ordered (≈ line order), so the oldest entries
   // leave first; entries inside the window are never touched.
   for (const key of lineCache.keys()) {
     if (lineCache.size <= CACHE_EVICT_LO) break;
     if (key >= lo && key < hi) continue;
-    lineCache.delete(key);
-    tokenCache.delete(key);
+    removeCachedLine(key);
   }
 }
 
@@ -4188,9 +4815,11 @@ function buildTextProbeSnapshot(seq: number, errors: string[]): Record<string, u
     // baseVis is the estimator value recorded BEFORE DOM measurement
     // (independent from contentLines, which is derived from rendered rects).
     const baseVis = entry
-      ? entry.preMeasureVis !== undefined
-        ? entry.preMeasureVis
-        : estimatedVisForEntry(entry)
+      ? entry.sliced
+        ? visForDisplayCols(displayedColumnsOfEntry(line, entry))
+        : entry.preMeasureVis !== undefined
+          ? entry.preMeasureVis
+          : estimatedVisForEntry(entry)
       : baseLen >= 0
         ? visForDisplayCols(baseLen)
         : -1;
@@ -4201,6 +4830,10 @@ function buildTextProbeSnapshot(seq: number, errors: string[]): Record<string, u
       height: probeRound1(rect.height),
       bottom: probeRound1(rect.bottom),
       textLen: text.length,
+      textTail: text.slice(-64),
+      sliced: entry?.sliced === true,
+      sliceStart: entry?.sliceStart ?? -1,
+      sliceEnd: entry?.sliceEnd ?? -1,
       spanH: probeRound1(spanH),
       renderedLines,
       rectLines,
@@ -4281,6 +4914,8 @@ function buildTextProbeSnapshot(seq: number, errors: string[]): Record<string, u
   for (const entry of lineCache.values()) {
     if (entry.cols !== undefined) lineColumnsCacheSize++;
   }
+  let suffixCount = 0;
+  for (const [, r] of rowEls) suffixCount += r.ct.querySelectorAll('.sfx').length;
   return {
     type: 'textProbeResult',
     seq,
@@ -4291,6 +4926,8 @@ function buildTextProbeSnapshot(seq: number, errors: string[]): Record<string, u
     wrapLines,
     encoding,
     maxChars,
+    suffixCount,
+    lineCacheChars,
     effectiveChars,
     unitRowH: probeRound1(unitRowH),
     rowH: probeRound1(rowH),
@@ -4620,6 +5257,13 @@ window.addEventListener('message', (ev: MessageEvent) => {
       pendingReloadWrapAnchor = null;
       pendingWrapJumpLine = null;
       modeSwitchEstimated = false;
+      // Fresh document state: allow the first post-init render to request its
+      // first screen window exactly once (T12b K1-c).
+      initReceived = true;
+      clearPendingTextReqs();
+      sliceInflight.clear();
+      initialLinesRequested = false;
+      lastRenderGeom = null;
       const initOffset =
         typeof ex.initialByteOffset === 'number' &&
         Number.isFinite(ex.initialByteOffset) &&
@@ -4687,6 +5331,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       }
       resetTokenCache();
       applyStrings();
+      refreshViewportMetrics();
       applyRowMetrics();
       resetContentWidth();
       if (!binaryMode) updateFullWrapMode();
@@ -4846,26 +5491,70 @@ window.addEventListener('message', (ev: MessageEvent) => {
       updateToolbar();
       break;
     }
+    case 'lineSlice':
+      if (!binaryMode) applyLineSliceMessage(m.line, m.id, m.charStart, m.text, m.total);
+      break;
     case 'lines': {
       if (binaryMode) break; // binary mode talks in `rows` batches only
+      const firstLinesBatch = lineCache.size === 0 && !sliceExpandHoldArmed;
       inflightKey = '';
       totalLines = m.totalLines;
       scanDone = m.scanDone;
+      releasePendingTextReqs(m.firstLine, m.lines.length, m.scanDone, m.totalLines);
       for (let i = 0; i < m.lines.length; i++) {
         const line = m.firstLine + i;
         const text = m.lines[i];
         const total = m.totals[i];
         const offset = m.offsets[i];
+        const partial = m.partial?.[i] === true;
+        const contentBytes = m.contentBytes?.[i];
         const prevEntry = lineCache.get(line);
-        if (prevEntry && prevEntry.text === text && prevEntry.total === total) {
+        if (partial) {
+          if (prevEntry && prevEntry.sliced && (prevEntry.sliceStart ?? 0) > 0) {
+            // Keep a fetched mid/tail slice; only refresh metadata.
+            prevEntry.offset = offset;
+            if (total >= 0) prevEntry.total = total;
+            if (typeof contentBytes === 'number') prevEntry.contentBytes = contentBytes;
+            if (prevEntry.cols === undefined) displayedColumnsOfEntry(line, prevEntry);
+          } else if (
+            prevEntry &&
+            prevEntry.sliced &&
+            (prevEntry.sliceStart ?? 0) === 0 &&
+            prevEntry.text === text &&
+            prevEntry.total === total
+          ) {
+            prevEntry.offset = offset;
+            if (typeof contentBytes === 'number') prevEntry.contentBytes = contentBytes;
+          } else {
+            cacheLineEntry(line, {
+              text,
+              total,
+              offset,
+              sliced: true,
+              sliceStart: 0,
+              sliceEnd: text.length,
+              sliceRev: (prevEntry?.sliceRev ?? 0) + 1,
+              ...(typeof contentBytes === 'number' ? { contentBytes } : {}),
+            });
+          }
+        } else if (prevEntry && !prevEntry.sliced && prevEntry.text === text && prevEntry.total === total) {
           prevEntry.offset = offset; // keep measured layout metadata on duplicate batches
+          if (typeof contentBytes === 'number') prevEntry.contentBytes = contentBytes;
         } else {
-          lineCache.set(line, { text, total, offset });
+          cacheLineEntry(line, {
+            text,
+            total,
+            offset,
+            ...(typeof contentBytes === 'number' ? { contentBytes } : {}),
+          });
         }
       }
       // Feed the per-line wrap layout before any relayout/render so spacer,
       // scroll mapping and row tops all see the same refreshed prefix sums.
       ingestWrapOffsets(m.firstLine, m.offsets);
+      if (firstLinesBatch && !fullWrap && (m.partial?.some(Boolean) ?? false)) {
+        armSliceExpandHold();
+      }
       if (!binaryMode && pendingInitialLocate && !fullWrap) advancePendingInitialLocate(m);
       if (fullWrap) {
         if (m.firstLine === fullNextLine) {
@@ -4891,7 +5580,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
         updateToolbar();
         break;
       }
-      if (lineCache.size > CACHE_EVICT_HI) evictCache();
+      if (lineCache.size > CACHE_EVICT_HI || lineCacheChars > LINE_CACHE_CHAR_LIMIT) evictCache();
       updateFullWrapMode();
       if (!fullWrap) {
         if (pendingReloadWrapAnchor !== null) {
@@ -5063,12 +5752,23 @@ window.addEventListener('message', (ev: MessageEvent) => {
         if (fullLinesReady) scrollToFullLine(m.line);
         break;
       }
-      setScrollerTop(scrollToY(m.line));
+      const jumpTop = scrollToY(m.line);
       pendingWrapJumpLine =
         wrapPerLine() && m.line < WRAP_TRACK_MAX && m.line >= rowTops.length
           ? { line: m.line, gen: interactionGen, frac: 0 }
           : null;
-      render();
+      // Render/post the jump's lines request at the target position before
+      // the programmatic scroll write forces layout (T12b: a still-unpainted
+      // huge row would otherwise delay the request by its layout time).
+      renderScrollTopOverride = jumpTop;
+      try {
+        render();
+      } finally {
+        renderScrollTopOverride = null;
+      }
+      // Let the lines request leave the webview before writing scrollTop: on
+      // a still-unpainted huge row that write flushes its layout synchronously.
+      window.setTimeout(() => setScrollerTop(jumpTop), 0);
       break;
     case 'editMode':
       editMode = m.enabled;
@@ -5099,7 +5799,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
             ? lineOffsets[m.line]
             : -1;
       // Unknown offsets stay unknown (-1) — never fabricate byte 0.
-      lineCache.set(m.line, { text: m.text, total: m.total, offset: knownOffset });
+      cacheLineEntry(m.line, { text: m.text, total: m.total, offset: knownOffset });
       tokenCache.delete(m.line);
       // Variable-length host edit (replace / line edit): every later byte
       // offset moved by byteDelta — shift both the line-offset table and every
@@ -5314,6 +6014,8 @@ function emptyBinaryProbeCounts(): BinaryProbeCounts {
 }
 
 let binaryProbeActive = false;
+/** True while the render profiler counts layout reads inside text renders. */
+let textRenderActive = false;
 let binaryProbeCounts = emptyBinaryProbeCounts();
 let binaryProbeHooksInstalled = false;
 interface BinaryProbeFlushEvent {
@@ -5344,7 +6046,7 @@ function ensureBinaryProbeHooks(): void {
   };
   const ce = document.createElement.bind(document);
   document.createElement = ((tag: string, options?: ElementCreationOptions): HTMLElement => {
-    if (binaryProbeActive) binaryProbeCounts.created++;
+    if (binaryProbeActive || textRenderActive) binaryProbeCounts.created++;
     return ce(tag, options);
   }) as typeof document.createElement;
   const proto = Element.prototype;
@@ -5356,7 +6058,7 @@ function ensureBinaryProbeHooks(): void {
       configurable: true,
       enumerable: d.enumerable ?? false,
       get(this: Element): unknown {
-        if (binaryProbeActive) binaryProbeCounts[key]++;
+        if (binaryProbeActive || textRenderActive) binaryProbeCounts[key]++;
         return get.call(this);
       },
     });
@@ -5369,7 +6071,7 @@ function ensureBinaryProbeHooks(): void {
   wrapGetter('scrollHeight', 'readScrollHeight');
   const gbr = proto.getBoundingClientRect;
   proto.getBoundingClientRect = function (this: Element): DOMRect {
-    if (binaryProbeActive) binaryProbeCounts.readGbr++;
+    if (binaryProbeActive || textRenderActive) binaryProbeCounts.readGbr++;
     return gbr.call(this);
   };
   const td = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
@@ -5380,7 +6082,7 @@ function ensureBinaryProbeHooks(): void {
       enumerable: td.enumerable ?? false,
       get: td.get,
       set(this: Node, v: string | null): void {
-        if (binaryProbeActive) {
+        if (binaryProbeActive || textRenderActive) {
           if (rowsEl.contains(this)) binaryProbeCounts.rowTextWrites++;
         }
         tset.call(this, v);
@@ -5395,29 +6097,29 @@ function ensureBinaryProbeHooks(): void {
       enumerable: cd.enumerable ?? false,
       get: cd.get,
       set(this: Element, v: string): void {
-        if (binaryProbeActive) binaryProbeCounts.classNameSet++;
+        if (binaryProbeActive || textRenderActive) binaryProbeCounts.classNameSet++;
         cset.call(this, v);
       },
     });
   }
   const clAdd = DOMTokenList.prototype.add;
   DOMTokenList.prototype.add = function (this: DOMTokenList, ...tokens: string[]): void {
-    if (binaryProbeActive) binaryProbeCounts.classAdd++;
+    if (binaryProbeActive || textRenderActive) binaryProbeCounts.classAdd++;
     clAdd.apply(this, tokens);
   };
   const clRemove = DOMTokenList.prototype.remove;
   DOMTokenList.prototype.remove = function (this: DOMTokenList, ...tokens: string[]): void {
-    if (binaryProbeActive) binaryProbeCounts.classRemove++;
+    if (binaryProbeActive || textRenderActive) binaryProbeCounts.classRemove++;
     clRemove.apply(this, tokens);
   };
   const clToggle = DOMTokenList.prototype.toggle;
   DOMTokenList.prototype.toggle = function (this: DOMTokenList, token: string, force?: boolean): boolean {
-    if (binaryProbeActive) binaryProbeCounts.classToggle++;
+    if (binaryProbeActive || textRenderActive) binaryProbeCounts.classToggle++;
     return force === undefined ? clToggle.call(this, token) : clToggle.call(this, token, force);
   };
   const append = Node.prototype.appendChild;
   Node.prototype.appendChild = function <T extends Node>(this: Node, node: T): T {
-    if (binaryProbeActive && rowsEl.contains(this)) binaryProbeCounts.rowAppends++;
+    if ((binaryProbeActive || textRenderActive) && rowsEl.contains(this)) binaryProbeCounts.rowAppends++;
     return append.call(this, node) as T;
   } as typeof Node.prototype.appendChild;
 }
@@ -6120,6 +6822,323 @@ async function binaryProbeStickyGutter(params: Record<string, unknown>): Promise
   };
 }
 
+// ---- text performance probe state/actions (T12b, test-only) ----
+let textPerfRenderMs: number[] = [];
+let textPerfFrameMs: number[] = [];
+let textPerfLayoutReads = 0;
+
+function textPerfReads(c: BinaryProbeCounts): number {
+  return (
+    c.readClientHeight +
+    c.readClientWidth +
+    c.readOffsetWidth +
+    c.readOffsetHeight +
+    c.readScrollWidth +
+    c.readScrollHeight +
+    c.readGbr
+  );
+}
+
+function textPerfP95(values: number[]): number {
+  if (values.length === 0) return 0;
+  const s = values.slice().sort((a, b) => a - b);
+  const idx = Math.min(s.length - 1, Math.floor(0.95 * (s.length - 1)));
+  return Math.round(s[idx] * 100) / 100;
+}
+
+function textPerfMax(values: number[]): number {
+  if (values.length === 0) return 0;
+  return Math.round(Math.max(...values) * 100) / 100;
+}
+
+function textPerfResetState(): void {
+  textPerfRenderMs = [];
+  textPerfFrameMs = [];
+  textPerfLayoutReads = 0;
+}
+
+function textPerfReset(): Record<string, unknown> {
+  textPerfResetState();
+  return { ok: true };
+}
+
+function textPerfStatsData(): Record<string, unknown> {
+  return {
+    renderCount: textPerfRenderMs.length,
+    renderP95: textPerfP95(textPerfRenderMs),
+    renderMax: textPerfMax(textPerfRenderMs),
+    frameP95: textPerfP95(textPerfFrameMs),
+    frameMax: textPerfMax(textPerfFrameMs),
+    layoutReadsDuringRender: textPerfLayoutReads,
+  };
+}
+
+renderProfiler = {
+  begin(): number {
+    binaryProbeCounts = emptyBinaryProbeCounts();
+    textRenderActive = true;
+    return 0;
+  },
+  end(_token: number, ms: number): void {
+    textRenderActive = false;
+    textPerfRenderMs.push(ms);
+    textPerfLayoutReads += textPerfReads(binaryProbeCounts);
+  },
+};
+
+async function textPerfWaitRow(line: number, timeoutMs = 5000): Promise<{ root: HTMLElement; ln: HTMLElement; ct: HTMLElement } | undefined> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const r = rowEls.get(line);
+    if (r && (r.ct.textContent ?? '').length > 0) return r;
+    await binaryProbeSleep(10);
+  }
+  return rowEls.get(line);
+}
+
+function textPerfScrollSteps(params: Record<string, unknown>): Record<string, unknown> {
+  const n = Math.max(1, Math.floor(binaryProbeParamNumber(params, 'n', 16)));
+  const delta = binaryProbeParamNumber(params, 'delta', 400);
+  for (let i = 0; i < n; i++) {
+    const t0 = performance.now();
+    setScrollerTop(scroller.scrollTop + delta);
+    render();
+    textPerfFrameMs.push(performance.now() - t0);
+  }
+  return textPerfStatsData();
+}
+
+async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const startLine = Math.max(0, Math.floor(binaryProbeParamNumber(params, 'startLine', 0)));
+  const startChar = Math.max(0, Math.floor(binaryProbeParamNumber(params, 'startChar', 8)));
+  const targetCount = Math.max(1, Math.floor(binaryProbeParamNumber(params, 'targetCount', 30)));
+  const xMode = binaryProbeParamString(params, 'xMode', 'scrollbar');
+  const sel = window.getSelection();
+  if (!sel) throw new Error('text perf: no selection');
+  if (sel.rangeCount > 0) sel.removeAllRanges();
+  // Bring the start line to the viewport top so the anchor is rendered.
+  setScrollerTop(scrollToY(startLine));
+  render();
+  let r0 = await textPerfWaitRow(startLine);
+  if (!r0) {
+    // One retry after the host batch for the window lands.
+    render();
+    r0 = await textPerfWaitRow(startLine);
+  }
+  if (!r0) throw new Error(`text perf dragGrow: start row ${startLine} missing`);
+  const p0 = cellPositionAt(r0.ct, startChar);
+  if (!p0) throw new Error('text perf dragGrow: no start position');
+  sel.setBaseAndExtent(p0.node, p0.offset, p0.node, p0.offset);
+  const anchorNode = sel.anchorNode;
+  const anchorOffset = sel.anchorOffset;
+  r0.ct.dispatchEvent(
+    new PointerEvent('pointerdown', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      button: 0,
+      buttons: 1,
+      clientX: viewportClientLeft + 40,
+      clientY: viewportClientTop + 4,
+      pointerId: 99,
+      pointerType: 'mouse',
+      view: window,
+    }),
+  );
+  // Selection-drag measurement starts after the start row is in place: the
+  // initial positioning render is not part of selection expansion.
+  textPerfResetState();
+  let steps = 0;
+  let missedTargets = 0;
+  const rowTopViewportOf = (line: number): number => {
+    const g = lastRenderGeom;
+    return g
+      ? viewportClientTop + g.translateY + topRelativeToFirst(line, g.first, g.baseTop) - scroller.scrollTop
+      : viewportClientTop;
+  };
+  for (let step = 1; step < targetCount; step++) {
+    const nextLine = startLine + step;
+    if (nextLine >= totalLines) break;
+    let target = rowEls.get(nextLine);
+    const targetTop = rowTopViewportOf(nextLine);
+    const targetInView =
+      !!target &&
+      (target.ct.textContent ?? '').length > 0 &&
+      targetTop >= viewportClientTop - 1 &&
+      targetTop < viewportClientTop + viewportH - 4;
+    if (!targetInView) {
+      setScrollerTop(scrollToY(nextLine));
+      const tf = performance.now();
+      render();
+      textPerfFrameMs.push(performance.now() - tf);
+      target = rowEls.get(nextLine);
+      if (!target || !(target.ct.textContent ?? '').length) {
+        target = await textPerfWaitRow(nextLine, 4000);
+      }
+    }
+    if (!target) {
+      missedTargets++;
+      steps++;
+      continue;
+    }
+    const rowTopViewport = rowTopViewportOf(nextLine);
+    const rowHpx = rowBoxH(nextLine);
+    const y = Math.min(
+      viewportClientTop + viewportH - 3,
+      Math.max(viewportClientTop + 3, rowTopViewport + Math.min(unitRowH * 0.5, rowHpx * 0.5)),
+    );
+    let x: number;
+    if (xMode === 'scrollbar') x = viewportClientLeft + viewportW + 2;
+    else if (xMode === 'gutter') x = viewportClientLeft + 8;
+    else x = viewportClientLeft + Math.min(120, viewportW * 0.5);
+    binaryProbeCounts = emptyBinaryProbeCounts();
+    binaryProbeActive = true;
+    try {
+      window.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          buttons: 1,
+          clientX: x,
+          clientY: y,
+          pointerId: 99,
+          pointerType: 'mouse',
+          view: window,
+        }),
+      );
+    } finally {
+      binaryProbeActive = false;
+    }
+    steps++;
+  }
+  window.dispatchEvent(
+    new PointerEvent('pointerup', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      buttons: 0,
+      clientX: viewportClientLeft + 10,
+      clientY: viewportClientTop + 10,
+      pointerId: 99,
+      pointerType: 'mouse',
+      view: window,
+    }),
+  );
+  await binaryProbeSleep(0);
+  const anchorLine = sel.anchorNode ? textRowLineOfNode(sel.anchorNode) : null;
+  const focusLine = sel.focusNode ? textRowLineOfNode(sel.focusNode) : null;
+  const selText = sel.toString();
+  const frames = textPerfFrameMs.length > 0 ? textPerfFrameMs : textPerfRenderMs;
+  return {
+    steps,
+    missedTargets,
+    renderCount: textPerfRenderMs.length,
+    renderP95: textPerfP95(textPerfRenderMs),
+    renderMax: textPerfMax(textPerfRenderMs),
+    layoutReadsDuringRender: textPerfLayoutReads,
+    scrollFrameP95: textPerfP95(frames),
+    scrollFrameMax: textPerfMax(frames),
+    domRows: rowEls.size,
+    anchorLine: anchorLine ?? -1,
+    focusLine: focusLine ?? -1,
+    selLines: selText.length > 0 ? selText.split('\n').length : 0,
+    selTextLen: selText.length,
+  };
+}
+
+async function textPerfEdgeDrag(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const count = Math.max(1, Math.floor(binaryProbeParamNumber(params, 'count', 10)));
+  const pressLine = Math.max(0, Math.floor(binaryProbeParamNumber(params, 'pressLine', 0)));
+  const xMode = binaryProbeParamString(params, 'xMode', 'scrollbar');
+  textPerfResetState();
+  let r = rowEls.get(pressLine);
+  if (!r) {
+    setScrollerTop(scrollToY(pressLine));
+    render();
+    r = await textPerfWaitRow(pressLine, 3000);
+  }
+  if (!r) throw new Error(`text perf edgeDrag: press line ${pressLine} missing`);
+  const xp = Math.min(viewportClientLeft + viewportW - 2, viewportClientLeft + 40);
+  const yp = Math.min(
+    viewportClientTop + viewportH - 2,
+    Math.max(viewportClientTop + 2, viewportClientTop + Math.min(unitRowH * 0.5, rowBoxH(pressLine) * 0.5)),
+  );
+  r.ct.dispatchEvent(
+    new PointerEvent('pointerdown', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      button: 0,
+      buttons: 1,
+      clientX: xp,
+      clientY: yp,
+      pointerId: 77,
+      pointerType: 'mouse',
+      view: window,
+    }),
+  );
+  const x =
+    xMode === 'gutter'
+      ? viewportClientLeft + 10
+      : xMode === 'rightEdge'
+        ? viewportClientLeft + viewportW - 2
+        : viewportClientLeft + viewportW + 2;
+  const moves: number[] = [];
+  let gbrTotal = 0;
+  let lastY = yp;
+  for (let i = 0; i < count; i++) {
+    const y = viewportClientTop + 6 + ((i + 1) / (count + 1)) * Math.max(1, viewportH - 12);
+    lastY = y;
+    binaryProbeCounts = emptyBinaryProbeCounts();
+    binaryProbeActive = true;
+    const t0 = performance.now();
+    try {
+      window.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          buttons: 1,
+          clientX: x,
+          clientY: y,
+          pointerId: 77,
+          pointerType: 'mouse',
+          view: window,
+        }),
+      );
+    } finally {
+      binaryProbeActive = false;
+    }
+    moves.push(performance.now() - t0);
+    gbrTotal += binaryProbeCounts.readGbr;
+  }
+  window.dispatchEvent(
+    new PointerEvent('pointerup', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      buttons: 0,
+      clientX: x,
+      clientY: lastY,
+      pointerId: 77,
+      pointerType: 'mouse',
+      view: window,
+    }),
+  );
+  return {
+    domRows: rowEls.size,
+    gbrCount: gbrTotal,
+    gbrPerMove: Math.round((gbrTotal / count) * 100) / 100,
+    moveP95: textPerfP95(moves),
+  };
+}
+
+function textPerfCopy(): Record<string, unknown> {
+  const ok = copyCurrentSelectionToHost();
+  return { execOk: ok, sent: ok };
+}
+
 window.addEventListener('message', (ev: MessageEvent) => {
   const req = ev.data as Partial<BinaryTestActionMsg> | undefined;
   if (!req || req.type !== 'binaryTestAction' || typeof req.id !== 'number' || typeof req.action !== 'string') {
@@ -6183,6 +7202,24 @@ window.addEventListener('message', (ev: MessageEvent) => {
           window.setTimeout(() => modeToggleBtn.click(), 0);
           break;
         }
+        case 'textPerfReset':
+          data = textPerfReset();
+          break;
+        case 'textPerfStats':
+          data = textPerfStatsData();
+          break;
+        case 'textScrollSteps':
+          data = textPerfScrollSteps(params ?? {});
+          break;
+        case 'textDragGrow':
+          data = await textPerfDragGrow(params ?? {});
+          break;
+        case 'textEdgeDrag':
+          data = await textPerfEdgeDrag(params ?? {});
+          break;
+        case 'textCopy':
+          data = textPerfCopy();
+          break;
         default:
           throw new Error(`unknown binary probe action ${action}`);
       }

@@ -1566,6 +1566,7 @@ export async function run(): Promise<void> {
   await runT11aTextChecks();
   await runModeSwitchChecks();
   await runModeSwitchFixChecks();
+  await runT12bChecks();
 
   console.log(`INTEGRATION PASS: viewbigfile @${vscode.env.language}`);
 }
@@ -3947,10 +3948,23 @@ async function runModeSwitchFixChecks(): Promise<void> {
         const p = await openPanel(file);
         panels.push(p);
         p.reveal();
-        await sleep(200);
+        await sleep(100);
         const snap = await p.probeTextForTest({ op: 'snapshot' });
-        const targetLine = 150000;
-        assert.ok(snap.totalLines > targetLine, `lineoffset-estimated: scan must still report enough lines (${snap.totalLines})`);
+        const indexerBefore = rawModePanel(p).indexer;
+        // T12b's chunked UTF-16 scanner can finish this scan early, so the
+        // estimated-label branch is taken only while indexing is still running
+        // and the target lies beyond the scanned prefix; a completed scan
+        // exercises the exact-locate path (estimate-locate-and-correction
+        // covers the estimated label itself).
+        const scanStillRunning = !p.getState().scanDone;
+        const targetLine = scanStillRunning
+          ? Math.max(150000, Math.floor(snap.totalLines * 0.9))
+          : Math.max(1, Math.floor(snap.totalLines / 2));
+        if (scanStillRunning) {
+          assert.ok(snap.totalLines > targetLine, `lineoffset-estimated: scan must still report enough lines (${snap.totalLines})`);
+        } else {
+          assert.ok(snap.totalLines > targetLine, `lineoffset-exact: total lines must cover target (${snap.totalLines})`);
+        }
         const scrollTop = lineToScroll(targetLine, snap.totalLines, snap.spacerH, snap.rowH, snap.scrollerClientHeight);
         assert.ok(scrollTop > 0, 'lineoffset-estimated: target line must map to positive scrollTop');
         await p.probeTextForTest({ op: 'setScroll', scrollTop, scrollLeft: 0, render: false });
@@ -3964,13 +3978,22 @@ async function runModeSwitchFixChecks(): Promise<void> {
           'lineoffset-estimated binary landing',
           6000,
         );
-        assert.match(
-          bin.toolbarText,
-          /estimated|估算/i,
-          `estimated lineOffset reply must label the target position (got "${bin.toolbarText}")`,
-        );
+        const scanFinishedDuringSwitch = indexerBefore?.scanDone === true;
+        if (scanStillRunning && !scanFinishedDuringSwitch) {
+          assert.match(
+            bin.toolbarText,
+            /estimated|估算/i,
+            `estimated lineOffset reply must label the target position (got "${bin.toolbarText}")`,
+          );
+        } else {
+          assert.doesNotMatch(
+            bin.toolbarText,
+            /estimated|估算/i,
+            `completed scan must land exactly without an estimate label (got "${bin.toolbarText}")`,
+          );
+        }
         console.log(
-          `T12a-MEASURE|mode-switch|lineoffset-estimated|targetLine=${targetLine}|row=${bin.firstLine}|topByte=${bin.topByte}`,
+          `T12a-MEASURE|mode-switch|lineoffset-estimated|targetLine=${targetLine}|row=${bin.firstLine}|topByte=${bin.topByte}|scanDoneBeforeSwitch=${String(!scanStillRunning)}`,
         );
       } finally {
         await cleanupModeCheck([], probes, panels);
@@ -4205,6 +4228,520 @@ async function runModeSwitchFixChecks(): Promise<void> {
     throw new Error(`mode-switch fix checks failed (${failures.length}): ${failures.slice(0, 30).join(' ; ')}`);
   }
   console.log('mode-switch-fix PASS: same-panel switch, offsets, render paths, prompts, commands, estimate and interaction');
+}
+
+// ---- T12b: ISO class load/select + full-line checks ----
+
+interface T12bServeEvent {
+  kind: string;
+  firstLine?: number;
+  count?: number;
+  offset?: number;
+  startedAt: number;
+  doneAt: number;
+  bytes: number;
+  file: string;
+}
+
+const t12bServeEvents: T12bServeEvent[] = [];
+
+function samePath(a: string, b: string): boolean {
+  return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+}
+
+interface T12bReaderLike {
+  __t12bWrapped?: boolean;
+  __t12bBytes?: number;
+  read: (o: number, l: number) => Promise<Buffer>;
+  readDirect: (o: number, l: number) => Promise<Buffer>;
+}
+
+interface T12bPanelLike {
+  reader?: T12bReaderLike;
+  uri?: { fsPath?: string };
+  serveLines?: (...args: unknown[]) => Promise<unknown>;
+  serveLinesAtOffset?: (...args: unknown[]) => Promise<unknown>;
+}
+
+/** Wraps a live panel instance's serve methods (the extension host runs the
+ * esbuild bundle, so patching the imported class prototype has no effect). */
+function patchT12bPanel(panel: unknown): () => void {
+  const self = panel as T12bPanelLike | undefined;
+  if (!self || typeof self.serveLines !== 'function' || typeof self.serveLinesAtOffset !== 'function') {
+    return () => undefined;
+  }
+  const reader = self.reader;
+  if (reader && !reader.__t12bWrapped) {
+    reader.__t12bWrapped = true;
+    reader.__t12bBytes = 0;
+    const rd = reader.read.bind(reader);
+    reader.read = async (o: number, l: number): Promise<Buffer> => {
+      const b = await rd(o, l);
+      reader.__t12bBytes = (reader.__t12bBytes ?? 0) + b.length;
+      return b;
+    };
+    const rdd = reader.readDirect.bind(reader);
+    reader.readDirect = async (o: number, l: number): Promise<Buffer> => {
+      const b = await rdd(o, l);
+      reader.__t12bBytes = (reader.__t12bBytes ?? 0) + b.length;
+      return b;
+    };
+  }
+  const origServe = self.serveLines;
+  const origAt = self.serveLinesAtOffset;
+  const wrap = (kind: string, orig: (...args: unknown[]) => Promise<unknown>) =>
+    async function (this: T12bPanelLike, ...args: unknown[]): Promise<unknown> {
+      const r = this.reader;
+      const before = r?.__t12bBytes ?? 0;
+      const ev: T12bServeEvent = {
+        kind,
+        count: args[1] as number,
+        startedAt: Date.now(),
+        doneAt: 0,
+        bytes: 0,
+        file: this.uri?.fsPath ?? '',
+        ...(kind === 'lines' ? { firstLine: args[0] as number } : { offset: args[0] as number }),
+      };
+      t12bServeEvents.push(ev);
+      try {
+        const out = await orig.apply(this, args);
+        ev.doneAt = Date.now();
+        ev.bytes = (r?.__t12bBytes ?? 0) - before;
+        return out;
+      } catch (e) {
+        ev.doneAt = Date.now();
+        ev.bytes = (r?.__t12bBytes ?? 0) - before;
+        throw e;
+      }
+    };
+  self.serveLines = wrap('lines', origServe);
+  self.serveLinesAtOffset = wrap('linesAtOffset', origAt);
+  return () => {
+    self.serveLines = origServe;
+    self.serveLinesAtOffset = origAt;
+  };
+}
+
+async function openT12bPanel(file: string): Promise<{ p: PanelBridge; undo: () => void }> {
+  const raw = await vscode.commands.executeCommand('viewbigfile.openFile', vscode.Uri.file(file));
+  assert.ok(raw, 'openFile must return the panel instance (test bridge)');
+  const undo = patchT12bPanel(raw);
+  const p = raw as PanelBridge;
+  await p.getReady();
+  return { p, undo };
+}
+
+async function waitForT12bServe(
+  file: string,
+  afterAt: number,
+  timeoutMs: number,
+): Promise<{ count: number; doneAt: number; bytes: number } | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const done = t12bServeEvents.filter((e) => samePath(e.file, file) && e.startedAt >= afterAt && e.doneAt > 0);
+    if (done.length > 0) {
+      await sleep(80); // include any follow-up batch triggered by the same jump
+      const all = t12bServeEvents.filter((e) => samePath(e.file, file) && e.startedAt >= afterAt && e.doneAt > 0);
+      return {
+        count: all.length,
+        doneAt: Math.max(...all.map((e) => e.doneAt)),
+        bytes: all.reduce((s, e) => s + e.bytes, 0),
+      };
+    }
+    await sleep(5);
+  }
+  return null;
+}
+
+async function waitScanCompletely(p: PanelBridge, timeoutMs: number): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const st = p.getState();
+    if (st.scanDone && st.totalLines > 0) return st.totalLines;
+    await sleep(25);
+  }
+  const st = p.getState();
+  throw new Error(`scan did not finish in ${timeoutMs}ms (scanDone=${st.scanDone}, totalLines=${st.totalLines})`);
+}
+
+function findT12bTmpDir(start: string): string | undefined {
+  let dir = start;
+  for (let i = 0; i < 12; i++) {
+    const cand = path.join(dir, 'tmp', '2026-12-17');
+    if (fs.existsSync(cand)) return cand;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
+}
+
+function requireT12bFixture(subdir: string, name: string): string {
+  const tmp = findT12bTmpDir(__dirname);
+  assert.ok(tmp, `workspace tmp/2026-12-17 not found upward from ${__dirname}`);
+  const f = path.join(tmp, subdir, name);
+  assert.ok(fs.existsSync(f), `T12b fixture missing: ${f}`);
+  return f;
+}
+
+async function runT12bIsoLoadChecks(): Promise<string[]> {
+  const failures: string[] = [];
+  const iso2g = requireT12bFixture('scout3-ds-fixtures', 'scout3-ds-iso2g.iso');
+  const utf16 = requireT12bFixture('scout3-ds-fixtures', 'scout3-ds-utf16-512.txt');
+  // 2 GB ISO-like fixture
+  {
+    t12bServeEvents.length = 0;
+    const t0 = Date.now();
+    const { p, undo } = await openT12bPanel(iso2g);
+    const readyAt = Date.now();
+    try {
+      p.reveal();
+      const total = await waitScanCompletely(p, 60000);
+      const scanDoneAt = Date.now();
+      await sleep(300);
+      const loads = t12bServeEvents.filter((e) => samePath(e.file, iso2g) && e.startedAt >= t0);
+      const ranges = loads.map((e) => `${e.kind}:${e.firstLine ?? e.offset}:${e.count}`);
+      const loadBytes = loads.reduce((s, e) => s + e.bytes, 0);
+      console.log(
+        `T12b-MEASURE|iso-load|iso2g|readyMs=${readyAt - t0}|scanMs=${scanDoneAt - t0}|totalLines=${total}|requests=${loads.length}|ranges=${ranges.join(',')}|readMB=${(loadBytes / (1024 * 1024)).toFixed(2)}`,
+      );
+      if (loads.length !== 1) {
+        failures.push(`iso2g first screen must issue exactly 1 lines request (got ${loads.length}: ${ranges.join(',')})`);
+      } else if (loads[0].firstLine !== 0 || !(Number(loads[0].count) > 0)) {
+        failures.push(`iso2g first request must start at line 0 (got firstLine=${loads[0].firstLine}, count=${loads[0].count})`);
+      }
+      const target = Math.floor(total / 2);
+      await sleep(120);
+      const jt0 = Date.now();
+      p.gotoLine(target);
+      const jump = await waitForT12bServe(iso2g, jt0, 15000);
+      const jms = jump ? jump.doneAt - jt0 : -1;
+      const jumpEvents = t12bServeEvents
+        .filter((e) => samePath(e.file, iso2g) && e.startedAt >= jt0 && e.doneAt > 0)
+        .map((e) => `${e.kind}:${e.firstLine ?? e.offset}:${e.count}:${e.bytes}`);
+      console.log(
+        `T12b-MEASURE|iso-load|iso2g-jump50|target=${target}|ms=${jms}|readMB=${jump ? (jump.bytes / (1024 * 1024)).toFixed(2) : '-1'}|events=${jump ? jump.count : 0}|evs=${jumpEvents.join('|')}`,
+      );
+      if (!jump) failures.push('iso2g jump50 produced no lines serve');
+      else {
+        if (!(jms <= 100)) failures.push(`iso2g jump50 took ${jms}ms (limit 100ms)`);
+        if (!(jump.bytes <= 16 * 1024 * 1024)) failures.push(`iso2g jump50 read ${jump.bytes} bytes (limit 16MB)`);
+      }
+      const q = (await p.probeWebviewForTest(3000).catch(() => null)) as { firstLine?: number } | null;
+      if (q) console.log(`T12b-MEASURE|iso-load|iso2g-jump50-webview|firstLine=${q.firstLine ?? 'n/a'}`);
+    } finally {
+      undo();
+      p.dispose();
+      await sleep(300);
+    }
+  }
+  // UTF-16LE 512 MB fixture
+  {
+    t12bServeEvents.length = 0;
+    const t0 = Date.now();
+    const { p, undo } = await openT12bPanel(utf16);
+    const readyAt = Date.now();
+    try {
+      p.reveal();
+      const total = await waitScanCompletely(p, 60000);
+      const scanDoneAt = Date.now();
+      await sleep(300);
+      const loads = t12bServeEvents.filter((e) => samePath(e.file, utf16) && e.startedAt >= t0);
+      const ranges = loads.map((e) => `${e.kind}:${e.firstLine ?? e.offset}:${e.count}`);
+      const loadBytes = loads.reduce((s, e) => s + e.bytes, 0);
+      console.log(
+        `T12b-MEASURE|iso-load|utf16|readyMs=${readyAt - t0}|scanMs=${scanDoneAt - t0}|totalLines=${total}|requests=${loads.length}|ranges=${ranges.join(',')}|readMB=${(loadBytes / (1024 * 1024)).toFixed(2)}`,
+      );
+      if (loads.length !== 1) {
+        failures.push(`utf16 first screen must issue exactly 1 lines request (got ${loads.length}: ${ranges.join(',')})`);
+      }
+      const target = Math.floor(total / 2);
+      await sleep(120);
+      const jt0 = Date.now();
+      p.gotoLine(target);
+      const jump = await waitForT12bServe(utf16, jt0, 15000);
+      const jms = jump ? jump.doneAt - jt0 : -1;
+      const jumpEvents = t12bServeEvents
+        .filter((e) => samePath(e.file, utf16) && e.startedAt >= jt0 && e.doneAt > 0)
+        .map(
+          (e) =>
+            `${e.kind}:${e.firstLine ?? e.offset}:${e.count}:${e.bytes}:s${e.startedAt - jt0}:d${e.doneAt - jt0}`,
+        );
+      console.log(
+        `T12b-MEASURE|iso-load|utf16-jump50|target=${target}|ms=${jms}|readMB=${jump ? (jump.bytes / (1024 * 1024)).toFixed(2) : '-1'}|events=${jump ? jump.count : 0}|evs=${jumpEvents.join('|')}`,
+      );
+      if (!jump) failures.push('utf16 jump50 produced no lines serve');
+      else {
+        if (!(jms <= 150)) failures.push(`utf16 jump50 took ${jms}ms (limit 150ms)`);
+        if (!(jump.bytes <= 16 * 1024 * 1024)) failures.push(`utf16 jump50 read ${jump.bytes} bytes (limit 16MB)`);
+      }
+    } finally {
+      undo();
+      p.dispose();
+      await sleep(300);
+    }
+  }
+  return failures;
+}
+
+async function runT12bIsoSelectChecks(): Promise<string[]> {
+  const failures: string[] = [];
+  const file = requireT12bFixture('coder9-fixtures', 'iso-select.iso');
+  const p = await openPanel(file);
+  const probe = attachBinaryProbe(p);
+  try {
+    p.reveal();
+    await waitScanCompletely(p, 15000);
+    await sleep(300);
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const snap = (await p.probeTextForTest({ op: 'snapshot' })) as unknown as {
+        rows?: { line: number; textLen: number }[];
+      };
+      if (snap.rows && snap.rows.some((r) => r.line === 0 && r.textLen > 0)) break;
+      await sleep(50);
+    }
+    await probe.send('textPerfReset', {});
+    const grow = (await probe.send(
+      'textDragGrow',
+      { startLine: 0, startChar: 8, targetCount: 30, maxStep: 220, xMode: 'scrollbar' },
+    )) as Record<string, number>;
+    console.log(
+      `T12b-MEASURE|iso-select|dragGrow|steps=${grow.steps}|renders=${grow.renderCount}|renderP95=${grow.renderP95}|renderMax=${grow.renderMax}|layoutReads=${grow.layoutReadsDuringRender}|frameP95=${grow.scrollFrameP95}|domRows=${grow.domRows}|anchor=${grow.anchorLine}|focus=${grow.focusLine}|selLines=${grow.selLines}|selLen=${grow.selTextLen}`,
+    );
+    const span = Number(grow.focusLine) - Number(grow.anchorLine);
+    if (!(span >= 29 || Number(grow.selLines) >= 30)) {
+      failures.push(`30-row selection did not span 30 lines (anchor=${grow.anchorLine}, focus=${grow.focusLine}, selLines=${grow.selLines})`);
+    }
+    if (!(grow.renderCount >= 5)) failures.push(`too few renders measured during selection (${grow.renderCount})`);
+    if (!(grow.renderP95 <= 8)) failures.push(`selection render p95 ${grow.renderP95}ms > 8ms (n=${grow.renderCount})`);
+    if (!(grow.layoutReadsDuringRender === 0)) {
+      failures.push(`forced layout reads during selection render = ${grow.layoutReadsDuringRender} (expected 0)`);
+    }
+    await probe.send('textPerfReset', {});
+    const edgeLarge = (await probe.send(
+      'textEdgeDrag',
+      { count: 10, xMode: 'scrollbar', pressLine: 0 },
+    )) as Record<string, number>;
+    console.log(
+      `T12b-MEASURE|iso-select|edge-large|domRows=${edgeLarge.domRows}|gbr=${edgeLarge.gbrCount}|perMove=${edgeLarge.gbrPerMove}|p95=${edgeLarge.moveP95}`,
+    );
+    await p.probeTextForTest({ op: 'clearSelection' });
+    await p.probeTextForTest({ op: 'setScroll', scrollTop: 0, scrollLeft: 0, render: true });
+    await sleep(150);
+    await probe.send('textPerfReset', {});
+    const edgeSmall = (await probe.send(
+      'textEdgeDrag',
+      { count: 10, xMode: 'scrollbar', pressLine: 0 },
+    )) as Record<string, number>;
+    console.log(
+      `T12b-MEASURE|iso-select|edge-small|domRows=${edgeSmall.domRows}|gbr=${edgeSmall.gbrCount}|perMove=${edgeSmall.gbrPerMove}|p95=${edgeSmall.moveP95}`,
+    );
+    if (!(edgeLarge.gbrPerMove <= 6)) {
+      failures.push(`edge drag getBoundingClientRect per move ${edgeLarge.gbrPerMove} > 6 (domRows=${edgeLarge.domRows})`);
+    }
+    if (Math.abs(Number(edgeLarge.gbrPerMove) - Number(edgeSmall.gbrPerMove)) > 1) {
+      failures.push(
+        `edge drag gbr per move depends on DOM rows: large=${edgeLarge.gbrPerMove} (domRows=${edgeLarge.domRows}) vs small=${edgeSmall.gbrPerMove} (domRows=${edgeSmall.domRows})`,
+      );
+    }
+  } finally {
+    probe.dispose();
+    p.dispose();
+    await sleep(300);
+  }
+  return failures;
+}
+
+async function runT12bFullLineChecks(): Promise<string[]> {
+  const failures: string[] = [];
+  const tmp = findT12bTmpDir(__dirname);
+  assert.ok(tmp, `workspace tmp/2026-12-17 not found upward from ${__dirname}`);
+  const dir = path.join(tmp, 'coder9-fixtures');
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')) as Record<string, { contentLen: number }>;
+  let origClip = '';
+  try {
+    origClip = await vscode.env.clipboard.readText();
+  } catch {
+    /* ignore */
+  }
+  try {
+    for (const spec of [
+      { name: 'full-1m.bin', key: 'full1m' },
+      { name: 'full-16m.bin', key: 'full16m' },
+    ]) {
+      const file = path.join(dir, spec.name);
+      const contentLen = Number(meta[spec.key].contentLen);
+      const fd = fs.openSync(file, 'r');
+      const headBuf = Buffer.alloc(64);
+      const tailBuf = Buffer.alloc(64);
+      fs.readSync(fd, headBuf, 0, 64, 0);
+      fs.readSync(fd, tailBuf, 0, 64, contentLen - 64);
+      fs.closeSync(fd);
+      const dec = new TextDecoder('windows-1252');
+      const expHead = dec.decode(headBuf);
+      const expTail = dec.decode(tailBuf);
+      const label = spec.name;
+
+      const tOpen = Date.now();
+      const panel = (await vscode.commands.executeCommand(
+        'viewbigfile.openFile',
+        vscode.Uri.file(file),
+      )) as PanelBridge | undefined;
+      assert.ok(panel, `${label}: openFile must return the panel`);
+      const p = panel;
+      const probe = attachBinaryProbe(p);
+      try {
+        await p.getReady();
+        p.reveal();
+        let firstSnap: Record<string, any> | null = null;
+        const paintDeadline = Date.now() + 5000;
+        while (Date.now() < paintDeadline) {
+          firstSnap = (await p.probeTextForTest({ op: 'snapshot' })) as unknown as Record<string, any>;
+          if (firstSnap.rows && firstSnap.rows.some((r: any) => r.line === 0 && r.textLen > 0)) break;
+          await sleep(10);
+        }
+        const paintMs = Date.now() - tOpen;
+        const row0 = firstSnap?.rows?.find((r: any) => r.line === 0);
+        const suffixCount = firstSnap?.suffixCount;
+        const lineCacheChars = Number(firstSnap?.lineCacheChars ?? -1);
+        console.log(
+          `T12b-MEASURE|full-line|${label}|firstPaintMs=${paintMs}|maxChars=${firstSnap?.maxChars}|row0TextLen=${row0?.textLen}|row0Sliced=${row0?.sliced}|row0EntryTotal=${row0?.entryTotal}|row0Height=${row0?.height}|suffixCount=${suffixCount}|lineCacheChars=${lineCacheChars}`,
+        );
+        if (!(paintMs <= 300)) failures.push(`${label} first paint ${paintMs}ms > 300ms`);
+        if (!(firstSnap?.maxChars === 0)) failures.push(`${label} maxChars=${firstSnap?.maxChars} (expected 0 = unlimited)`);
+        if (!row0) failures.push(`${label} line 0 row missing from snapshot`);
+        else {
+          if (!(row0.entryTotal === contentLen)) {
+            failures.push(`${label} line 0 entryTotal=${row0.entryTotal} (expected full ${contentLen})`);
+          }
+          if (!(row0.sliced === true)) failures.push(`${label} line 0 must be rendered as a visible slice (sliced=${row0.sliced})`);
+          if (!(row0.textLen > 0 && row0.textLen < contentLen && row0.textLen <= 65536)) {
+            failures.push(`${label} line 0 DOM textLen=${row0.textLen} must be a bounded visible slice (content=${contentLen})`);
+          }
+        }
+        if (!(suffixCount === 0)) failures.push(`${label} truncation suffix spans rendered = ${suffixCount} (expected 0)`);
+        if (!(lineCacheChars >= 0 && lineCacheChars <= 12 * 1024 * 1024)) {
+          failures.push(`${label} lineCache text chars=${lineCacheChars} over budget (expected <= 12M)`);
+        }
+
+        // Scroll performance inside the huge line (render + frame p95 <= 16ms).
+        await probe.send('textPerfReset', {});
+        const scroll = (await probe.send('textScrollSteps', { n: 16, delta: 400 })) as Record<string, number>;
+        console.log(
+          `T12b-MEASURE|full-line|${label}|scroll|renders=${scroll.renderCount}|renderP95=${scroll.renderP95}|renderMax=${scroll.renderMax}|frameP95=${scroll.frameP95}|frameMax=${scroll.frameMax}|layoutReads=${scroll.layoutReadsDuringRender}`,
+        );
+        if (!(scroll.renderCount >= 1)) failures.push(`${label} scroll produced no renders`);
+        if (!(scroll.renderP95 <= 16)) failures.push(`${label} scroll render p95 ${scroll.renderP95}ms > 16ms`);
+        if (!(scroll.frameP95 <= 16)) failures.push(`${label} scroll frame p95 ${scroll.frameP95}ms > 16ms`);
+
+        // Drag selection performance on the trailing short lines.
+        await probe.send('textPerfReset', {});
+        const drag = (await probe.send(
+          'textDragGrow',
+          { startLine: 1, startChar: 2, targetCount: 12, maxStep: 220, xMode: 'scrollbar' },
+        )) as Record<string, number>;
+        console.log(
+          `T12b-MEASURE|full-line|${label}|drag|steps=${drag.steps}|renders=${drag.renderCount}|renderP95=${drag.renderP95}|layoutReads=${drag.layoutReadsDuringRender}|frameP95=${drag.scrollFrameP95}|frameMax=${drag.scrollFrameMax}|domRows=${drag.domRows}`,
+        );
+        if (!(drag.renderCount >= 1)) failures.push(`${label} drag selection produced no renders`);
+        if (!(drag.renderP95 <= 16)) failures.push(`${label} drag render p95 ${drag.renderP95}ms > 16ms`);
+        if (!(drag.scrollFrameP95 <= 16)) failures.push(`${label} drag frame p95 ${drag.scrollFrameP95}ms > 16ms`);
+
+        // Full content is reachable by scrolling: jump near the row bottom and
+        // expect the rendered slice to carry the real tail characters.
+        await p.probeTextForTest({ op: 'clearSelection' });
+        const rowHeight = Number(row0?.height ?? 0);
+        if (rowHeight > 1000) {
+          await p.probeTextForTest({ op: 'setScroll', scrollTop: Math.max(0, rowHeight - 400), scrollLeft: 0, render: true });
+          let tailSeen = false;
+          const tailDeadline = Date.now() + 5000;
+          while (Date.now() < tailDeadline) {
+            const snap = (await p.probeTextForTest({ op: 'snapshot' })) as unknown as Record<string, any>;
+            const r = snap.rows?.find((x: any) => x.line === 0);
+            if (r && typeof r.textTail === 'string' && r.textTail.includes(expTail.slice(-24))) {
+              tailSeen = true;
+              break;
+            }
+            await sleep(80);
+          }
+          console.log(`T12b-MEASURE|full-line|${label}|tailReachable=${tailSeen}|rowHeight=${rowHeight}`);
+          if (!tailSeen) failures.push(`${label} scrolling to the row bottom did not render the line tail`);
+        }
+
+        // Ctrl+C copies the complete line.
+        await p.probeTextForTest({ op: 'setScroll', scrollTop: 0, scrollLeft: 0, render: true });
+        await sleep(120);
+        await p.probeTextForTest({ op: 'selectRange', fromLine: 0, fromChar: 0, toLine: 0, toChar: 1000000000 });
+        const copyInfo = (await probe.send('textCopy', {})) as Record<string, unknown>;
+        let clip = '';
+        const copyDeadline = Date.now() + 12000;
+        const copyStart = Date.now();
+        while (Date.now() < copyDeadline) {
+          try {
+            clip = await vscode.env.clipboard.readText();
+          } catch {
+            clip = '';
+          }
+          if (clip.length === contentLen) break;
+          await sleep(120);
+        }
+        const copyMs = Date.now() - copyStart;
+        const okLen = clip.length === contentLen;
+        const okHead = okLen ? clip.slice(0, 64) === expHead : clip.startsWith(expHead);
+        const okTail = okLen ? clip.slice(contentLen - 64) === expTail : clip.endsWith(expTail);
+        console.log(
+          `T12b-MEASURE|full-line|${label}|copy|execOk=${String(copyInfo.execOk)}|clipLen=${clip.length}|expected=${contentLen}|ms=${copyMs}|headOk=${okHead}|tailOk=${okTail}`,
+        );
+        if (!okLen) failures.push(`${label} Ctrl+C clipboard length=${clip.length} (expected ${contentLen})`);
+        else {
+          if (!okHead) failures.push(`${label} Ctrl+C clipboard head mismatch`);
+          if (!okTail) failures.push(`${label} Ctrl+C clipboard tail mismatch`);
+        }
+      } finally {
+        probe.dispose();
+        p.dispose();
+        await sleep(300);
+      }
+    }
+  } finally {
+    try {
+      if (origClip !== undefined) await vscode.env.clipboard.writeText(origClip);
+    } catch {
+      /* ignore */
+    }
+  }
+  return failures;
+}
+
+async function runT12bChecks(): Promise<void> {
+  const groups: { name: string; fn: () => Promise<string[]> }[] = [
+    { name: 'iso-load', fn: runT12bIsoLoadChecks },
+    { name: 'iso-select', fn: runT12bIsoSelectChecks },
+    { name: 'full-line', fn: runT12bFullLineChecks },
+  ];
+  const all: string[] = [];
+  for (const g of groups) {
+    let failures: string[] = [];
+    try {
+      failures = await g.fn();
+    } catch (e) {
+      failures = [`${g.name} check threw: ${e instanceof Error ? e.message : String(e)}`];
+    }
+    if (failures.length === 0) {
+      if (g.name === 'iso-load') {
+        console.log('iso-load PASS: first screen single request; 2GB ISO jump50 <=100ms/<=16MB; UTF-16 512MB jump50 <=150ms');
+      } else if (g.name === 'iso-select') {
+        console.log('iso-select PASS: 30-row selection render p95 <=8ms & 0 forced layout reads; edge drag gbr per move independent of DOM rows');
+      } else {
+        console.log('full-line PASS: 1MB/16MB lines fully reachable/copyable with no truncation hint; scroll/drag frames p95 <=16ms; first paint <=300ms');
+      }
+    } else {
+      console.log(`T12b-FAIL|${g.name}|${failures.slice(0, 12).join(' ; ')}`);
+      all.push(...failures.map((f) => `${g.name}: ${f}`));
+    }
+  }
+  assert.equal(all.length, 0, `T12b checks failed (${all.length}): ${all.slice(0, 20).join(' ; ')}`);
 }
 
 export async function main(): Promise<void> {

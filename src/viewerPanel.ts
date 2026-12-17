@@ -13,7 +13,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import { ChunkReader } from './chunkReader.js';
 import { LineIndexer, bomLengthFor } from './lineIndex.js';
-import type { LinesResult, ScanProgress } from './lineIndex.js';
+import type { LinesResult, ScanProgress, SlicedLinesResult } from './lineIndex.js';
 import { searchFile } from './searcher.js';
 import {
   EditSession,
@@ -61,6 +61,9 @@ import type {
 } from './protocol.js';
 
 declare const __BIGFILE_PROBE__: boolean;
+
+/** Minimum spacing between intermediate scanProgress posts (<=20Hz, T12b #7). */
+const SCAN_PROGRESS_MIN_INTERVAL_MS = 50;
 
 export interface ViewerConfig {
   autoOpenThresholdMB: number;
@@ -386,6 +389,11 @@ body { display: flex; flex-direction: column;
   color: var(--vscode-editorLineNumber-foreground, #888); user-select: none; }
 .row .ct { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: pre; tab-size: var(--tab-size, 4); }
 body.wrap .row .ct { white-space: pre-wrap; overflow-wrap: anywhere; height: 100%; }
+/* Sliced long lines (R6): only the visible band lives in the DOM, positioned
+   at its estimated visual-line offset inside the virtual row box. */
+.row .ct.sliced { position: relative; }
+.row .ct.sliced .sl { position: absolute; left: 0; right: 0; top: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+body:not(.wrap) .row .ct.sliced .sl { right: auto; white-space: pre; }
 /* Small-file wrap: natural row heights in normal flow (no huge blank gaps). */
 body.fullwrap #rows { position: static; }
 body.fullwrap #spacer { height: 0 !important; }
@@ -653,6 +661,8 @@ export class BigFileViewerPanel {
   private html = '';
   private webviewReady = false;
   private firstDataSent = false;
+  /** Timestamp of the last posted scanProgress (throttle <=20Hz). */
+  private lastScanProgressAt = 0;
   private readyPromise: Promise<void>;
   private resolveReady!: () => void;
   /** T11a text probe waiters live on the dev-only prototype hook so production
@@ -900,6 +910,12 @@ export class BigFileViewerPanel {
     // An old indexer may still be draining after an encoding switch; never let
     // its progress overwrite the live indexer's numbers.
     if (this.disposed || source !== this.indexer) return;
+    // Throttle intermediate progress to <=20Hz (T12b #7): each message used to
+    // trigger a full relayout/render. The final scanDone report always lands.
+    const now = Date.now();
+    const finalReport = this.indexer.scanDone;
+    if (!finalReport && now - this.lastScanProgressAt < SCAN_PROGRESS_MIN_INTERVAL_MS) return;
+    this.lastScanProgressAt = now;
     this.post({
       type: 'scanProgress',
       bytesDone: p.bytesDone,
@@ -1139,6 +1155,14 @@ export class BigFileViewerPanel {
         // webview clipboard access is unreliable — always via the host
         void vscode.env.clipboard.writeText(m.text);
         break;
+      case 'reqLineSlice':
+        if (this.binaryMode || (m.mode !== undefined && m.mode !== 'text')) break;
+        void this.serveLineSlice(m.id, m.line, m.charStart, m.charCount);
+        break;
+      case 'copyRangeText':
+        if (this.binaryMode) break;
+        void this.copyRangeText(m);
+        break;
       case 'setEncoding':
         this.setEncoding(m.setting);
         break;
@@ -1230,20 +1254,31 @@ export class BigFileViewerPanel {
   }
 
   private maxChars(): number {
-    return Math.max(16, Math.floor(this.config.maxLineDisplayChars));
+    const v = Math.floor(this.config.maxLineDisplayChars);
+    if (!Number.isFinite(v) || v <= 0) return 0; // 0 = unlimited display (R6)
+    return Math.max(16, v);
   }
 
   private clipText(s: string): string {
     const max = this.maxChars();
+    if (max === 0) return s;
     return s.length > max ? s.slice(0, max) : s;
   }
 
   private async serveLines(firstLine: number, count: number): Promise<LinesMsg> {
+    if (this.maxChars() === 0) {
+      const sliced = await this.indexer.getLinesSliced(firstLine, count);
+      return this.toSlicedLinesMsg(sliced);
+    }
     const res = await this.indexer.getLines(firstLine, count, this.maxChars());
     return this.toLinesMsg(res);
   }
 
   private async serveLinesAtOffset(offset: number, count: number): Promise<LinesMsg> {
+    if (this.maxChars() === 0) {
+      const sliced = await this.indexer.getLinesAtOffsetSliced(offset, count);
+      return this.toSlicedLinesMsg(sliced);
+    }
     const res = await this.indexer.getLinesAtOffset(offset, count, this.maxChars());
     return this.toLinesMsg(res);
   }
@@ -1294,6 +1329,142 @@ export class BigFileViewerPanel {
       totalLines: this.indexer.totalLines,
       scanDone: this.indexer.scanDone,
     };
+  }
+
+  private toSlicedLinesMsg(res: SlicedLinesResult): LinesMsg {
+    const lines = res.lines.slice();
+    const totals = res.totals.slice();
+    const partial = res.partial.slice();
+    const contentBytes = res.contentBytes.slice();
+    for (let i = 0; i < lines.length; i++) {
+      const edited = this.overlay.get(res.firstLine + i);
+      if (edited !== undefined) {
+        // Edited lines live in memory in full: never slice them.
+        lines[i] = edited;
+        totals[i] = edited.length;
+        partial[i] = false;
+        contentBytes[i] = this.encodeText(edited).length;
+      }
+    }
+    return {
+      type: 'lines',
+      firstLine: res.firstLine,
+      lines,
+      totals,
+      offsets: res.offsets,
+      totalLines: this.indexer.totalLines,
+      scanDone: this.indexer.scanDone,
+      partial,
+      contentBytes,
+    };
+  }
+
+  /** On-demand slice service for long lines (R6). */
+  private async serveLineSlice(id: number, line: number, charStart: number, charCount: number): Promise<void> {
+    if (this.disposed || this.binaryMode || !this.indexer) return;
+    try {
+      const overlay = this.overlay.get(line);
+      if (overlay !== undefined) {
+        const s = Math.max(0, Math.min(overlay.length, Math.floor(charStart) || 0));
+        const n = Number.isFinite(charCount) && charCount >= 0 ? Math.floor(charCount) : overlay.length;
+        const text = overlay.slice(s, s + n);
+        this.post({
+          type: 'lineSlice',
+          id,
+          line,
+          charStart: s,
+          text,
+          total: overlay.length,
+          done: s + text.length >= overlay.length,
+        });
+        return;
+      }
+      const r = await this.indexer.getLineSlice(line, charStart, charCount);
+      this.post({
+        type: 'lineSlice',
+        id,
+        line: r.line,
+        charStart: r.charStart,
+        text: r.text,
+        total: r.total,
+        done: r.done,
+      });
+    } catch {
+      /* reader swapped mid-save — the webview re-requests on the next render */
+    }
+  }
+
+  /** Assemble the selected character range from full line sources and write it
+   * to the clipboard. Sliced endpoint lines expand to their full text when the
+   * webview flags them (Ctrl+C must copy the complete line, not the DOM slice). */
+  private async copyRangeText(m: {
+    fromLine: number;
+    fromChar: number;
+    toLine: number;
+    toChar: number;
+    expandFrom?: boolean;
+    expandTo?: boolean;
+  }): Promise<void> {
+    if (this.disposed || this.binaryMode || !this.indexer) return;
+    const totalLines = Math.max(0, this.indexer.totalLines);
+    if (totalLines <= 0) return;
+    let fromLine = Math.max(0, Math.min(totalLines - 1, Math.floor(m.fromLine)));
+    let toLine = Math.max(0, Math.min(totalLines - 1, Math.floor(m.toLine)));
+    let fromChar = Math.max(0, Math.floor(m.fromChar) || 0);
+    let toChar = Math.max(0, Math.floor(m.toChar) || 0);
+    let expandFrom = m.expandFrom === true;
+    let expandTo = m.expandTo === true;
+    if (fromLine > toLine || (fromLine === toLine && fromChar > toChar)) {
+      const tl = fromLine;
+      fromLine = toLine;
+      toLine = tl;
+      const tc = fromChar;
+      fromChar = toChar;
+      toChar = tc;
+      const ef = expandFrom;
+      expandFrom = expandTo;
+      expandTo = ef;
+    }
+    const MAX_COPY_CHARS = 64 * 1024 * 1024;
+    const parts: string[] = [];
+    let copied = 0;
+    for (let line = fromLine; line <= toLine; line++) {
+      const isFirst = line === fromLine;
+      const isLast = line === toLine;
+      const start = isFirst && !expandFrom ? fromChar : 0;
+      let count: number;
+      if (isFirst && isLast) {
+        if (expandTo) count = Number.MAX_SAFE_INTEGER;
+        else count = Math.max(0, toChar - start);
+      } else if (isLast && !expandTo) {
+        count = Math.max(0, toChar);
+      } else {
+        count = Number.MAX_SAFE_INTEGER;
+      }
+      let text: string;
+      const overlay = this.overlay.get(line);
+      if (overlay !== undefined) {
+        text =
+          count === Number.MAX_SAFE_INTEGER
+            ? overlay.slice(start)
+            : overlay.slice(start, start + count);
+      } else {
+        const r = await this.indexer.getLineSlice(line, start, count);
+        text = r.text;
+      }
+      if (copied + text.length > MAX_COPY_CHARS) {
+        text = text.slice(0, Math.max(0, MAX_COPY_CHARS - copied));
+      }
+      parts.push(text);
+      copied += text.length;
+      if (copied >= MAX_COPY_CHARS) break;
+    }
+    const out = parts.join('\n');
+    try {
+      await vscode.env.clipboard.writeText(out);
+    } catch {
+      /* clipboard unavailable: nothing else to do */
+    }
   }
 
   // ---- search ----
@@ -1614,7 +1785,11 @@ export class BigFileViewerPanel {
       }
       if (hit.offset < byteCursor || hit.offset >= lineEnd) {
         flushLine();
-        const r = await this.indexer.getLinesAtOffset(hit.offset, 1, this.maxChars());
+        const r = await this.indexer.getLinesAtOffset(
+          hit.offset,
+          1,
+          this.maxChars() > 0 ? this.maxChars() : 1,
+        );
         const span = r.lines.length > 0 ? await this.indexer.lineSpan(r.firstLine) : undefined;
         if (!span || r.offsets.length === 0) {
           skipped++;
@@ -1708,7 +1883,8 @@ export class BigFileViewerPanel {
           this.post({ type: 'lineUpdated', line, text: this.clipText(prev), total: prev.length });
         } else {
           try {
-            const r = await this.indexer.getLines(line, 1, this.maxChars());
+            const cap = this.maxChars();
+            const r = await this.indexer.getLines(line, 1, cap > 0 ? cap : Infinity);
             if (r.lines.length > 0) {
               this.post({ type: 'lineUpdated', line, text: r.lines[0], total: r.totals[0] });
             }
@@ -2807,7 +2983,7 @@ export class BigFileViewerPanel {
     }
     this.post({
       type: 'config',
-      maxLineDisplayChars: Math.max(16, Math.floor(cfg.maxLineDisplayChars)),
+      maxLineDisplayChars: Math.max(0, Math.floor(cfg.maxLineDisplayChars)),
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
@@ -2824,7 +3000,7 @@ export class BigFileViewerPanel {
     this.tabSize = next;
     this.post({
       type: 'config',
-      maxLineDisplayChars: Math.max(16, Math.floor(this.config.maxLineDisplayChars)),
+      maxLineDisplayChars: Math.max(0, Math.floor(this.config.maxLineDisplayChars)),
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,
@@ -2841,7 +3017,7 @@ export class BigFileViewerPanel {
     this.savedTextWordWrap = enabled;
     this.post({
       type: 'config',
-      maxLineDisplayChars: Math.max(16, Math.floor(this.config.maxLineDisplayChars)),
+      maxLineDisplayChars: Math.max(0, Math.floor(this.config.maxLineDisplayChars)),
       tabSize: this.tabSize,
       syntaxHighlight: this.syntaxHighlight,
       language: this.language,

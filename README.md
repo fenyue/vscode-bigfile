@@ -141,9 +141,12 @@ silently copying a partial selection.
 - `viewbigfile.autoOpenThresholdMB` (default `100`) — files above this size
   trigger the "open in Big File Viewer?" prompt when opened with the built-in
   editor. `0` disables the prompt.
-- `viewbigfile.maxLineDisplayChars` (default `2000`) — characters fetched and
-  rendered per line; longer lines are truncated with an ellipsis marker
-  (display only — the file is never modified).
+- `viewbigfile.maxLineDisplayChars` (default `0`) — `0` shows every line in
+  full: long lines are rendered on demand in visible slices (the DOM only holds
+  the visible part; scrolling, wrapping and selection still work) and Ctrl+C
+  copies the complete line(s). An explicit positive value keeps the legacy
+  per-line character cap with an ellipsis marker (display only — the file is
+  never modified).
 - `viewbigfile.encoding` (default `auto`) — text encoding used for line
   decoding and search. `auto` uses a BOM and a 64 KB heuristic; explicit
   values: `utf8`, `utf16le`, `utf16be`, `gbk`, `gb18030`, `big5`,
@@ -186,14 +189,52 @@ Search is a cold full scan for a needle that does not occur (0 hits), so the
 number is the whole-file throughput; the 1 GiB log search finds the planted
 needle 120 times.
 
+### ISO / long-line stress metrics (0.4.4, T12b)
+
+Measured in the real VSCode extension host (`npm run test:integration`) on
+the same Windows 11 / Ryzen 7 7840HS / NVMe machine. "Jump 50%" is the host
+serve latency plus bytes read for one request from the middle of the file,
+measured from the webview's lines request; bytes count reader window loads
+(the integration wrapper counts both returned and internal window bytes).
+
+| Case | Measured (target) |
+| --- | --- |
+| 2 GB ISO, first screen | 1 `reqLines` request, `lines:0:55`; ready 125 ms, full index 940 ms |
+| 2 GB ISO, jump to 50% | 9 ms (≤100 ms) / 2.64 MiB (≤16 MB) / 1 request; lands on line 3808 |
+| 512 MB UTF-16LE, jump to 50% | 8 ms (≤150 ms) / 2.59 MiB (≤16 MB) / 1 request; lands on line 936‥952 |
+| 1 MB / 16 MB single line | first paint 87 / 92 ms (≤300 ms); DOM text 2048 chars, no truncation hint |
+| Long-line scroll / drag | render p95 0.1 ms / ≤0.4 ms (≤16 ms), 0 forced layout reads |
+| Ctrl+C full long line | 1 MB in 203 ms, 16 MB in 2276 ms, exact head/tail |
+| 30-row selection drag | render p95 0.3 ms (≤8 ms), 0 forced layout reads |
+| Edge drag per pointer move | 1 `getBoundingClientRect` with 30 DOM rows and with 4 DOM rows (independent of row count) |
+
+Long-line slicing and the UTF-16 follow-up slice hold are documented in
+"How it stays fast" below. The synthetic 512 MB UTF-16 fixture contains random
+16-bit code units, which is a worst case for browser text shaping; the first
+visible slice is kept small and the follow-up expansion is deferred so a jump
+issued right after opening is not queued behind a second layout pass.
+
 ## How it stays fast
 
 - **Positioned reads**: every fetch is an `fs.read` at an explicit offset
   through a bounded LRU of 64 KB-aligned windows — memory does not grow with
   file size.
-- **Background line index**: one streaming pass records every 1024th line
-  start in a compact array; line lookups seek to the nearest sample and walk
-  forward.
+- **Background line index**: one streaming pass locates line breaks with
+  native buffer/typed-array search (UTF-16 included, preserving CRLF/BOM
+  semantics) and records byte-adaptive checkpoints (at least one reference
+  point per ~1 MB or per 4096 lines, whichever comes first). The first 65,536
+  exact line spans are also kept in compact typed arrays, so jumps in sparse
+  long-line files (ISO images) read only the visible prefixes instead of
+  re-walking megabytes; dense files fall back to the bounded sample bracket
+  (≤1 MB / ≤4096 lines), keeping any jump read within 16 MB.
+- **Sliced long-line rendering**: in unlimited display mode a long line lives
+  in the DOM only as the visible slice; the rest is fetched on demand in
+  chunks, the line cache has a 12M-character budget that evicts the longest
+  lines first (never visible ones), and copy requests expand sliced endpoints
+  to the complete line on the host. After the first long-line batch a
+  one-second hold defers the follow-up slice expansion so the initial paint
+  (or a jump issued immediately after opening) is not queued behind a second
+  layout pass; wheel/pointer/keyboard input clears the hold immediately.
 - **Virtualized rows**: only the visible rows (plus a small overscan) exist in
   the DOM; scrolling maps positions onto a capped spacer instead of a native
   total height.
@@ -214,9 +255,11 @@ needle 120 times.
 - Legacy CJK encodings (GBK/Big5/Shift-JIS/EUC-KR) have no encoder in Node:
   lines are editable only while the new text stays ASCII; non-ASCII edits are
   refused rather than written as garbage.
-- Display-truncated lines (longer than `viewbigfile.maxLineDisplayChars`) are
-  not editable — committing the visible slice would delete the rest of the
-  line. Raise the limit or use the built-in editor.
+- Display-truncated or sliced long lines (longer than an explicit
+  `viewbigfile.maxLineDisplayChars > 0`, or rendered as an on-demand slice in
+  unlimited mode) are not editable — committing the visible text would delete
+  the rest of the line. Set a cap large enough for the line or use the
+  built-in editor.
 - Syntax highlighting is per line: block comments and multi-line strings are
   not tracked across lines (a big-file viewer must never scan the file to
   color a viewport row).

@@ -6,6 +6,14 @@
 
 - **文本 ⇄ 十六进制模式切换（T12a）**：工具栏在 Search 按钮之前新增切换按钮（文本模式显示「十六进制视图 / Hex view」，二进制模式显示「文本视图 / Text view」，悬停提示说明目标模式；等待宿主解析行偏移时按钮显示「定位中」并禁用），点击后在同一标签页内原地切换视图：不销毁面板、标签位置不变（面板对象与 `viewColumn` 保持不变），重建另一模式的 reader/indexer、重置搜索/编辑/缓存与会话状态（`teardownHost`/`attachHost` 重挂监听，监听数量不随切换次数增长），以新 nonce 重新生成 `webview.html` 并在 `init` 中携带按新模式换算的 `initialByteOffset`，同步更新面板标题（`HEX — 文件名` / `文件名`）后 reveal；任一步失败会回滚到旧模式并报错，不留半初始化状态。位置保持按字节偏移：文本行首偏移 → 十六进制行 `floor(offset / bytesPerRow)`；十六进制行首偏移 → 文本中含该偏移的行（首批行到达后按偏移二分定位；若后台索引未完成且目标偏移超出已扫描前缀，先用采样点估算行号定位并标出「索引中，位置为估算」，扫描完成后若用户尚未滚动或按键（`interactionGen` 未变，滚动条/滚轮/指针按下/按键/横向滚动均会使校正失效）再校正一次；目标已在已扫描范围内时精确落位，不做冗余校正；文本顶行偏移尚未缓存时先向宿主按行号反查，期间按钮显示「定位中」，绝不上报假 0）。行内编辑或替换导致后续行偏移变化时，webview 同步修正行缓存与行偏移表的后续条目，保存并切换按行号映射到保存后的偏移。未保存修改（文本 `session` 或二进制 `hexEdits`）切换前弹出三选确认（保存并切换 / 放弃修改并切换 / 取消，取消项 `isCloseAffordance`，快速双击只弹一次），保存失败或取消不切换；脏状态由宿主真实会话判定。命令面板新增 `viewbigfile.toggleMode`、`viewbigfile.switchToText`、`viewbigfile.switchToBinary`（非 bigfile 面板激活时忽略）。协议只增不改：新增 webview→host `toggleMode{ target, topByteOffset, topLine?, topLineInnerOffset?, topByteOffsetExact? }`、`lineOffsetRequest`、`reqLinesAtOffset.initialLocate?`，host→webview `requestModeSwitch`、`lineOffset{ exact? }`、`initialEstimate`，`init` 增加可选 `initialByteOffset` / `initialOffsetEstimated`，`scanProgress` 增加可选 `scanDone`，`reqLines` / `reqLinesAtOffset` / `lineOffsetRequest` / `reqRows` / `gotoOffsetRequest` 增加可选 `mode` 戳。新增纯函数单测（`lineForByteOffset` / `byteOffsetOfRow`、估算换算 `estimateLineForOffset`/`offsetOfLineFromSamples`、滚动交互判定 `scrollInteract`）与集成用例 `mode-switch PASS` / `mode-switch-fix` 检查。回滚路径在重新初始化的旧 webview 里重放已恢复的命中列表（结果计数与高亮恢复），但当前命中标记与选区/光标状态会随 webview 重建而重置（不保留）。
 
+### Performance
+
+- **超大文件 / ISO 与超长行（T12b，0.4.4）**：
+  - 完整行显示成为默认（`viewbigfile.maxLineDisplayChars` 默认 `0`）：超过 32 KB 的行在 DOM 中只保留可见切片，其余按需向宿主请求（首批 2048 字符，后续每次至少 2048 字符、前后各 512 字符边距；首屏长行批次后先短暂等待 1 秒再扩展，避免首帧随机 UTF-16 字符排版阻塞随后的跳转，用户滚动/按键/指针操作立即解除等待）；无截断省略提示，Ctrl+C 通过宿主 `copyRangeText` 扩展切片端点复制完整行（上限 64M 字符）。行缓存按 12M 字符预算优先淘汰最长且不可见的行。
+  - 后台索引与跳转：按字节自适应的采样（约每 1 MB 或每 4096 行一个参考点）使稀疏超长行跳转最多回放一段采样区间；扫描同时记录前 65,536 行的精确 span（偏移/内容字节/终止符），UTF-16 换行扫描分块定位并保留 CRLF、孤立 CR、BOM 与块边界语义，跳转只读取可见前缀。新增首屏初始化门控（首屏只发一次 `lines` 请求）与重叠在途请求去重；多字节/UTF-16 读取改为分块解码并按需取前缀。
+  - webview 性能：缓存视口尺寸与当前滚动位置，渲染与拖选期间不触发同步布局读取（换行行高测量延迟、拖选期间跳过选区的 Range 捕获/恢复）；拖选端点行定位改为 `rowTops` 二分查找；扫描进度节流至 20 Hz（50 ms，最终状态必发）。
+  - 实测（Windows 11，真实 VSCode 集成测试宿主）：2 GB ISO 首屏单请求 `lines:0:55`，50% 跳转 9 ms、读取 2.64 MiB、1 次请求；512 MB UTF-16 50% 跳转 8 ms、读取 2.59 MiB、1 次请求；1 MB / 16 MB 单行首帧 87 / 92 ms，滚动帧 p95 0.1 ms、拖选帧 p95 ≤0.4 ms，完整行复制 203 / 2276 ms；30 行选区渲染 p95 0.3 ms、强制布局读取 0 次，边缘拖选每步 `getBoundingClientRect` 1 次（DOM 30 行与 4 行相同）。
+
 ### Fixed
 
 - **模式切换第二轮评审修复（T12a，0.4.4）**：
