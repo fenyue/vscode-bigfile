@@ -41,8 +41,15 @@ and data dumps.
   meantime; offsets already inside the scanned prefix land exactly with no
   correction. If there are unsaved edits, a confirmation offers **Save and
   Switch**, **Discard Changes and Switch** or **Cancel**; a failed save or
-  Cancel keeps the current mode and its edits, and any failure during the
-  switch rolls back to the old mode.
+  Cancel keeps the current mode and its edits, a running replace-all blocks
+  the switch with a notice, and any failure during the switch rolls back to
+  the old mode (the old webview is re-initialized at the same offset and its
+  search hits/highlights are replayed, but the active hit marker and
+  selection/cursor state reset). Round trips between text and hex return to
+  the same text line even when its start is not row-aligned; an estimated
+  landing (index still scanning or post-save line start unknown) is labelled
+  `indexing — position is estimated` and never reported as an exact offset or
+  a made-up zero.
 - **Search & replace (text view)** — whole-file streaming search with
   progress, plus single/all replace from the Find dialog; replace-all re-scans
   in rounds and never touches lines you edited by hand.

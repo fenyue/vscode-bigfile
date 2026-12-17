@@ -143,6 +143,51 @@ test('estimateLineForOffset: interpolates, extrapolates, clamps and falls back t
   assert.equal(estimateLineForOffset([], 0, Number.NaN, 0, 0), 0);
 });
 
+test('estimateLineForOffset: <2 samples extrapolates from the scanned prefix instead of a fake total', () => {
+  const fakeTotal = 10_000_000; // ceil(size/100) style synthetic line count
+  const estimateWithPrefix = estimateLineForOffset as unknown as (
+    samples: ArrayLike<number>,
+    sampleEvery: number,
+    offset: number,
+    totalLines: number,
+    fileSize?: number,
+    scannedBytes?: number,
+    completedLines?: number,
+  ) => number;
+  // 5 lines completed in the 250-byte scanned prefix; offset 500 is ~10 lines.
+  assert.equal(estimateWithPrefix([0], 10, 500, fakeTotal, 1000, 250, 5), 10);
+  // No completed prefix evidence yet: conservative line 0 (never millions).
+  assert.equal(estimateWithPrefix([0], 10, 500, fakeTotal, 1000, 0, 0), 0);
+  assert.equal(estimateWithPrefix([0], 10, 500, fakeTotal, 1000, 250, 0), 0);
+  // Legacy callers without prefix args keep the file-size fallback.
+  assert.equal(estimateWithPrefix([0], 10, 500, 100, 1000), 50);
+});
+
+test('LineIndexer: in-scan estimates use the scanned prefix and lineOffsetInfo flags estimates', async () => {
+  const mock = new MockReader(10_000, [{ offset: 0, data: Buffer.from('a\nb\n') }], 25);
+  const indexer = new LineIndexer(mock, 'utf8', { sampleEvery: 4 });
+  const infoIndexer = indexer as unknown as {
+    lineOffsetInfo(line: number): Promise<{ offset: number; exact: boolean } | undefined>;
+  };
+  const done = indexer.startScan();
+  assert.equal(indexer.scanDone, false);
+  // offset == dataStart is line 0's exact start even before any chunk lands.
+  assert.equal(indexer.isOffsetScanned(0), true, 'dataStart boundary is already scanned');
+  assert.equal(indexer.isOffsetScanned(1), false, 'past the scanned prefix is not scanned');
+  // No completed lines in the scanned prefix: conservative line 0, not 50
+  // derived from the synthetic ceil(size/100) total.
+  assert.equal(indexer.estimateLineAtOffset(5000), 0);
+  const est = await infoIndexer.lineOffsetInfo(50);
+  assert.ok(est, 'unscanned line still returns an estimate');
+  assert.equal(est.exact, false, 'unscanned line must be labelled as an estimate');
+  assert.equal(est.offset, indexer.offsetOfLine(50));
+  assert.deepEqual(await infoIndexer.lineOffsetInfo(0), { offset: 0, exact: true });
+  await done;
+  const exact = await infoIndexer.lineOffsetInfo(2);
+  assert.ok(exact);
+  assert.equal(exact.exact, true, 'scanned line becomes exact after scanDone');
+});
+
 test('LineIndexer: exact lineOffsetAt, offset scan prefix and in-scan estimate', async () => {
   const names = Array.from({ length: 200 }, (_, i) => `line-${String(i).padStart(3, '0')}`);
   const content = Buffer.from(names.join('\n') + '\n');

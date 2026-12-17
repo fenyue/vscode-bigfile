@@ -30,6 +30,9 @@ export interface ReqRowsMsg {
   type: 'reqRows';
   firstRow: number;
   count: number;
+  /** Optional mode stamp: a stale webview's request cannot be served in the
+   * other mode. Omitted by older webviews (host falls back to its own mode). */
+  mode?: 'text' | 'binary';
 }
 export interface SelectionChangedMsg {
   type: 'selectionChanged';
@@ -52,6 +55,8 @@ export interface GotoOffsetRequestMsg {
   type: 'gotoOffsetRequest';
   /** Absolute byte offset parsed webview-side (decimal / 0x hex / K M G). */
   offset: number;
+  /** Optional mode stamp (see ReqRowsMsg.mode). */
+  mode?: 'text' | 'binary';
 }
 
 /** T8a: explicit mode flag the binary webview attaches to the shared text

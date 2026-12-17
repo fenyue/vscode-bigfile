@@ -64,7 +64,6 @@ export interface WebviewStrings {
   /** Ctrl+A in the virtualized view selects rendered rows only. */
   readonly selectAllWarn: string;
 }
-
 export interface SearchHitJson {
   offset: number;
   length: number;
@@ -95,6 +94,9 @@ export interface InitMsg {
   strings: WebviewStrings;
   /** Viewport byte offset to restore in the same-tab mode switch/reload init. */
   initialByteOffset?: number;
+  /** True when the carried byte offset is only an index estimate (mode
+   * switch after a save whose line start could not be resolved exactly). */
+  initialOffsetEstimated?: boolean;
 }
 export interface LinesMsg {
   type: 'lines';
@@ -190,8 +192,10 @@ export interface ConfigMsg {
 export interface LineOffsetMsg {
   type: 'lineOffset';
   line: number;
-  /** Original/estimated byte offset of the line start for same-tab switches. */
+  /** Byte offset of the line start; -1 when the host cannot locate it. */
   offset: number;
+  /** False when `offset` is an index estimate (not the exact line start). */
+  exact?: boolean;
 }
 export interface InitialEstimateMsg {
   type: 'initialEstimate';
@@ -245,6 +249,9 @@ export interface ReqLinesMsg {
   type: 'reqLines';
   firstLine: number;
   count: number;
+  /** Optional mode stamp: a stale webview's request cannot be served in the
+   * other mode. Omitted by older webviews (host falls back to its own mode). */
+  mode?: 'text' | 'binary';
 }
 export interface ReqLinesAtOffsetMsg {
   type: 'reqLinesAtOffset';
@@ -253,11 +260,15 @@ export interface ReqLinesAtOffsetMsg {
   /** True only for mode-switch initial locate/correction requests: lets the
    * host answer with an estimate instead of awaiting the whole scan. */
   initialLocate?: boolean;
+  /** Optional mode stamp (see ReqLinesMsg.mode). */
+  mode?: 'text' | 'binary';
 }
 export interface LineOffsetRequestMsg {
   type: 'lineOffsetRequest';
   /** 0-based text line whose start offset the webview needs before switching. */
   line: number;
+  /** Optional mode stamp: only a text-mode webview needs a line offset. */
+  mode?: 'text' | 'binary';
 }
 export interface SearchMsg {
   type: 'search';
@@ -309,6 +320,8 @@ export interface ToggleModeMsg {
   topLine?: number;
   /** Byte offset inside the top line (wrapped intra-line viewport position). */
   topLineInnerOffset?: number;
+  /** False when `topByteOffset` is an index estimate (host must label it). */
+  topByteOffsetExact?: boolean;
 }
 
 export type WebviewToHostMsg =

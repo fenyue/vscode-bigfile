@@ -100,6 +100,7 @@ export interface BigFileStrings extends WebviewStrings {
   readonly switchToTextTitle: string;
   readonly modeSwitchLocating: string;
   readonly modeSwitchIndexEstimate: string;
+  readonly modeSwitchLocateFailed: string;
   readonly modeSwitchDirtyTitle: string;
   readonly modeSwitchDirtyDetail: string;
   readonly modeSwitchSave: string;
@@ -211,6 +212,7 @@ const en: BigFileStrings = {
   switchToTextTitle: 'Switch to text view',
   modeSwitchLocating: 'Locating…',
   modeSwitchIndexEstimate: 'indexing — position is estimated',
+  modeSwitchLocateFailed: 'Could not locate the current position — scroll a moment and try again',
   modeSwitchDirtyTitle: 'Unsaved changes — switch view mode?',
   modeSwitchDirtyDetail:
     'Switching opens this file in the other view mode. Save your changes first, or discard them to switch.',
@@ -323,6 +325,7 @@ const zh: BigFileStrings = {
   switchToTextTitle: '切换到文本视图',
   modeSwitchLocating: '定位中…',
   modeSwitchIndexEstimate: '索引中，位置为估算',
+  modeSwitchLocateFailed: '无法定位当前位置——请先滚动一下再试',
   modeSwitchDirtyTitle: '有未保存的修改，切换视图模式？',
   modeSwitchDirtyDetail:
     '切换会以另一种视图模式重新打开该文件。请先保存修改，或放弃修改后切换。',
@@ -374,6 +377,7 @@ export function webviewStrings(
   readonly switchToTextTitle: string;
   readonly modeSwitchLocating: string;
   readonly modeSwitchIndexEstimate: string;
+  readonly modeSwitchLocateFailed: string;
 } {
   return {
     search: s.search,
@@ -434,5 +438,6 @@ export function webviewStrings(
     switchToTextTitle: s.switchToTextTitle,
     modeSwitchLocating: s.modeSwitchLocating,
     modeSwitchIndexEstimate: s.modeSwitchIndexEstimate,
+    modeSwitchLocateFailed: s.modeSwitchLocateFailed,
   };
 }

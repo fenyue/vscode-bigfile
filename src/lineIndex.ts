@@ -128,7 +128,11 @@ export function offsetOfLineFromSamples(
  * Pure inverse estimator: line number containing a byte offset while the
  * background scan is still running, using recorded sample points (interpolate
  * inside a bracket, extrapolate past the last sample via its interval). With
- * fewer than two samples it falls back to a proportional file-size estimate.
+ * fewer than two samples it extrapolates linearly from the scanned prefix when
+ * that prefix is supplied (ISO-like files have no newlines there, so the
+ * file-size fallback against the synthetic ceil(size/100) line count would
+ * report millions of lines); without a scanned prefix it keeps the legacy
+ * file-size proportion used by existing callers/tests.
  */
 export function estimateLineForOffset(
   samples: ArrayLike<number>,
@@ -136,6 +140,8 @@ export function estimateLineForOffset(
   offset: number,
   totalLines: number,
   fileSize = 0,
+  scannedBytes?: number,
+  completedLines?: number,
 ): number {
   const total = Math.max(1, Math.floor(totalLines));
   const clamp = (v: number): number => Math.max(0, Math.min(total - 1, Math.floor(v)));
@@ -173,6 +179,12 @@ export function estimateLineForOffset(
     return clamp(best * sampleEvery);
   }
   if (n === 1 && samples[0] !== undefined && offset <= samples[0]) return 0;
+  if (scannedBytes !== undefined && completedLines !== undefined) {
+    // Conservative: with no completed prefix evidence we cannot estimate at
+    // all — report line 0 rather than a fake total-derived line number.
+    if (!(scannedBytes > 0) || !(completedLines > 0)) return 0;
+    return clamp((offset / scannedBytes) * completedLines);
+  }
   if (fileSize > 0 && Number.isFinite(fileSize)) {
     return clamp((offset / fileSize) * total);
   }
@@ -278,7 +290,9 @@ export class LineIndexer {
   async getLinesAtOffset(offset: number, count: number, maxChars = Infinity): Promise<LinesResult> {
     count = Math.max(0, Math.min(500, Math.floor(count)));
     this.ensureScanStarted();
-    if (!this.scanDoneFlag && offset >= this.scannedBytes) await this.scanPromise;
+    // Offsets inside the already-scanned prefix (or line 0 at dataStart) need
+    // no full scan wait: spansFrom reads the needed sample bracket from disk.
+    if (!this.scanDoneFlag && offset > this.scannedBytes) await this.scanPromise;
     const size = this.reader.size;
     if (size <= this.dataStart || count === 0) {
       return { firstLine: 0, lines: [], totals: [], offsets: [] };
@@ -330,37 +344,58 @@ export class LineIndexer {
 
   /**
    * Exact line start when the line is already covered by the scan (walking
-   * from its nearest sample, ≤ sampleEvery lines), falling back to the
-   * synchronous estimator otherwise.
+   * from its nearest sample, ≤ sampleEvery lines), with an explicitness flag:
+   * `exact:false` means the value came from the estimator, never to be
+   * reported as a known offset. Returns undefined when the file has no lines.
    */
-  async lineOffsetAt(line: number): Promise<number | undefined> {
+  async lineOffsetInfo(line: number): Promise<{ offset: number; exact: boolean } | undefined> {
     const total = this.totalLines;
-    if (total <= 0) return this.dataStart;
+    if (total <= 0) return undefined;
     const target = Math.max(0, Math.min(Math.floor(line), total - 1));
-    if (target === 0) return this.dataStart;
+    if (target === 0) return { offset: this.dataStart, exact: true };
     if (this.scanDoneFlag || target < this.completedLines) {
       try {
         for await (const e of this.spansFrom(target)) {
-          if (e.line === target) return e.span.offset;
+          if (e.line === target) return { offset: e.span.offset, exact: true };
           if (e.line > target) break;
         }
       } catch {
         /* reader may be swapped mid-save */
       }
     }
-    return this.offsetOfLine(target);
+    return { offset: this.offsetOfLine(target), exact: false };
   }
 
-  /** True once `offset` lies inside the scanned prefix (line boundaries known). */
+  /**
+   * Exact line start when the line is already covered by the scan, falling
+   * back to the synchronous estimator otherwise (callers that need to know
+   * whether the value is exact must use lineOffsetInfo).
+   */
+  async lineOffsetAt(line: number): Promise<number | undefined> {
+    const info = await this.lineOffsetInfo(line);
+    return info ? info.offset : this.dataStart;
+  }
+
+  /** True once `offset` lies inside the scanned prefix (line boundaries known).
+   * The prefix end is inclusive: offset == dataStart (line 0) and the start of
+   * the line right after a scanned chunk are both already exact. */
   isOffsetScanned(offset: number): boolean {
-    return this.scanDoneFlag || (Number.isFinite(offset) && offset >= 0 && offset < this.scannedBytes);
+    return this.scanDoneFlag || (Number.isFinite(offset) && offset >= 0 && offset <= this.scannedBytes);
   }
 
   /** Estimated line containing `offset` while the scan is still running. */
   estimateLineAtOffset(offset: number): number {
     const total = Math.max(1, this.totalLines);
     const samples = this.samples.subarray(0, this.sampleCount);
-    const est = estimateLineForOffset(samples, this.sampleEvery, offset, total, this.reader.size);
+    const est = estimateLineForOffset(
+      samples,
+      this.sampleEvery,
+      offset,
+      total,
+      this.reader.size,
+      this.scannedBytes,
+      this.completedLines,
+    );
     return Math.max(0, Math.min(total - 1, Math.floor(est)));
   }
 

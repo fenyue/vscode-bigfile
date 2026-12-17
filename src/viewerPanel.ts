@@ -83,7 +83,18 @@ export type SaveResult = { ok: true } | { ok: false; error: string };
 
 /** T11a test-only text probe request (never sent in normal operation). */
 export interface TextProbeRequest {
-  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort' | 'bodyKeyScroll' | 'hold';
+  op:
+    | 'snapshot'
+    | 'setScroll'
+    | 'markTextNodes'
+    | 'selectRange'
+    | 'clearSelection'
+    | 'dragSelect'
+    | 'dragAbort'
+    | 'bodyKeyScroll'
+    | 'scrollKey'
+    | 'resetWidth'
+    | 'hold';
   scrollTop?: number;
   scrollLeft?: number;
   render?: boolean;
@@ -185,6 +196,7 @@ export interface TextProbeSnapshot {
   lineColumnsCacheSize: number;
   statsRebuilds: number;
   dragActive: boolean;
+  userScrollCount?: number;
   degraded?: Record<string, number>;
   errors: string[];
 }
@@ -211,7 +223,6 @@ export interface BigFileViewerPanel {
         ) => string | undefined | Promise<string | undefined>)
       | undefined,
   ): void;
-  nextPanelForTest(): BigFileViewerPanel | undefined;
 }
 
 interface SearchHit {
@@ -241,6 +252,8 @@ interface ReplaceOutcome {
   replaced: number;
   skipped: number;
   updatedLines: { line: number; text: string; byteDelta: number }[];
+  /** True when a mode switch/dispose invalidated the batch mid-apply. */
+  aborted: boolean;
 }
 
 const MAX_HITS = 10000;
@@ -536,6 +549,7 @@ interface ModeSnapshot {
   readonly wordWrap: boolean;
   readonly wrapLines: number;
   readonly initialByteOffset: number | undefined;
+  readonly initialOffsetEstimated: boolean;
   readonly hits: SearchHit[];
   readonly hitsTruncated: boolean;
   readonly lastSearch: { needle: string; caseSensitive: boolean } | undefined;
@@ -603,6 +617,9 @@ export class BigFileViewerPanel {
   private hexSelection: { anchor: number; focus: number } | undefined;
 
   private searchGen = 0;
+  /** Generation bumped on mode switch/dispose: stale replace/edit continuations
+   * from an old mode must not mutate the new mode's session or flags. */
+  private modeGen = 0;
   private hits: SearchHit[] = [];
   /** Mirrors the webview's "truncated" flag for the last completed search. */
   private hitsTruncated = false;
@@ -621,6 +638,12 @@ export class BigFileViewerPanel {
   private modeSwitchBusy = false;
   /** Mode-switch viewport offset (init carries it to the webview on re-init). */
   private initialByteOffset: number | undefined;
+  /** True when initialByteOffset is an index estimate (target must label it). */
+  private initialOffsetEstimated = false;
+  /** Exact text-side viewport offset remembered while the panel is in binary
+   * mode, so text→hex→text round trips return to the same line instead of
+   * drifting upward by one line when the line start is not row-aligned. */
+  private textReturnHint: { offset: number; binaryRowStart: number } | undefined;
   /** Original-coordinate offsets of hits already replaced (idempotency). */
   private readonly replacedOffsets = new Set<number>();
   /** Line → cumulative char delta replace patches contributed to the overlay
@@ -718,11 +741,11 @@ export class BigFileViewerPanel {
   }
 
   private resetReadyForNewWebview(): void {
-    try {
-      this.resolveReady?.();
-    } catch {
-      /* ignore */
-    }
+    // The old readyPromise is intentionally left pending: nothing awaits
+    // getReady() across a mode switch (openPanel resolves it before switching;
+    // integration checks poll waitSamePanelMode), and disposeInternal resolves
+    // the live promise so real waiters cannot hang. Resolving it here would
+    // wake waiters before the replacement webview has even sent `ready`.
     this.webviewReady = false;
     this.firstDataSent = false;
     this.readyPromise = new Promise<void>((resolve) => {
@@ -750,6 +773,7 @@ export class BigFileViewerPanel {
     if (this.disposed) return;
     this.disposed = true;
     this.searchGen++; // stop any in-flight search callbacks
+    this.modeGen++; // stop any in-flight replace/switch continuations
     // A mode-switch replacement may already have registered a fresh panel for
     // this uri — only remove ourselves (dispose can land after the swap).
     if (panels.get(this.uri.toString()) === this) panels.delete(this.uri.toString());
@@ -961,10 +985,24 @@ export class BigFileViewerPanel {
     switch (m.type) {
       case 'ready':
         this.webviewReady = true;
-        this.post(this.initMsg());
+        {
+          const init = this.initMsg();
+          // Consume the one-shot switch offset so a host-driven webview reload
+          // starts at the top instead of jumping back to an old location.
+          this.initialByteOffset = undefined;
+          this.initialOffsetEstimated = false;
+          this.post(init);
+          // A rollback re-inits the old mode's webview html; replay the
+          // restored hit list so search results/highlights survive (the active
+          // hit marker itself is reset).
+          if (this.hits.length > 0) {
+            this.post({ type: 'searchDone', hits: this.hits, truncated: this.hitsTruncated });
+          }
+        }
         this.checkReady();
         break;
       case 'reqLines':
+        if (this.binaryMode || (m.mode !== undefined && m.mode !== 'text')) break;
         void this.serveLines(m.firstLine, m.count)
           .then((msg) => {
             this.post(msg);
@@ -974,6 +1012,7 @@ export class BigFileViewerPanel {
           .catch(() => undefined); // reader swapped mid-save — next request refetches
         break;
       case 'reqRows':
+        if (!this.binaryMode || (m.mode !== undefined && m.mode !== 'binary')) break;
         void this.serveRows(m.firstRow, m.count)
           .then((msg) => {
             this.post(msg);
@@ -1024,9 +1063,11 @@ export class BigFileViewerPanel {
         this.handleEditByte(m.offset, m.value);
         break;
       case 'gotoOffsetRequest':
+        if (!this.binaryMode || (m.mode !== undefined && m.mode !== 'binary')) break;
         this.gotoBinaryOffset(m.offset);
         break;
       case 'reqLinesAtOffset':
+        if (this.binaryMode || (m.mode !== undefined && m.mode !== 'text')) break;
         if (
           m.initialLocate === true &&
           !this.binaryMode &&
@@ -1054,6 +1095,7 @@ export class BigFileViewerPanel {
           .catch(() => undefined);
         break;
       case 'lineOffsetRequest':
+        if (this.binaryMode || (m.mode !== undefined && m.mode !== 'text')) break;
         void this.serveLineOffset(m.line);
         break;
       case 'search': {
@@ -1090,6 +1132,7 @@ export class BigFileViewerPanel {
           m.topByteOffset,
           m.topLine,
           m.topLineInnerOffset,
+          m.topByteOffsetExact,
         );
         break;
       case 'copyText':
@@ -1158,6 +1201,7 @@ export class BigFileViewerPanel {
       fontSize: this.userFontPx,
       strings: webviewStrings(this.S),
       ...(this.initialByteOffset !== undefined ? { initialByteOffset: this.initialByteOffset } : {}),
+      ...(this.initialOffsetEstimated ? { initialOffsetEstimated: true } : {}),
       ...this.binaryExtras(),
     } as InitMsg;
   }
@@ -1204,21 +1248,31 @@ export class BigFileViewerPanel {
     return this.toLinesMsg(res);
   }
 
-  /** Resolve a text line's start offset for the webview's pre-switch lookup. */
+  /** Resolve a text line's start offset for the webview's pre-switch lookup.
+   * Never invents a zero: an unknown line reports offset -1 with exact:false,
+   * an estimator value carries exact:false so the target can label it. */
   private async serveLineOffset(line: number): Promise<void> {
-    if (!this.indexer) {
-      this.post({ type: 'lineOffset', line, offset: 0 });
+    if (!this.indexer || this.binaryMode) {
+      this.post({ type: 'lineOffset', line, offset: -1, exact: false });
       return;
     }
-    let raw: number | undefined;
+    let info: { offset: number; exact: boolean } | undefined;
     try {
-      raw = await this.indexer.lineOffsetAt(line);
+      info = await this.indexer.lineOffsetInfo(line);
     } catch {
-      raw = this.indexer.offsetOfLine(line);
+      info = undefined;
     }
-    const valid = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+    if (!info || !Number.isFinite(info.offset) || info.offset < 0) {
+      this.post({ type: 'lineOffset', line, offset: -1, exact: false });
+      return;
+    }
     const maxOff = Math.max(0, (this.reader?.size ?? 0) - 1);
-    this.post({ type: 'lineOffset', line, offset: Math.min(valid, maxOff) });
+    this.post({
+      type: 'lineOffset',
+      line,
+      offset: Math.min(Math.floor(info.offset), maxOff),
+      exact: info.exact,
+    });
   }
 
   private toLinesMsg(res: LinesResult): LinesMsg {
@@ -1362,7 +1416,7 @@ export class BigFileViewerPanel {
    * Holds replaceBusy across its awaits — same contract as replace-all — so a
    * second replace or a save cannot interleave with the patch being applied. */
   private async handleReplaceOne(index: number, replacement: string): Promise<void> {
-    if (this.disposed || this.replaceBusy) return;
+    if (this.disposed || this.replaceBusy || this.modeSwitchBusy) return;
     if (!this.editEnabled) {
       this.post({ type: 'toast', text: this.S.editDisabled, kind: 'warn' });
       return;
@@ -1374,15 +1428,16 @@ export class BigFileViewerPanel {
     }
     const hit = this.hits[index];
     if (!hit || this.replacedOffsets.has(hit.offset)) return;
+    const gen = this.modeGen;
     this.replaceBusy = true;
     try {
-      await this.replaceOneBusy(hit, replacement);
+      await this.replaceOneBusy(hit, replacement, gen);
     } finally {
-      this.replaceBusy = false;
+      if (this.modeGen === gen) this.replaceBusy = false;
     }
   }
 
-  private async replaceOneBusy(hit: SearchHit, replacement: string): Promise<void> {
+  private async replaceOneBusy(hit: SearchHit, replacement: string, gen: number): Promise<void> {
     let insert: Buffer;
     try {
       insert = this.encodeText(replacement);
@@ -1392,11 +1447,12 @@ export class BigFileViewerPanel {
     }
     let r: ReplaceOutcome;
     try {
-      r = await this.applyHitReplacements([hit], insert, replacement);
+      r = await this.applyHitReplacements([hit], insert, replacement, gen);
     } catch (e) {
       void vscode.window.showErrorMessage(this.S.replaceFailed(String(e)));
       return;
     }
+    if (r.aborted || this.disposed || this.modeGen !== gen) return;
     if (r.replaced === 0) {
       if (r.skipped > 0) this.post({ type: 'toast', text: this.S.replaceSkipped(r.skipped), kind: 'warn' });
       return;
@@ -1420,7 +1476,7 @@ export class BigFileViewerPanel {
    * disk yet), so hit offsets are stable across rounds.
    */
   private async handleReplaceAll(replacement: string): Promise<void> {
-    if (this.disposed || this.replaceBusy) return;
+    if (this.disposed || this.replaceBusy || this.modeSwitchBusy) return;
     if (!this.editEnabled) {
       this.post({ type: 'toast', text: this.S.editDisabled, kind: 'warn' });
       return;
@@ -1443,13 +1499,22 @@ export class BigFileViewerPanel {
       this.post({ type: 'toast', text: String(e), kind: 'error' });
       return;
     }
+    const gen = this.modeGen;
     this.replaceBusy = true;
     this.searchGen++; // cancel any in-flight UI search — hit offsets are about to move
     let total = 0;
     let skipped = 0;
     let watermark = -1; // original-coordinate end of the last processed hit
     try {
+      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+        const gate = (this as unknown as { __replaceGateForTest?: Promise<void> }).__replaceGateForTest;
+        if (gate) await gate;
+        if (this.disposed || this.modeGen !== gen) return;
+      }
       for (;;) {
+        // Generation gate before each fresh scan batch: a mode switch/dispose
+        // that happened while a chunk was in flight stops the loop cold.
+        if (this.disposed || this.modeGen !== gen) return;
         const batch: SearchHit[] = [];
         let batchEnd = -1;
         await searchFile(
@@ -1463,12 +1528,16 @@ export class BigFileViewerPanel {
               batch.push({ offset, length });
               batchEnd = offset + length;
             },
-            shouldStop: () => this.disposed || batch.length >= MAX_HITS,
+            shouldStop: () => this.disposed || this.modeGen !== gen || batch.length >= MAX_HITS,
           },
         );
-        if (this.disposed) return;
+        if (this.disposed || this.modeGen !== gen) return;
         if (batch.length === 0) break;
-        const r = await this.applyHitReplacements(batch, insert, replacement);
+        // Check again right before mutating: applyHitReplacements validates per
+        // patch as well, but skipping the call avoids any work on a stale mode.
+        if (this.disposed || this.modeGen !== gen) return;
+        const r = await this.applyHitReplacements(batch, insert, replacement, gen);
+        if (r.aborted || this.disposed || this.modeGen !== gen) return;
         total += r.replaced;
         skipped += r.skipped;
         const last = batch[batch.length - 1];
@@ -1478,8 +1547,9 @@ export class BigFileViewerPanel {
     } catch (e) {
       if (!this.disposed) void vscode.window.showErrorMessage(this.S.replaceFailed(String(e)));
     } finally {
-      this.replaceBusy = false;
+      if (this.modeGen === gen) this.replaceBusy = false;
     }
+    if (this.disposed || this.modeGen !== gen) return;
     this.hits = [];
     this.post({ type: 'dirty', dirty: this.session.dirty });
     if (total > 0) this.post(this.reloadMsg()); // repaint every affected line via the overlay
@@ -1499,7 +1569,8 @@ export class BigFileViewerPanel {
     hits: readonly SearchHit[],
     insert: Buffer,
     replacement: string,
-  ): Promise<{ replaced: number; skipped: number; updatedLines: { line: number; text: string; byteDelta: number }[] }> {
+    gen: number,
+  ): Promise<ReplaceOutcome> {
     const sorted = [...hits].sort((a, b) => a.offset - b.offset);
     const patches = patchesForHits(sorted, insert);
     let replaced = 0;
@@ -1516,8 +1587,13 @@ export class BigFileViewerPanel {
     let byteDelta = 0; // cumulative BYTE delta of this line's patches (drives the webview's lineOffsets shift)
     let pendingOffsets: number[] = [];
     let dirty = false;
+    let aborted = false;
     const flushLine = (): void => {
-      if (!dirty) return;
+      if (!dirty || aborted) return;
+      if (this.disposed || this.modeGen !== gen) {
+        aborted = true;
+        return;
+      }
       this.overlay.set(line, text);
       this.linePatchOffset.set(line, pendingOffsets);
       this.replaceLineDelta.set(line, delta);
@@ -1525,6 +1601,12 @@ export class BigFileViewerPanel {
       dirty = false;
     };
     for (let i = 0; i < sorted.length; i++) {
+      // Generation gate before each patch: a mode switch clears the session
+      // and swaps the indexer, so an old batch must not keep patching.
+      if (this.disposed || this.modeGen !== gen) {
+        aborted = true;
+        break;
+      }
       const hit = sorted[i];
       if (this.replacedOffsets.has(hit.offset)) {
         skipped++;
@@ -1568,6 +1650,10 @@ export class BigFileViewerPanel {
         byteCursor = hit.offset;
       }
       const hitChars = this.decodeBytes(await this.reader.read(hit.offset, hit.length)).length;
+      if (this.disposed || this.modeGen !== gen) {
+        aborted = true;
+        break;
+      }
       const start = charCursor + delta;
       text = text.slice(0, start) + replacement + text.slice(start + hitChars);
       delta += replacement.length - hitChars;
@@ -1581,7 +1667,7 @@ export class BigFileViewerPanel {
       dirty = true;
     }
     flushLine();
-    return { replaced, skipped, updatedLines };
+    return { replaced, skipped, updatedLines, aborted };
   }
 
   // ---- editing ----
@@ -1820,6 +1906,11 @@ export class BigFileViewerPanel {
     const bpr = this.bytesPerRow;
     const totalRows = this.totalBinaryRows();
     const size = this.reader.size;
+    if (!this.binaryMode) {
+      // A stale text-mode webview must never be served hex rows from a
+      // switching panel (and text mode has no row cache to consume them).
+      return { type: 'rows', firstRow: 0, rows: [], totalRows: 0, size, bytesPerRow: bpr };
+    }
     if (totalRows <= 0 || !Number.isFinite(firstRow)) {
       return { type: 'rows', firstRow: 0, rows: [], totalRows, size, bytesPerRow: bpr };
     }
@@ -1939,7 +2030,7 @@ export class BigFileViewerPanel {
 
   /** 0-based goto (binary Ctrl+G): byte offset → hex row scroll target. */
   private gotoBinaryOffset(offset: number): void {
-    if (this.disposed || !Number.isFinite(offset) || offset < 0) return;
+    if (this.disposed || !this.binaryMode || !Number.isFinite(offset) || offset < 0) return;
     const totalRows = Math.max(1, this.totalBinaryRows());
     const row = Math.min(rowOfByte(Math.floor(offset), this.bytesPerRow), totalRows - 1);
     this.post({ type: 'gotoLine', line: row });
@@ -2174,6 +2265,7 @@ export class BigFileViewerPanel {
       wordWrap: this.wordWrap,
       wrapLines: this.wrapLines,
       initialByteOffset: this.initialByteOffset,
+      initialOffsetEstimated: this.initialOffsetEstimated,
       hits: this.hits,
       hitsTruncated: this.hitsTruncated,
       lastSearch: this.lastSearch,
@@ -2200,6 +2292,7 @@ export class BigFileViewerPanel {
     this.wordWrap = s.wordWrap;
     this.wrapLines = s.wrapLines;
     this.initialByteOffset = s.initialByteOffset;
+    this.initialOffsetEstimated = s.initialOffsetEstimated;
     this.hits = s.hits;
     this.hitsTruncated = s.hitsTruncated;
     this.lastSearch = s.lastSearch;
@@ -2213,8 +2306,15 @@ export class BigFileViewerPanel {
   }
 
   /** Reset every mode-dependent state bucket, then install the freshly
-   * prepared resources for the target mode. */
-  private applyPreparedMode(targetBinary: boolean, prep: PreparedModeResources, offset: number): void {
+   * prepared resources for the target mode. The generation bump invalidates
+   * any old-mode replace/search continuation that is still awaiting I/O. */
+  private applyPreparedMode(
+    targetBinary: boolean,
+    prep: PreparedModeResources,
+    offset: number,
+    offsetExact: boolean,
+  ): void {
+    this.modeGen++;
     this.searchGen++;
     this.hits = [];
     this.hitsTruncated = false;
@@ -2243,10 +2343,14 @@ export class BigFileViewerPanel {
     this.wordWrap = targetBinary ? false : this.savedTextWordWrap;
     this.wrapLines = targetBinary ? 0 : this.savedTextWrapLines;
     this.initialByteOffset = Math.max(0, Math.floor(offset));
+    this.initialOffsetEstimated = !offsetExact;
   }
 
   private reportModeSwitchFailure(e: unknown): void {
     const text = this.S.modeSwitchOpenFailed(String(e));
+    if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+      (this as unknown as { __lastModeSwitchErrorForTest?: string }).__lastModeSwitchErrorForTest = text;
+    }
     this.post({ type: 'toast', text, kind: 'error' });
     void vscode.window.showErrorMessage(text);
   }
@@ -2256,10 +2360,46 @@ export class BigFileViewerPanel {
     topByteOffset: unknown,
     topLine: unknown,
     topLineInnerOffset: unknown,
+    topByteOffsetExact: unknown,
   ): Promise<void> {
     if (target !== 'text' && target !== 'binary') return; // fail-closed
-    const offset = typeof topByteOffset === 'number' && Number.isFinite(topByteOffset) ? topByteOffset : 0;
-    await this.switchMode(target, offset, topLine, topLineInnerOffset);
+    const valid =
+      typeof topByteOffset === 'number' && Number.isFinite(topByteOffset) && topByteOffset >= 0;
+    const offset = valid ? Math.floor(topByteOffset as number) : 0;
+    await this.switchMode(
+      target,
+      offset,
+      topLine,
+      topLineInnerOffset,
+      valid && topByteOffsetExact !== false,
+    );
+  }
+
+  /** Test/observability: record why a mode switch was refused (probe builds). */
+  private noteModeSwitchRejection(text: string): void {
+    if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+      (this as unknown as { __lastModeSwitchRejectionForTest?: string }).__lastModeSwitchRejectionForTest = text;
+    }
+    this.post({ type: 'toast', text, kind: 'warn' });
+  }
+
+  /** Shift a pre-save byte offset by the session patches that precede it. */
+  private shiftOffsetByPatches(
+    offset: number,
+    patches: readonly BytePatch[],
+  ): { offset: number; exact: boolean } {
+    let shifted = offset;
+    let exact = true;
+    for (const p of patches) {
+      if (p.offset + p.deleteLength <= offset) {
+        shifted += p.insert.length - p.deleteLength;
+      } else if (p.offset < offset) {
+        // Patch overlaps the anchor: the shift is only an estimate.
+        shifted += p.insert.length - p.deleteLength;
+        exact = false;
+      }
+    }
+    return { offset: Math.max(0, shifted), exact };
   }
 
   /**
@@ -2275,6 +2415,7 @@ export class BigFileViewerPanel {
     topByteOffset: number,
     topLine?: unknown,
     topLineInnerOffset?: unknown,
+    topByteOffsetExact = true,
   ): Promise<void> {
     if (this.disposed) return;
     const targetBinary = target === 'binary';
@@ -2286,6 +2427,20 @@ export class BigFileViewerPanel {
       // judging dirty state or running the save path.
       await this.editChain;
       if (this.disposed) return;
+      // A replace-all is mutating patch offsets batch by batch; switching
+      // mid-flight would drop or misalign those edits — refuse with a notice.
+      if (this.replaceBusy) {
+        this.noteModeSwitchRejection(this.S.replaceInProgress);
+        return;
+      }
+      if (this.saveBusy) {
+        this.noteModeSwitchRejection(this.S.saveInProgress);
+        return;
+      }
+      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+        const fail = (this as unknown as { __modeSwitchFailForTest?: () => void }).__modeSwitchFailForTest;
+        if (fail) fail();
+      }
       const inner =
         typeof topLineInnerOffset === 'number' &&
         Number.isFinite(topLineInnerOffset) &&
@@ -2296,34 +2451,55 @@ export class BigFileViewerPanel {
         typeof topLine === 'number' && Number.isFinite(topLine) && topLine >= 0
           ? Math.floor(topLine)
           : undefined;
-      // Resolve the text line start BEFORE saving: after a rewrite the old
-      // index is gone, and the line's old start + prefix patch deltas maps
-      // into post-save byte coordinates without waiting for the new scan.
+      // Resolve the text line start BEFORE saving and remember whether it is
+      // exact: after a rewrite the old index is gone, and an estimator value
+      // must never be presented as a known offset.
       let lineStart: number | undefined;
+      let lineStartExact = false;
       if (!this.binaryMode && topLineNum !== undefined && this.indexer) {
         try {
-          lineStart = await this.indexer.lineOffsetAt(topLineNum);
+          const info = await this.indexer.lineOffsetInfo(topLineNum);
+          if (info && Number.isFinite(info.offset) && info.offset >= 0) {
+            lineStart = info.offset;
+            lineStartExact = info.exact;
+          }
         } catch {
           lineStart = undefined;
         }
-        if (lineStart === undefined || !Number.isFinite(lineStart)) {
-          lineStart = this.indexer.offsetOfLine(topLineNum);
+        if (lineStart === undefined) {
+          try {
+            const est = this.indexer.offsetOfLine(topLineNum);
+            if (Number.isFinite(est) && est >= 0) {
+              lineStart = est;
+              lineStartExact = false;
+            }
+          } catch {
+            lineStart = undefined;
+          }
         }
       }
+      // An inline edit may have arrived while the line lookup awaited: wait
+      // again and re-read dirty state so it cannot be missed by the save path.
+      await this.editChain;
       if (this.disposed) return;
+      if (this.replaceBusy) {
+        this.noteModeSwitchRejection(this.S.replaceInProgress);
+        return;
+      }
       const hostDirty = this.binaryMode ? this.binaryDirty() : this.session.dirty;
       let saved = false;
+      let savedPatches: BytePatch[] = [];
       let savedPrefixDelta = 0;
       if (hostDirty) {
         const choice = await this.confirmModeSwitchDirty();
         if (this.disposed || choice === 'cancel') return;
         if (choice === 'save') {
-          const preSavePatches = this.binaryMode ? [] : [...this.session.patches];
+          savedPatches = this.binaryMode ? [] : [...this.session.patches];
           const res = await this.handleSave();
           if (!res.ok || this.disposed) return;
           saved = true;
           if (lineStart !== undefined && Number.isFinite(lineStart)) {
-            for (const p of preSavePatches) {
+            for (const p of savedPatches) {
               if (p.offset < lineStart) savedPrefixDelta += p.insert.length - p.deleteLength;
             }
           }
@@ -2332,34 +2508,83 @@ export class BigFileViewerPanel {
         }
       }
       if (this.disposed) return;
-      const baseOffset =
-        Number.isFinite(topByteOffset) && topByteOffset > 0 ? Math.floor(topByteOffset) : 0;
+      const baseOffset = Number.isFinite(topByteOffset) && topByteOffset >= 0 ? Math.floor(topByteOffset) : 0;
       let nextOffset = baseOffset;
+      let nextExact = topByteOffsetExact;
       if (targetBinary) {
-        if (lineStart !== undefined && Number.isFinite(lineStart)) {
+        if (lineStart !== undefined && lineStartExact) {
           let start = Math.max(0, Math.floor(lineStart));
           if (saved) start += savedPrefixDelta;
           nextOffset = start + inner;
+          nextExact = true;
+        } else if (saved) {
+          // The pre-save line start was not exact (or failed to resolve):
+          // recompute from the post-save index first, then fall back to the
+          // patch byte-delta conversion; anything still uncertain is labelled
+          // as an estimate instead of silently trusting the old offset.
+          let postInfo: { offset: number; exact: boolean } | undefined;
+          if (topLineNum !== undefined && this.indexer) {
+            try {
+              postInfo = await this.indexer.lineOffsetInfo(topLineNum);
+            } catch {
+              postInfo = undefined;
+            }
+          }
+          if (postInfo && postInfo.exact && Number.isFinite(postInfo.offset) && postInfo.offset >= 0) {
+            nextOffset = Math.floor(postInfo.offset) + inner;
+            nextExact = true;
+          } else if (lineStart !== undefined && Number.isFinite(lineStart)) {
+            nextOffset = Math.max(0, Math.floor(lineStart)) + savedPrefixDelta + inner;
+            nextExact = false;
+          } else {
+            const shifted = this.shiftOffsetByPatches(baseOffset, savedPatches);
+            nextOffset = shifted.offset + inner;
+            nextExact = topByteOffsetExact && shifted.exact;
+          }
+        } else if (lineStart !== undefined) {
+          nextOffset = Math.max(0, Math.floor(lineStart)) + inner;
+          nextExact = lineStartExact;
+        } else {
+          nextOffset = baseOffset + inner;
+          nextExact = topByteOffsetExact;
+        }
+      } else {
+        // binary -> text: reuse the exact text offset remembered when this
+        // panel left text mode, as long as the binary viewport is still on
+        // that same row (otherwise the user scrolled and the row offset wins).
+        if (this.textReturnHint && baseOffset === this.textReturnHint.binaryRowStart) {
+          nextOffset = this.textReturnHint.offset;
+          nextExact = true;
+        } else {
+          nextOffset = baseOffset;
+          nextExact = topByteOffsetExact;
         }
       }
       const sizeNow = this.reader?.size ?? 0;
       const maxOff = Math.max(0, sizeNow - 1);
       nextOffset = Math.max(0, Math.min(Math.floor(nextOffset), maxOff));
-      this.runModeSwitch(targetBinary, nextOffset);
+      const wasText = !this.binaryMode;
+      const ok = this.runModeSwitch(targetBinary, nextOffset, nextExact);
+      if (ok && targetBinary && wasText && topLineNum !== undefined) {
+        const rowStart = Math.floor(nextOffset / this.bytesPerRow) * this.bytesPerRow;
+        this.textReturnHint = { offset: nextOffset, binaryRowStart: rowStart };
+      }
+    } catch (e) {
+      this.reportModeSwitchFailure(e);
     } finally {
       this.modeSwitchBusy = false;
     }
   }
 
-  private runModeSwitch(targetBinary: boolean, offset: number): void {
-    if (this.disposed) return;
+  private runModeSwitch(targetBinary: boolean, offset: number, offsetExact: boolean): boolean {
+    if (this.disposed) return false;
     const oldState = this.captureModeState();
     let prep: PreparedModeResources;
     try {
       prep = this.prepareModeResources(targetBinary);
     } catch (e) {
       this.reportModeSwitchFailure(e);
-      return;
+      return false;
     }
     let nextHtml: string;
     try {
@@ -2371,11 +2596,11 @@ export class BigFileViewerPanel {
         /* ignore */
       }
       this.reportModeSwitchFailure(e);
-      return;
+      return false;
     }
     try {
       this.teardownHost();
-      this.applyPreparedMode(targetBinary, prep, offset);
+      this.applyPreparedMode(targetBinary, prep, offset, offsetExact);
       this.resetReadyForNewWebview();
       this.attachHost();
       this.html = nextHtml;
@@ -2403,6 +2628,7 @@ export class BigFileViewerPanel {
       }
       this.restoreModeState(oldState);
       this.initialByteOffset = offset;
+      this.initialOffsetEstimated = !offsetExact;
       try {
         this.resetReadyForNewWebview();
         this.attachHost();
@@ -2412,7 +2638,7 @@ export class BigFileViewerPanel {
         /* panel may be disposing; nothing more to recover */
       }
       this.reportModeSwitchFailure(e);
-      return;
+      return false;
     }
     // New mode is live: release the old mode's resources.
     try {
@@ -2425,6 +2651,7 @@ export class BigFileViewerPanel {
     } catch {
       /* ignore */
     }
+    return true;
   }
 
   /** Modal three-way dirty confirmation; dismissal or any unknown answer is
@@ -2924,10 +3151,5 @@ if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
         __modeSwitchPromptForTest?: typeof fn;
       }
     ).__modeSwitchPromptForTest = fn;
-  };
-  BigFileViewerPanel.prototype.nextPanelForTest = function (
-    this: BigFileViewerPanel,
-  ): BigFileViewerPanel | undefined {
-    return (this as unknown as { __nextPanelForTest?: BigFileViewerPanel }).__nextPanelForTest;
   };
 }
