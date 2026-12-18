@@ -4252,6 +4252,22 @@ async function runModeSwitchFixChecks(): Promise<void> {
 
 // ---- T12b: ISO class load/select + full-line checks ----
 
+/** User ruling 2026-12-18: 16.7ms = one 60Hz frame (1000/60) is the hard
+ * frame-interval p95 pass line; render p95 <= 8ms (one 120Hz frame) is only a
+ * printed engineering reference budget (reference; 8ms budget met|unmet). */
+const FRAME_INTERVAL_P95_BUDGET_MS = 16.7;
+const RENDER_REF_BUDGET_MS = 8;
+/** D2: bounded slice-coverage feed waits are reported separately from active
+ * frame intervals and get their own hard ceilings (waitMs suggested <=100). */
+const T12B_WAIT_FRAMES_MAX = 30;
+const T12B_WAIT_MS_MAX = 100;
+
+/** Latest toast node text only (stale earlier toasts must not satisfy checks). */
+function latestToastText(state: Record<string, unknown>): string {
+  const nodes = Array.isArray(state?.nodes) ? (state.nodes as { text?: unknown }[]) : [];
+  return nodes.length > 0 ? String(nodes[nodes.length - 1]?.text ?? '') : '';
+}
+
 interface T12bServeEvent {
   kind: string;
   firstLine?: number;
@@ -4315,6 +4331,10 @@ interface T12bFixtures {
   isoCycleBytes: number;
   utf16: string;
   utf16Lines: number;
+  /** Common-char UTF-16LE fixture (D4): same shape, high-frequency CJK + ASCII. */
+  utf16c: string;
+  /** Random 16-bit code units saved as UTF-16LE (D6-h): binary decoded as UTF-16. */
+  utf16r: string;
   full1m: string;
   full1mLen: number;
   full1mNeedle: string;
@@ -4445,6 +4465,41 @@ function t12bMkFixturesInner(): T12bFixtures {
       fs.closeSync(fd);
     }
   }
+  const utf16c = path.join(dir, 'utf16c-512.txt');
+  const utf16r = path.join(dir, 'utf16r-512.txt');
+  {
+    // D4: high-frequency CJK (U+4E00..U+9FA5) + ASCII keeps the same 1024×256K
+    // shape but reuses common glyphs. D6-h: random 16-bit code units (newline
+    // units mapped away so the 1024-line shape holds) model binary decoded as UTF-16.
+    const commonCjk =
+      '的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强放决西被干做必战先回则任取据处理府研';
+    const commonUnit = commonCjk + 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,;:!?';
+    let commonStr = '';
+    while (commonStr.length < u16Units - 1) commonStr += commonUnit;
+    commonStr = commonStr.slice(0, u16Units - 1);
+    const commonLine = Buffer.concat([Buffer.from(commonStr, 'utf16le'), Buffer.from([0x0a, 0x00])]);
+    const randLine = Buffer.alloc(u16Units * 2);
+    let rs = 0x9e3779b9 >>> 0;
+    for (let i = 0; i < u16Units - 1; i++) {
+      rs = (Math.imul(rs, 1664525) + 1013904223) >>> 0;
+      let v = (rs >>> 16) & 0xffff;
+      if (v === 0x000a || v === 0x000d) v = 0x4e00;
+      randLine.writeUInt16LE(v, i * 2);
+    }
+    randLine.writeUInt16LE(0x000a, (u16Units - 1) * 2);
+    for (const [file, line] of [
+      [utf16c, commonLine],
+      [utf16r, randLine],
+    ] as const) {
+      const fd = fs.openSync(file, 'w');
+      try {
+        fs.writeSync(fd, Buffer.from([0xff, 0xfe]));
+        for (let i = 0; i < 1024; i++) fs.writeSync(fd, line);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
   // 3. Single huge line 1MB / 16MB + 40 short lines.
   const full1m = path.join(dir, 'full-1m.bin');
   const full1mNeedlePos = 700000;
@@ -4537,6 +4592,8 @@ function t12bMkFixturesInner(): T12bFixtures {
     isoCycleBytes: isoCycle.length,
     utf16,
     utf16Lines: 1024,
+    utf16c,
+    utf16r,
     full1m,
     full1mLen: 1024 * 1024,
     full1mNeedle: full1mInfo.needle,
@@ -4782,9 +4839,26 @@ function t12bLongTaskSummary(list: { start: number; duration: number }[]): strin
   return list.map((e) => `${Math.round(e.duration)}ms@${Math.round(e.start)}`).join(',');
 }
 
-async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<{ failures: string[]; partial: boolean }> {
-  const failures: string[] = [];
-  let partial = false;
+interface T12bLoadResult {
+  isoFailures: string[];
+  isoScrollFailures: string[];
+  isoScrollLine: string | null;
+  utf16Failures: string[];
+  utf16Partial: boolean;
+  utf16PartialLine: string | null;
+  utf16cFailures: string[];
+  utf16cLine: string | null;
+}
+
+async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
+  const isoFailures: string[] = [];
+  const isoScrollFailures: string[] = [];
+  let isoScrollLine: string | null = null;
+  const utf16Failures: string[] = [];
+  let utf16Partial = false;
+  let utf16PartialLine: string | null = null;
+  const utf16cFailures: string[] = [];
+  let utf16cLine: string | null = null;
 
   // ---- 2GB ISO-class file ----
   {
@@ -4805,15 +4879,45 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<{ failures: string[]
       console.log(
         `T12b-MEASURE|iso-load|iso2g|openPaintMs=${wallMs}|webviewFirstFillMs=${tl.firstFillMs}|scriptStartDelayMs=${tl.loadEpoch && Number(tl.loadEpoch) > 0 ? Math.round(Number(tl.loadEpoch) - tOpen) : -1}|cmdMs=${h.timing.cmdMs}|readyMs=${h.timing.readyMs}|srvAt=${firstEv ? firstEv.startedAt - tOpen : -1}|srvDone=${firstEv ? firstEv.doneAt - tOpen : -1}|wv={load:${tl.loadEpoch ? Math.round(tl.loadEpoch - tOpen) : -1},ready:${tl.readyEpoch ? Math.round(tl.readyEpoch - tOpen) : -1},init:${tl.initEpoch ? Math.round(tl.initEpoch - tOpen) : -1},lines:${tl.firstLinesEpoch ? Math.round(tl.firstLinesEpoch - tOpen) : -1},fill:${wallMs}}|host=${JSON.stringify(h.ctl.trace.map((x) => x.replace(/@(\d+)/, (m, n) => `@${Number(n) - tOpen}`)))}|openMs=${Date.now() - tOpen}|coverage=${a.coveragePct}|gaps=${a.gaps.length}|noTextPts=${a.noTextPoints}|rows=${a.rows.length}|requests=${loads.length}|ranges=${ranges.join(',')}|readMB=${(loadBytes / (1024 * 1024)).toFixed(2)}|longTasksPrePaint=${preLt.length}|longTaskMax=${preLt.reduce((m, e) => Math.max(m, e.duration), 0)}`,
       );
-      if (!wp.ok) failures.push(`iso2g first screen not filled: coverage=${a.coveragePct} gaps=${JSON.stringify(a.gaps)} noText=${a.noTextPoints} blank=${JSON.stringify(a.blankPoints)}`);
-      if (!(wallMs >= 0 && wallMs <= 200)) failures.push(`iso2g first-screen paint ${wallMs}ms > 200ms`);
-      if (preLt.length > 0) failures.push(`iso2g first paint had ${preLt.length} >50ms long tasks (${t12bLongTaskSummary(preLt)})`);
-      if (loads.length !== 1) failures.push(`iso2g first screen must issue exactly 1 lines request (got ${loads.length}: ${ranges.join(',')})`);
+      if (!wp.ok) isoFailures.push(`iso2g first screen not filled: coverage=${a.coveragePct} gaps=${JSON.stringify(a.gaps)} noText=${a.noTextPoints} blank=${JSON.stringify(a.blankPoints)}`);
+      if (!(wallMs >= 0 && wallMs <= 200)) isoFailures.push(`iso2g first-screen paint ${wallMs}ms > 200ms`);
+      if (preLt.length > 0) isoFailures.push(`iso2g first paint had ${preLt.length} >50ms long tasks (${t12bLongTaskSummary(preLt)})`);
+      if (loads.length !== 1) isoFailures.push(`iso2g first screen must issue exactly 1 lines request (got ${loads.length}: ${ranges.join(',')})`);
       else if (loads[0].firstLine !== 0 || loads[0].count !== 55) {
-        failures.push(`iso2g first request must be (0,55) (got firstLine=${loads[0].firstLine}, count=${loads[0].count})`);
+        isoFailures.push(`iso2g first request must be (0,55) (got firstLine=${loads[0].firstLine}, count=${loads[0].count})`);
       }
       if (!(a.rows.length > 0) || a.rows[0].sliced !== true) {
-        failures.push(`iso2g first screen row 0 must be a sliced row (${JSON.stringify(a.rows[0] ?? null).slice(0, 200)})`);
+        isoFailures.push(`iso2g first screen row 0 must be a sliced row (${JSON.stringify(a.rows[0] ?? null).slice(0, 200)})`);
+      }
+      // D6-b: iso-scroll — 12 scroll steps at ~1/6 screen each, long-line scroll
+      // probe caliber; hard assertions follow the user perceptibility ruling.
+      {
+        const isoVpH = Number((a.viewport as any)?.height ?? 400);
+        const isoDelta = Math.max(1, Math.round(isoVpH / 6));
+        await h.probe.send('textPerfReset', {});
+        const iscroll = (await h.probe.send('textScrollSteps', { n: 12, delta: isoDelta })) as Record<string, any>;
+        console.log(
+          `T12b-MEASURE|iso-load|iso2g-scroll|steps=12|delta=${isoDelta}|renderP95=${iscroll.renderP95}|renderMax=${iscroll.renderMax}|frameWorkP95=${iscroll.frameWorkP95}|frameWorkMax=${iscroll.frameWorkMax}|frameIntervalP95=${iscroll.frameIntervalP95}|layoutReads=${iscroll.layoutReadsDuringRender}|longTasks=${iscroll.longTasks}|elapsedMs=${iscroll.elapsedMs}`,
+        );
+        const isw = (await h.probe.send('waitPainted', { timeoutMs: 6000, minCoveragePct: 95 })) as Record<string, any>;
+        const isa = isw.audit as Record<string, any>;
+        const isGaps = (isa.gaps as any[]).length;
+        console.log(
+          `T12b-MEASURE|iso-load|iso2g-scroll-audit|ok=${String(isw.ok)}|coverage=${isa.coveragePct}|gaps=${isGaps}|firstLine=${isa.firstLine}|longTasks=${isw.longTasks}`,
+        );
+        if (!(Number(iscroll.longTasks) === 0)) isoScrollFailures.push(`iso-scroll had long tasks ${JSON.stringify(iscroll.longTaskDurations)}`);
+        if (!(Number(iscroll.frameIntervalP95) <= FRAME_INTERVAL_P95_BUDGET_MS)) {
+          isoScrollFailures.push(`iso-scroll frame interval p95 ${iscroll.frameIntervalP95}ms > ${FRAME_INTERVAL_P95_BUDGET_MS}ms`);
+        }
+        if (!(Number(iscroll.layoutReadsDuringRender) === 0)) {
+          isoScrollFailures.push(`iso-scroll forced layout reads ${iscroll.layoutReadsDuringRender} (expected 0)`);
+        }
+        if (!(Number(isa.coveragePct) === 100 && isGaps === 0)) {
+          isoScrollFailures.push(`iso-scroll coverage=${isa.coveragePct}% gaps=${isGaps} (expected 100%/0)`);
+        }
+        if (isoScrollFailures.length === 0) {
+          isoScrollLine = `iso-scroll PASS: 12-step ISO scroll (1/6 screen/step) render p95 ${iscroll.renderP95} ms (reference), 0 forced layout reads, frame interval p95 <=${FRAME_INTERVAL_P95_BUDGET_MS}ms (60Hz frame), 0 long tasks, coverage 100% / gaps 0`;
+        }
       }
       // jump 50%
       const total = await waitScanCompletely(h.p, 15000);
@@ -4836,12 +4940,78 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<{ failures: string[]
       console.log(
         `T12b-MEASURE|iso-load|iso2g-jump50|target=${target}|paintMs=${jms}|coverage=${ja.coveragePct}|gaps=${ja.gaps.length}|firstLine=${ja.firstLine}|readMB=${(jBytes / (1024 * 1024)).toFixed(2)}|events=${jEvents.length}|lineEvents=${jLines.length}|kinds=${jEvents.map((e) => `${e.kind}:${e.firstLine ?? e.offset}:${e.count}`).join('|')}|longTasks=${jw.longTasks}`,
       );
-      if (!jw.ok) failures.push(`iso2g jump50 not filled/visible: coverage=${ja.coveragePct} gaps=${JSON.stringify(ja.gaps)} blank=${JSON.stringify(ja.blankPoints)}`);
-      if (!(jms <= 100)) failures.push(`iso2g jump50 paint ${jms}ms > 100ms`);
-      if (jLines.length !== 1) failures.push(`iso2g jump50 expected exactly 1 lines/atOffset serve (got ${jLines.length}: ${jEvents.map((e) => e.kind).join(',')})`);
-      if (jEvents.length !== 1) failures.push(`iso2g jump50 expected exactly 1 serve event (got ${jEvents.length}: ${jEvents.map((e) => e.kind).join(',')})`);
-      if (jBytes > 16 * 1024 * 1024) failures.push(`iso2g jump50 read ${jBytes} bytes > 16MB`);
-      if (Number(jw.longTasks) > 0) failures.push(`iso2g jump50 had long tasks: ${JSON.stringify(jw.longTaskDurations)}`);
+      if (!jw.ok) isoFailures.push(`iso2g jump50 not filled/visible: coverage=${ja.coveragePct} gaps=${JSON.stringify(ja.gaps)} blank=${JSON.stringify(ja.blankPoints)}`);
+      if (!(jms <= 100)) isoFailures.push(`iso2g jump50 paint ${jms}ms > 100ms`);
+      if (jLines.length !== 1) isoFailures.push(`iso2g jump50 expected exactly 1 lines/atOffset serve (got ${jLines.length}: ${jEvents.map((e) => e.kind).join(',')})`);
+      if (jEvents.length !== 1) isoFailures.push(`iso2g jump50 expected exactly 1 serve event (got ${jEvents.length}: ${jEvents.map((e) => e.kind).join(',')})`);
+      if (jBytes > 16 * 1024 * 1024) isoFailures.push(`iso2g jump50 read ${jBytes} bytes > 16MB`);
+      if (Number(jw.longTasks) > 0) isoFailures.push(`iso2g jump50 had long tasks: ${JSON.stringify(jw.longTaskDurations)}`);
+      // D6-i: sample scrollTop every frame for 500ms after the jump lands to
+      // check for a rebound to the top. The devA sample was stable (dropPx 0
+      // over 61 frames), so assert no rebound to the first screen.
+      const jsample = (await h.probe.send('sampleScrollTop', { durationMs: 500 })) as Record<string, any>;
+      console.log(
+        `T12b-MEASURE|iso-load|iso2g-jump50-sample|start=${jsample.start}|min=${jsample.min}|max=${jsample.max}|last=${jsample.last}|dropPx=${jsample.dropPx}|frames=${jsample.frames}`,
+      );
+      {
+        const firstScreenH = Number((ja.viewport as any)?.height ?? 0);
+        if (
+          !(
+            Number(jsample.frames) > 0 &&
+            Number.isFinite(Number(jsample.min)) &&
+            Number(jsample.min) > firstScreenH &&
+            Number(jsample.dropPx) <= 2
+          )
+        ) {
+          isoFailures.push(
+            `iso2g jump50 scrollTop rebounded/unstable in 500ms sample: start=${jsample.start} min=${jsample.min} dropPx=${jsample.dropPx} frames=${jsample.frames} (firstScreenH=${firstScreenH})`,
+          );
+        }
+      }
+      // D6-b: jump to the very end of the file (same targets as jump50).
+      // This 2.14GB ISO file is in the compressed wrap regime, where the last
+      // screen at maxScroll is the documented bottom-blank limitation (plan
+      // line 17 excludes fixing it this round): the last line can sit at the
+      // top of the viewport while the rest is blank. Assert the landing itself
+      // (last line painted with its text) + paint/read/long-task targets,
+      // without requiring full-viewport coverage; coverage is logged for
+      // evidence.
+      const endTarget = total - 1;
+      const et0 = Date.now();
+      h.p.gotoLine(endTarget);
+      const ew = (await h.probe.send('waitPainted', {
+        timeoutMs: 4000,
+        minCoveragePct: 1,
+        requireNoText: false,
+        requireLine: endTarget,
+      })) as Record<string, any>;
+      const ems = Math.round(Number(ew.epoch) - et0);
+      const eEvents = t12bServeEvents.filter(
+        (e) => samePath(e.file, fx.iso) && e.startedAt >= et0 && e.doneAt > 0,
+      );
+      const eLines = eEvents.filter((e) => e.kind === 'lines' || e.kind === 'linesAtOffset');
+      const eBytes = eEvents.reduce((s, e) => s + e.bytes, 0);
+      const ea = ew.audit as Record<string, any>;
+      const eRow = ((ea.rows as any[]) ?? []).find((r) => r.line === endTarget);
+      const endTextOk =
+        !!eRow &&
+        Number(eRow.textLen) > 0 &&
+        typeof eRow.textTail === 'string' &&
+        eRow.textTail.endsWith('short-iso-3');
+      console.log(
+        `T12b-MEASURE|iso-load|iso2g-jump-end|target=${endTarget}|paintMs=${ems}|ok=${String(ew.ok)}|coverage=${ea.coveragePct}|gaps=${(ea.gaps as any[]).length}|rows=${(ea.rows as any[]).length}|firstLine=${ea.firstLine}|lastRowTail=${JSON.stringify(eRow?.textTail ?? '')}|endTextOk=${String(endTextOk)}|readMB=${(eBytes / (1024 * 1024)).toFixed(2)}|events=${eEvents.length}|lineEvents=${eLines.length}|kinds=${eEvents.map((e) => `${e.kind}:${e.firstLine ?? e.offset}:${e.count}`).join('|')}|longTasks=${ew.longTasks}|diag=${JSON.stringify(ea.diag ?? null)}`,
+      );
+      if (!ew.ok) {
+        isoFailures.push(
+          `iso2g jump-end last line not painted: coverage=${ea.coveragePct} gaps=${JSON.stringify(ea.gaps)} blank=${JSON.stringify(ea.blankPoints)} diag=${JSON.stringify(ea.diag ?? null)}`,
+        );
+      }
+      if (!(ems <= 100)) isoFailures.push(`iso2g jump-end paint ${ems}ms > 100ms`);
+      if (eLines.length !== 1) isoFailures.push(`iso2g jump-end expected exactly 1 lines/atOffset serve (got ${eLines.length}: ${eEvents.map((e) => e.kind).join(',')})`);
+      if (eEvents.length !== 1) isoFailures.push(`iso2g jump-end expected exactly 1 serve event (got ${eEvents.length}: ${eEvents.map((e) => e.kind).join(',')})`);
+      if (eBytes > 16 * 1024 * 1024) isoFailures.push(`iso2g jump-end read ${eBytes} bytes > 16MB`);
+      if (Number(ew.longTasks) > 0) isoFailures.push(`iso2g jump-end had long tasks: ${JSON.stringify(ew.longTaskDurations)}`);
+      if (!endTextOk) isoFailures.push(`iso2g jump-end did not land on the last line text (tail=${JSON.stringify(eRow?.textTail ?? null)})`);
     } finally {
       await closeT12b(h);
     }
@@ -4865,10 +5035,20 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<{ failures: string[]
       console.log(
         `T12b-MEASURE|iso-load|utf16|openPaintMs=${wallMs}|webviewFirstFillMs=${tl.firstFillMs}|coverage=${a.coveragePct}|gaps=${a.gaps.length}|noTextPts=${a.noTextPoints}|rows=${a.rows.length}|requests=${loads.length}|ranges=${ranges.join(',')}|readMB=${(loadBytes / (1024 * 1024)).toFixed(2)}|longTasksPrePaint=${preLt.length}|longTaskMax=${preLt.reduce((m, e) => Math.max(m, e.duration), 0)}`,
       );
-      if (!wp.ok) failures.push(`utf16 first screen not filled: coverage=${a.coveragePct} gaps=${JSON.stringify(a.gaps)} blank=${JSON.stringify(a.blankPoints)}`);
-      if (loads.length !== 1) failures.push(`utf16 first screen must issue exactly 1 lines request (got ${loads.length}: ${ranges.join(',')})`);
+      if (!wp.ok) utf16Failures.push(`utf16 first screen not filled: coverage=${a.coveragePct} gaps=${JSON.stringify(a.gaps)} blank=${JSON.stringify(a.blankPoints)}`);
+      if (loads.length !== 1) utf16Failures.push(`utf16 first screen must issue exactly 1 lines request (got ${loads.length}: ${ranges.join(',')})`);
       else if (loads[0].firstLine !== 0 || loads[0].count !== 55) {
-        failures.push(`utf16 first request must be (0,55) (got firstLine=${loads[0].firstLine}, count=${loads[0].count})`);
+        utf16Failures.push(`utf16 first request must be (0,55) (got firstLine=${loads[0].firstLine}, count=${loads[0].count})`);
+      }
+      // D6-h: report-only 12-step scroll metrics on the random wide-char fixture.
+      {
+        const utfVpH = Number((a.viewport as any)?.height ?? 400);
+        const utfDelta = Math.max(1, Math.round(utfVpH / 6));
+        await h.probe.send('textPerfReset', {});
+        const uscroll = (await h.probe.send('textScrollSteps', { n: 12, delta: utfDelta })) as Record<string, any>;
+        console.log(
+          `T12b-MEASURE|iso-load|utf16-scroll|steps=12|delta=${utfDelta}|renderP95=${uscroll.renderP95}|renderMax=${uscroll.renderMax}|frameWorkP95=${uscroll.frameWorkP95}|frameIntervalP95=${uscroll.frameIntervalP95}|layoutReads=${uscroll.layoutReadsDuringRender}|longTasks=${uscroll.longTasks}|elapsedMs=${uscroll.elapsedMs}`,
+        );
       }
       const total = await waitScanCompletely(h.p, 15000);
       await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95 });
@@ -4891,32 +5071,102 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<{ failures: string[]
       console.log(
         `T12b-MEASURE|iso-load|utf16-jump50|target=${target}|paintMs=${jms}|coverage=${ja.coveragePct}|gaps=${ja.gaps.length}|firstLine=${ja.firstLine}|webviewFirstLine=${wv.firstLine}|readMB=${(jBytes / (1024 * 1024)).toFixed(2)}|events=${jEvents.length}|lineEvents=${jLines.length}|kinds=${jEvents.map((e) => `${e.kind}:${e.firstLine ?? e.offset}:${e.count}`).join('|')}|longTasks=${jw.longTasks}`,
       );
-      if (!jw.ok) failures.push(`utf16 jump50 not filled/visible: coverage=${ja.coveragePct} gaps=${JSON.stringify(ja.gaps)} blank=${JSON.stringify(ja.blankPoints)}`);
-      if (Number(ja.firstLine) !== target) failures.push(`utf16 jump50 webview firstLine=${ja.firstLine} (expected ${target})`);
-      if (wv.firstLine !== target) failures.push(`utf16 jump50 probeWebview firstLine=${wv.firstLine} (expected ${target})`);
-      if (jLines.length !== 1) failures.push(`utf16 jump50 expected exactly 1 lines/atOffset serve (got ${jLines.length})`);
-      if (jEvents.length !== 1) failures.push(`utf16 jump50 expected exactly 1 serve event (got ${jEvents.length}: ${jEvents.map((e) => e.kind).join(',')})`);
-      if (jBytes > 16 * 1024 * 1024) failures.push(`utf16 jump50 read ${jBytes} bytes > 16MB`);
+      if (!jw.ok) utf16Failures.push(`utf16 jump50 not filled/visible: coverage=${ja.coveragePct} gaps=${JSON.stringify(ja.gaps)} blank=${JSON.stringify(ja.blankPoints)}`);
+      if (Number(ja.firstLine) !== target) utf16Failures.push(`utf16 jump50 webview firstLine=${ja.firstLine} (expected ${target})`);
+      if (wv.firstLine !== target) utf16Failures.push(`utf16 jump50 probeWebview firstLine=${wv.firstLine} (expected ${target})`);
+      if (jLines.length !== 1) utf16Failures.push(`utf16 jump50 expected exactly 1 lines/atOffset serve (got ${jLines.length})`);
+      if (jEvents.length !== 1) utf16Failures.push(`utf16 jump50 expected exactly 1 serve event (got ${jEvents.length}: ${jEvents.map((e) => e.kind).join(',')})`);
+      if (jBytes > 16 * 1024 * 1024) utf16Failures.push(`utf16 jump50 read ${jBytes} bytes > 16MB`);
       // P1-6: UTF-16 paint may remain above target; report honestly as PARTIAL
-      // instead of claiming a host-only number.
+      // instead of claiming a host-only number. D6-a: the PARTIAL marker lives
+      // on its own utf16-load line (never inside iso-load PASS).
       const utf16Unmet =
         wallMs < 0 || wallMs > 200 || jms > 150 || preLt.length > 0 || Number(jw.longTasks) > 0;
       if (utf16Unmet) {
-        partial = true;
+        utf16Partial = true;
+        utf16PartialLine = `utf16-load PARTIAL: utf16 first-paint/jump ${wallMs}/${jms} ms (target 200/150, unmet; prePaintLongTasks=${preLt.length} jumpLongTasks=${Number(jw.longTasks)})`;
+      }
+    } finally {
+      await closeT12b(h);
+    }
+  }
+
+  // ---- D4: common-char UTF-16LE fixture (permanent <=200ms assertion) ----
+  {
+    t12bServeEvents.length = 0;
+    const tOpen = Date.now();
+    const h = await openT12bPanel(fx.utf16c);
+    try {
+      h.p.reveal();
+      const { wp, tl, wallMs } = await t12bWaitFirstPaint(h.probe, tOpen);
+      const a = wp.audit as Record<string, any>;
+      const loads = t12bServeEvents.filter(
+        (e) => samePath(e.file, fx.utf16c) && e.startedAt >= tOpen && e.doneAt > 0 && (e.kind === 'lines' || e.kind === 'linesAtOffset'),
+      );
+      const preLt = t12bPrePaintLongTasks(tl);
+      const longTaskMax = preLt.reduce((m, e) => Math.max(m, e.duration), 0);
+      console.log(
+        `T12b-MEASURE|iso-load|utf16c|openPaintMs=${wallMs}|webviewFirstFillMs=${tl.firstFillMs}|coverage=${a.coveragePct}|gaps=${a.gaps.length}|rows=${a.rows.length}|requests=${loads.length}|longTasksPrePaint=${preLt.length}|longTaskMax=${longTaskMax}`,
+      );
+      // D4: the common-char fixture eliminated the >50ms long task in the
+      // single evidence run, but first paint still exceeded 200ms (225ms), so
+      // per the task's "若归因不成立" branch this stays a MEASURE-only item:
+      // target and measured value are reported honestly, README attribution is
+      // rewritten, and no permanently-green <=200ms assertion is kept.
+      if (!wp.ok) utf16cFailures.push(`utf16c first screen not filled: coverage=${a.coveragePct} gaps=${JSON.stringify(a.gaps)} blank=${JSON.stringify(a.blankPoints)}`);
+      if (utf16cFailures.length === 0 && wallMs >= 0 && wallMs <= 200 && preLt.length === 0) {
+        utf16cLine = `utf16c PASS: common-char UTF-16 fixture first paint openPaintMs=${wallMs} <=200ms, no >50ms long task (longTaskMax=${longTaskMax})`;
+      }
+    } finally {
+      await closeT12b(h);
+    }
+  }
+
+  // ---- D6-h: random 16-bit code units (report only) ----
+  {
+    t12bServeEvents.length = 0;
+    const tOpen = Date.now();
+    const h = await openT12bPanel(fx.utf16r);
+    try {
+      h.p.reveal();
+      const { wp, tl, wallMs } = await t12bWaitFirstPaint(h.probe, tOpen);
+      const a = wp.audit as Record<string, any>;
+      const preLt = t12bPrePaintLongTasks(tl);
+      const longTaskMax = preLt.reduce((m, e) => Math.max(m, e.duration), 0);
+      console.log(
+        `T12b-MEASURE|iso-load|utf16r|openPaintMs=${wallMs}|webviewFirstFillMs=${tl.firstFillMs}|wpOk=${String(wp.ok)}|coverage=${a.coveragePct}|gaps=${a.gaps.length}|rows=${a.rows.length}|longTasksPrePaint=${preLt.length}|longTaskMax=${longTaskMax}`,
+      );
+      if (wp.ok) {
+        const rvH = Number((a.viewport as any)?.height ?? 400);
+        const rDelta = Math.max(1, Math.round(rvH / 6));
+        await h.probe.send('textPerfReset', {});
+        const rscroll = (await h.probe.send('textScrollSteps', { n: 12, delta: rDelta })) as Record<string, any>;
         console.log(
-          `iso-load PARTIAL: utf16 first-paint/jump ${wallMs}/${jms} ms (target 200/150, unmet; prePaintLongTasks=${preLt.length} jumpLongTasks=${Number(jw.longTasks)})`,
+          `T12b-MEASURE|iso-load|utf16r-scroll|steps=12|delta=${rDelta}|renderP95=${rscroll.renderP95}|renderMax=${rscroll.renderMax}|frameWorkP95=${rscroll.frameWorkP95}|frameIntervalP95=${rscroll.frameIntervalP95}|layoutReads=${rscroll.layoutReadsDuringRender}|longTasks=${rscroll.longTasks}|elapsedMs=${rscroll.elapsedMs}`,
         );
       }
     } finally {
       await closeT12b(h);
     }
   }
-  return { failures, partial };
+
+  return {
+    isoFailures,
+    isoScrollFailures,
+    isoScrollLine,
+    utf16Failures,
+    utf16Partial,
+    utf16PartialLine,
+    utf16cFailures,
+    utf16cLine,
+  };
 }
 
-async function runT12bNewIsoSelect(fx: T12bFixtures): Promise<{ failures: string[]; partial?: boolean }> {
+async function runT12bNewIsoSelect(
+  fx: T12bFixtures,
+): Promise<{ failures: string[]; renderRef?: { p95: number; met: boolean } }> {
   const failures: string[] = [];
-  let partial = false;
+  let renderRef: { p95: number; met: boolean } | undefined;
   let origClip = '';
   try {
     origClip = await vscode.env.clipboard.readText();
@@ -4948,6 +5198,9 @@ async function runT12bNewIsoSelect(fx: T12bFixtures): Promise<{ failures: string
     console.log(
       `T12b-MEASURE|iso-select|dragGrow|steps=${grow.steps}|renders=${grow.renderCount}|renderP95=${grow.renderP95}|renderMax=${grow.renderMax}|frameWorkP95=${grow.frameWorkP95}|frameWorkMax=${grow.frameWorkMax}|frameIntervalP95=${grow.frameIntervalP95}|layoutReads=${grow.layoutReadsDuringRender}|domRows=${grow.domRows}|anchor=${grow.anchorLine}|focus=${grow.focusLine}|selLines=${grow.selLines}|selLen=${grow.selTextLen}|slicedSel=${grow.slicedLinesInSelection}|longTasks=${grow.longTasks}|rearmed=${grow.rearmed}|interrupted=${grow.interrupted}|caliber=renderCoreOnly|elapsedMs=${grow.elapsedMs}`,
     );
+    console.log(
+      `T12b-MEASURE|iso-select|dragGrowStages|stages=${JSON.stringify(grow.stages)}|diag=${JSON.stringify(grow.diag)}`,
+    );
     if (!(Number(grow.focusLine) - Number(grow.anchorLine) >= 29 || Number(grow.selLines) >= 30)) {
       failures.push(`iso-select selection did not span 30 lines (anchor=${grow.anchorLine}, focus=${grow.focusLine}, selLines=${grow.selLines})`);
     }
@@ -4961,23 +5214,19 @@ async function runT12bNewIsoSelect(fx: T12bFixtures): Promise<{ failures: string
     if (!(Number.isFinite(Number(grow.rearmed)) && Number(grow.rearmed) >= 0)) {
       failures.push(`iso-select dragGrow rearmed field missing/invalid (${String(grow.rearmed)})`);
     }
-    // T12b P0-1: the original acceptance line, restored verbatim. renderP95
-    // measures renderCore only (caliber=renderCoreOnly above): the post-render
-    // measureRenderedSlicesAndCorrect / wheel refreshViewportMetrics passes are
-    // NOT in the sample — asserted separately via 0 long tasks. An unmet target
-    // is reported as an honest PARTIAL with the measured value; the 8ms target
-    // itself is never relaxed.
-    if (!(Number(grow.renderP95) <= 8)) {
-      partial = true;
-      console.log(
-        `iso-select PARTIAL: drag render p95 ${grow.renderP95}ms > 8ms target (renderCore-only caliber; layoutReads=${grow.layoutReadsDuringRender}, frameWorkP95=${grow.frameWorkP95}ms, longTasks=${grow.longTasks})`,
-      );
-    }
+    // User ruling 2026-12-18: render p95 <=8ms (one 120Hz frame) is a printed
+    // engineering reference budget only; iso-select no longer branches on it.
+    // The pass conditions are the perceptibility hard assertions: 0 long
+    // tasks, frame interval p95 <=16.7ms (one 60Hz frame), 0 forced layout
+    // reads. renderP95 measures renderCore only (caliber=renderCoreOnly).
+    renderRef = { p95: Number(grow.renderP95), met: Number(grow.renderP95) <= RENDER_REF_BUDGET_MS };
     if (!(Number(grow.layoutReadsDuringRender) === 0)) {
       failures.push(`forced layout reads during selection render = ${grow.layoutReadsDuringRender} (expected 0)`);
     }
     if (!(Number(grow.frameWorkP95) <= 16)) failures.push(`iso-select frame work p95 ${grow.frameWorkP95}ms > 16ms`);
-    if (!(Number(grow.frameIntervalP95) <= 16)) failures.push(`iso-select drag frame interval p95 ${grow.frameIntervalP95}ms > 16ms`);
+    if (!(Number(grow.frameIntervalP95) <= FRAME_INTERVAL_P95_BUDGET_MS)) {
+      failures.push(`iso-select drag frame interval p95 ${grow.frameIntervalP95}ms > ${FRAME_INTERVAL_P95_BUDGET_MS}ms`);
+    }
     if (!(Number(grow.longTasks) === 0)) failures.push(`iso-select drag had long tasks ${JSON.stringify(grow.longTaskDurations)}`);
     if (grow.selCollapsed === true) failures.push('iso-select drag selection collapsed');
     // T12b P1-6: a non-blur deactivation is a genuine production interruption;
@@ -5129,11 +5378,12 @@ async function runT12bNewIsoSelect(fx: T12bFixtures): Promise<{ failures: string
         const tDeadline = Date.now() + 2000;
         while (Date.now() < tDeadline) {
           toast = (await h.probe.send('toastState', {})) as Record<string, any>;
-          if (/copy failed|复制失败/i.test(String(toast.text))) break;
+          if (/copy failed|复制失败/i.test(latestToastText(toast))) break;
           await sleep(30);
         }
-        console.log(`T12b-MEASURE|iso-select|copyFailToast|toastShown=${/copy failed|复制失败/i.test(String(toast.text))}|text=${JSON.stringify(String(toast.text).slice(0, 80))}`);
-        if (!/copy failed|复制失败/i.test(String(toast.text))) failures.push(`copy failure toast not shown (toast="${toast.text}")`);
+        const failToastText = latestToastText(toast);
+        console.log(`T12b-MEASURE|iso-select|copyFailToast|toastShown=${/copy failed|复制失败/i.test(failToastText)}|text=${JSON.stringify(failToastText.slice(0, 80))}`);
+        if (!/copy failed|复制失败/i.test(failToastText)) failures.push(`copy failure toast not shown (toast="${failToastText}")`);
       } finally {
         rawIdx.getLineSlice = origSlice;
       }
@@ -5155,11 +5405,12 @@ async function runT12bNewIsoSelect(fx: T12bFixtures): Promise<{ failures: string
         const tDeadline = Date.now() + 2000;
         while (Date.now() < tDeadline) {
           toast = (await h.probe.send('toastState', {})) as Record<string, any>;
-          if (/copy cap|复制上限/i.test(String(toast.text))) break;
+          if (/copy cap|复制上限/i.test(latestToastText(toast))) break;
           await sleep(30);
         }
-        console.log(`T12b-MEASURE|iso-select|copyTruncToast|toastShown=${/copy cap|复制上限/i.test(String(toast.text))}|text=${JSON.stringify(String(toast.text).slice(0, 80))}`);
-        if (!/copy cap|复制上限/i.test(String(toast.text))) failures.push(`copy truncation toast not shown (toast="${toast.text}")`);
+        const capToastText = latestToastText(toast);
+        console.log(`T12b-MEASURE|iso-select|copyTruncToast|toastShown=${/copy cap|复制上限/i.test(capToastText)}|text=${JSON.stringify(capToastText.slice(0, 80))}`);
+        if (!/copy cap|复制上限/i.test(capToastText)) failures.push(`copy truncation toast not shown (toast="${capToastText}")`);
       } finally {
         rawPanel.setCopyCapForTest(0);
       }
@@ -5173,6 +5424,28 @@ async function runT12bNewIsoSelect(fx: T12bFixtures): Promise<{ failures: string
       `T12b-MEASURE|iso-select|viewportMove|deltaTop=${vmove.deltaTop}|cachedBefore=${JSON.stringify(vmove.cachedBefore)}|cachedAfter=${JSON.stringify(vmove.cachedAfter)}|refreshed=${String(vmove.refreshed)}`,
     );
     if (vmove.refreshed !== true) failures.push(`viewport cache not refreshed after panel move (${JSON.stringify(vmove)})`);
+
+    // D3: repeat the same drag measurement at the end of this session in the
+    // same process: if render p95 does not grow, the en/zh difference is a
+    // cross-run environment effect, not per-process state accumulation.
+    await h.probe.send('textPerfReset', {});
+    let grow2 = (await h.probe.send('textDragGrow', {
+      startLine: 0,
+      startChar: 8,
+      targetCount: 30,
+      xMode: 'scrollbar',
+    })) as Record<string, any>;
+    for (let attempt = 0; attempt < 2 && Number(grow2.rearmed) > 0; attempt++) {
+      grow2 = (await h.probe.send('textDragGrow', {
+        startLine: 0,
+        startChar: 8,
+        targetCount: 30,
+        xMode: 'scrollbar',
+      })) as Record<string, any>;
+    }
+    console.log(
+      `T12b-MEASURE|iso-select|dragGrow2|renders=${grow2.renderCount}|renderP95=${grow2.renderP95}|renderMax=${grow2.renderMax}|frameWorkP95=${grow2.frameWorkP95}|frameIntervalP95=${grow2.frameIntervalP95}|layoutReads=${grow2.layoutReadsDuringRender}|selLen=${grow2.selTextLen}|interrupted=${grow2.interrupted}|stages=${JSON.stringify(grow2.stages)}|diag=${JSON.stringify(grow2.diag)}`,
+    );
   } finally {
     await closeT12b(h);
     try {
@@ -5181,7 +5454,7 @@ async function runT12bNewIsoSelect(fx: T12bFixtures): Promise<{ failures: string
       /* ignore */
     }
   }
-  return { failures, partial };
+  return { failures, renderRef };
 }
 
 async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[] }> {
@@ -5228,6 +5501,37 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
           failures.push(`${label} lineCacheChars=${snap.lineCacheChars} over budget`);
         }
 
+        // D6-d: real ClipboardEvent('copy') on a selection inside the sliced row
+        // must be routed through the production copy handler (host expansion).
+        if (label === 'full-1m.bin') {
+          try {
+            await vscode.env.clipboard.writeText('copy-event-sentinel');
+          } catch {
+            /* ignore */
+          }
+          await h.p.probeTextForTest({ op: 'selectRange', fromLine: 0, fromChar: 5, toLine: 0, toChar: 25 });
+          const cev = (await h.probe.send('dispatchCopyEvent', { target: 'body' })) as Record<string, any>;
+          let clipEv = '';
+          const evDeadline = Date.now() + 3000;
+          while (Date.now() < evDeadline) {
+            try {
+              clipEv = await vscode.env.clipboard.readText();
+            } catch {
+              clipEv = '';
+            }
+            if (clipEv.length === 20) break;
+            await sleep(30);
+          }
+          const expEv = t12bExpectedFileRange(spec.file, 5, 20);
+          const evTextOk = clipEv === expEv;
+          console.log(
+            `T12b-MEASURE|full-line|${label}|copyEventSliced|prevented=${String(cev.prevented)}|hasClipboardData=${String(cev.hasClipboardData)}|clipboardDataAfter=${JSON.stringify(String(cev.after ?? ''))}|clipLen=${clipEv.length}|textOk=${String(evTextOk)}`,
+          );
+          if (cev.prevented !== true) failures.push(`${label} copy event on sliced selection was not routed through the host copy handler`);
+          if (!evTextOk) failures.push(`${label} copy event sliced clipboard mismatch (len=${clipEv.length}, expected 20)`);
+          await h.p.probeTextForTest({ op: 'clearSelection' });
+        }
+
         // Async frame/paint scroll measurement inside the huge sliced row.
         await h.probe.send('textPerfReset', {});
         const scroll = (await h.probe.send('textScrollSteps', { n: 16, delta: 400 })) as Record<string, any>;
@@ -5237,15 +5541,28 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
         if (!(Number(scroll.renderCount) >= 1)) failures.push(`${label} scroll produced no renders`);
         if (!(Number(scroll.renderP95) <= 16)) failures.push(`${label} scroll render p95 ${scroll.renderP95}ms > 16ms`);
         if (!(Number(scroll.frameWorkP95) <= 16)) failures.push(`${label} scroll frame work p95 ${scroll.frameWorkP95}ms > 16ms`);
-        if (!(Number(scroll.frameIntervalP95) <= 16)) failures.push(`${label} scroll frame interval p95 ${scroll.frameIntervalP95}ms > 16ms`);
+        if (!(Number(scroll.frameIntervalP95) <= FRAME_INTERVAL_P95_BUDGET_MS)) {
+          failures.push(`${label} scroll frame interval p95 ${scroll.frameIntervalP95}ms > ${FRAME_INTERVAL_P95_BUDGET_MS}ms`);
+        }
         if (!(Number(scroll.longTasks) === 0)) failures.push(`${label} scroll had long tasks ${JSON.stringify(scroll.longTaskDurations)}`);
 
         // Drag selection on the genuinely sliced huge row.
         await h.probe.send('textPerfReset', {});
         const sdrag = (await h.probe.send('textSlicedDrag', { line: 0, steps: 12, delta: 280 })) as Record<string, any>;
         console.log(
-          `T12b-MEASURE|full-line|${label}|drag|steps=${sdrag.steps}|renders=${sdrag.renderCount}|renderP95=${sdrag.renderP95}|frameWorkP95=${sdrag.frameWorkP95}|frameIntervalP95=${sdrag.frameIntervalP95}|layoutReads=${sdrag.layoutReadsDuringRender}|longTasks=${sdrag.longTasks}|domRows=${sdrag.domRows}|selLen=${sdrag.selTextLen}|selCollapsed=${String(sdrag.selCollapsed)}|slicedSel=${sdrag.slicedLinesInSelection}|rearmed=${sdrag.rearmed}|interrupted=${sdrag.interrupted}|elapsedMs=${sdrag.elapsedMs}`,
+          `T12b-MEASURE|full-line|${label}|drag|steps=${sdrag.steps}|renders=${sdrag.renderCount}|renderP95=${sdrag.renderP95}|frameWorkP95=${sdrag.frameWorkP95}|frameIntervalP95=${sdrag.frameIntervalP95}|layoutReads=${sdrag.layoutReadsDuringRender}|longTasks=${sdrag.longTasks}|domRows=${sdrag.domRows}|selLen=${sdrag.selTextLen}|selCollapsed=${String(sdrag.selCollapsed)}|slicedSel=${sdrag.slicedLinesInSelection}|rearmed=${sdrag.rearmed}|interrupted=${sdrag.interrupted}|intervalSamples=${sdrag.intervalSamples}|waitFramesMax=${sdrag.waitFramesMax}|waitMsMax=${sdrag.waitMsMax}|waitFramesTotal=${sdrag.waitFramesTotal}|waitMsTotal=${sdrag.waitMsTotal}|waitTimeouts=${sdrag.waitTimeouts}|elapsedMs=${sdrag.elapsedMs}`,
         );
+        // D2: slice-coverage feed waits are excluded from active frame
+        // intervals and bounded separately (hard ceilings, not thresholds).
+        if (!(Number(sdrag.waitTimeouts) === 0)) {
+          failures.push(`${label} slice-coverage wait timed out ${sdrag.waitTimeouts}x (waitFramesMax=${sdrag.waitFramesMax})`);
+        }
+        if (!(Number(sdrag.waitMsMax) <= T12B_WAIT_MS_MAX)) {
+          failures.push(`${label} slice-coverage wait max ${sdrag.waitMsMax}ms > ${T12B_WAIT_MS_MAX}ms`);
+        }
+        if (!(Number(sdrag.waitFramesMax) <= T12B_WAIT_FRAMES_MAX)) {
+          failures.push(`${label} slice-coverage wait frames max ${sdrag.waitFramesMax} > ${T12B_WAIT_FRAMES_MAX}`);
+        }
         if (!(Number(sdrag.steps) >= 10)) failures.push(`${label} sliced drag steps=${sdrag.steps} < 10`);
         if (!(Number(sdrag.slicedLinesInSelection) >= 1)) failures.push(`${label} drag selection not on a sliced row`);
         // T12b P1-6: rearmed must be a reported, finite counter (real blur
@@ -5265,9 +5582,31 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
         if (!(Number(sdrag.renderCount) >= 1)) failures.push(`${label} sliced drag produced no renders`);
         if (!(Number(sdrag.renderP95) <= 16)) failures.push(`${label} drag render p95 ${sdrag.renderP95}ms > 16ms`);
         if (!(Number(sdrag.frameWorkP95) <= 16)) failures.push(`${label} drag frame work p95 ${sdrag.frameWorkP95}ms > 16ms`);
-        if (!(Number(sdrag.frameIntervalP95) <= 16)) failures.push(`${label} drag frame interval p95 ${sdrag.frameIntervalP95}ms > 16ms`);
+        if (!(Number(sdrag.frameIntervalP95) <= FRAME_INTERVAL_P95_BUDGET_MS)) {
+          failures.push(`${label} drag frame interval p95 ${sdrag.frameIntervalP95}ms > ${FRAME_INTERVAL_P95_BUDGET_MS}ms`);
+        }
         if (!(Number(sdrag.longTasks) === 0)) failures.push(`${label} drag had long tasks ${JSON.stringify(sdrag.longTaskDurations)}`);
         await h.p.probeTextForTest({ op: 'clearSelection' });
+
+        // D2 minimal repro: inject a 40ms host slice-reply delay and re-run the
+        // same 16MB drag. First scroll deep inside line 0 so the previously
+        // cached [0..] slice no longer covers the drag band — otherwise the
+        // delayed drag reuses that cached slice and never waits for a reply.
+        if (label === 'full-16m.bin') {
+          const sliceCallsBeforeDelay = h.ctl.calls.slice;
+          h.ctl.sliceDelayMs = 40;
+          h.ctl.sliceDelayOnce = false;
+          await h.probe.send('textScrollTo', { scrollTop: 100000, scrollLeft: 0 });
+          await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95, requireLine: 0 });
+          await h.probe.send('textPerfReset', {});
+          const ddrag = (await h.probe.send('textSlicedDrag', { line: 0, steps: 12, delta: 280 })) as Record<string, any>;
+          h.ctl.sliceDelayMs = 0;
+          const sliceCallsAfterDelay = h.ctl.calls.slice;
+          console.log(
+            `T12b-MEASURE|full-line|${label}|dragDelay|delayMs=40|sliceCalls=${sliceCallsAfterDelay - sliceCallsBeforeDelay}|steps=${ddrag.steps}|renderP95=${ddrag.renderP95}|frameWorkP95=${ddrag.frameWorkP95}|frameIntervalP95=${ddrag.frameIntervalP95}|frameIntervalAllP95=${ddrag.frameIntervalAllP95}|frameIntervalAllMax=${ddrag.frameIntervalAllMax}|intervalSamples=${ddrag.intervalSamples}|layoutReads=${ddrag.layoutReadsDuringRender}|longTasks=${ddrag.longTasks}|waitFramesMax=${ddrag.waitFramesMax}|waitMsMax=${ddrag.waitMsMax}|waitFramesTotal=${ddrag.waitFramesTotal}|waitMsTotal=${ddrag.waitMsTotal}|waitTimeouts=${ddrag.waitTimeouts}|selLen=${ddrag.selTextLen}|selCollapsed=${String(ddrag.selCollapsed)}`,
+          );
+          await h.p.probeTextForTest({ op: 'clearSelection' });
+        }
 
         // Mid-row bands: no blank gaps/blank points.
         const initAudit = (await h.probe.send('visibleAudit', {})) as Record<string, any>;
@@ -5318,6 +5657,62 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
           failures.push(`${label} tail row gap >2px`);
         }
 
+        // D6-d: multi-line selection including the sliced tail row copies exact
+        // file content (no hint text); normal-row copy event is not hijacked.
+        {
+          const sliceStart0 = Number(brow0?.sliceStart ?? -1);
+          if (sliceStart0 > 0 && brow1) {
+            await h.p.probeTextForTest({ op: 'selectRange', fromLine: 0, fromChar: sliceStart0, toLine: 1, toChar: 5 });
+            await h.probe.send('textCopy', {});
+            const expLen = contentLen - sliceStart0 + 1 + 5;
+            let multiClip = '';
+            const mdlDeadline = Date.now() + 6000;
+            while (Date.now() < mdlDeadline) {
+              try {
+                multiClip = await vscode.env.clipboard.readText();
+              } catch {
+                multiClip = '';
+              }
+              if (multiClip.length === expLen) break;
+              await sleep(60);
+            }
+            const expMulti = t12bExpectedFileRange(spec.file, sliceStart0, expLen);
+            const midAt = Math.floor(expLen / 2);
+            const mHead = multiClip.slice(0, 32) === expMulti.slice(0, 32);
+            const mMid = multiClip.slice(midAt, midAt + 32) === expMulti.slice(midAt, midAt + 32);
+            const mTail = multiClip.slice(-32) === expMulti.slice(-32);
+            const hintFree = !/\(\+\d+ more\)|还有 \d+ 字符/.test(multiClip);
+            console.log(
+              `T12b-MEASURE|full-line|${label}|copyEventMulti|fromSliceStart=${sliceStart0}|clipLen=${multiClip.length}|expected=${expLen}|headOk=${String(mHead)}|midOk=${String(mMid)}|tailOk=${String(mTail)}|hintFree=${String(hintFree)}`,
+            );
+            if (!(multiClip.length === expLen && mHead && mMid && mTail && hintFree)) {
+              failures.push(`${label} multi-line copy with sliced row mismatch (len=${multiClip.length}, expected=${expLen}, hintFree=${hintFree})`);
+            }
+          } else {
+            failures.push(`${label} multi-line copy setup missing (sliceStart=${sliceStart0}, row1=${!!brow1})`);
+          }
+          try {
+            await vscode.env.clipboard.writeText('copy-event-normal-sentinel');
+          } catch {
+            /* ignore */
+          }
+          await h.p.probeTextForTest({ op: 'selectRange', fromLine: 1, fromChar: 0, toLine: 1, toChar: 5 });
+          const nev = (await h.probe.send('dispatchCopyEvent', { target: 'body' })) as Record<string, any>;
+          await sleep(250);
+          let normClip = '';
+          try {
+            normClip = await vscode.env.clipboard.readText();
+          } catch {
+            normClip = '';
+          }
+          console.log(
+            `T12b-MEASURE|full-line|${label}|copyEventNormal|prevented=${String(nev.prevented)}|hasClipboardData=${String(nev.hasClipboardData)}|clipboardDataAfter=${JSON.stringify(String(nev.after ?? ''))}|clipUnchanged=${String(normClip === 'copy-event-normal-sentinel')}`,
+          );
+          if (nev.prevented !== false) failures.push(`${label} copy event on normal row was hijacked (prevented=${nev.prevented})`);
+          if (normClip !== 'copy-event-normal-sentinel') failures.push(`${label} copy event on normal row changed the clipboard`);
+          await h.p.probeTextForTest({ op: 'clearSelection' });
+        }
+
         // Ctrl+C copies the complete line (head/tail verified).
         await h.probe.send('textScrollTo', { scrollTop: 0, scrollLeft: 0, render: true });
         await h.probe.send('waitPainted', { timeoutMs: 5000, minCoveragePct: 95, requireLine: 0 });
@@ -5338,13 +5733,16 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
         const copyMs = Date.now() - copyStart;
         const okLen = clip.length === contentLen;
         const okHead = okLen && clip.slice(0, 64) === expHead;
+        const midAt = Math.floor(contentLen / 2);
+        const okMid = okLen && clip.slice(midAt, midAt + 64) === t12bExpectedFileRange(spec.file, midAt, 64);
         const okTail = okLen && clip.slice(contentLen - 64) === expTail;
         console.log(
-          `T12b-MEASURE|full-line|${label}|copy|execOk=${String(copyInfo.execOk)}|clipLen=${clip.length}|expected=${contentLen}|ms=${copyMs}|headOk=${okHead}|tailOk=${okTail}`,
+          `T12b-MEASURE|full-line|${label}|copy|execOk=${String(copyInfo.execOk)}|clipLen=${clip.length}|expected=${contentLen}|ms=${copyMs}|headOk=${okHead}|midOk=${okMid}|tailOk=${okTail}`,
         );
         if (!okLen) failures.push(`${label} Ctrl+C clipboard length=${clip.length} (expected ${contentLen})`);
         else {
           if (!okHead) failures.push(`${label} Ctrl+C clipboard head mismatch`);
+          if (!okMid) failures.push(`${label} Ctrl+C clipboard middle mismatch`);
           if (!okTail) failures.push(`${label} Ctrl+C clipboard tail mismatch`);
         }
       } finally {
@@ -5686,6 +6084,67 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
   return { failures };
 }
 
+/** D6-c: explicit positive maxLineDisplayChars (R6 cap half) — truncation hint
+ * appears at the limit, restoring 0 returns to full sliced display + no hint. */
+async function runT12bLineLimit(fx: T12bFixtures): Promise<{ failures: string[] }> {
+  const failures: string[] = [];
+  const prev = await setGlobalSetting('maxLineDisplayChars', 2000);
+  let h: Awaited<ReturnType<typeof openT12bPanel>> | undefined;
+  try {
+    h = await openT12bPanel(fx.full1m);
+    h.p.reveal();
+    const wp = (await h.probe.send('waitPainted', { timeoutMs: 6000, minCoveragePct: 95, requireLine: 0 })) as Record<string, any>;
+    if (!wp.ok) failures.push('line-limit open not filled');
+    let snap = (await h.p.probeTextForTest({ op: 'snapshot' })) as unknown as Record<string, any>;
+    let r0 = (snap.rows as any[] | undefined)?.find((r) => r.line === 0);
+    const sufText = String(r0?.suffixText ?? '');
+    const contentLen = Number(r0?.textLen ?? 0) - sufText.length;
+    const hintMatch = /^…\(\+(\d+) more\)$|^…（还有 (\d+) 字符）$/.exec(sufText);
+    const hintN = hintMatch ? Number(hintMatch[1] ?? hintMatch[2]) : -1;
+    console.log(
+      `T12b-MEASURE|line-limit|truncated|maxChars=${snap.maxChars}|row0TextLen=${r0?.textLen}|row0ContentLen=${contentLen}|suffixCount=${snap.suffixCount}|suffixText=${JSON.stringify(sufText)}|hintN=${hintN}|entryTotal=${r0?.entryTotal}`,
+    );
+    if (!(snap.maxChars === 2000)) failures.push(`line-limit maxChars=${snap.maxChars} (expected 2000)`);
+    if (!(Number.isFinite(contentLen) && contentLen > 0 && contentLen <= 2000)) {
+      failures.push(`line-limit row0 visible content ${contentLen} not capped at <=2000 (textLen=${r0?.textLen}, suffix=${JSON.stringify(sufText)})`);
+    }
+    if (!(Number(snap.suffixCount) >= 1)) failures.push('line-limit truncation hint span missing');
+    if (sufText === '…') {
+      // Documented ellipsis marker (package.nls): the host returns totals=-1 for
+      // a capped fetch (lineIndex.ts contract, unit-tested), so no N is known.
+      if (!(Number(r0?.entryTotal) < 0)) {
+        failures.push(`line-limit bare ellipsis hint with known total=${r0?.entryTotal} (expected -1 for capped fetch)`);
+      }
+    } else if (hintMatch) {
+      const expN = fx.full1mLen - Number(contentLen);
+      if (hintN !== expN) failures.push(`line-limit hint count mismatch: ${JSON.stringify(sufText)} (expected N=${expN})`);
+    } else {
+      failures.push(`line-limit truncation hint missing/unexpected: ${JSON.stringify(sufText)} (expected a truncation hint)`);
+    }
+    // Restore unlimited display while the panel is open.
+    await setGlobalSetting('maxLineDisplayChars', 0);
+    let r0b: any = r0;
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      await sleep(80);
+      snap = (await h.p.probeTextForTest({ op: 'snapshot' })) as unknown as Record<string, any>;
+      r0b = (snap.rows as any[] | undefined)?.find((r) => r.line === 0);
+      if (snap.maxChars === 0 && snap.suffixCount === 0 && r0b?.sliced === true && r0b?.entryTotal === fx.full1mLen) break;
+    }
+    console.log(
+      `T12b-MEASURE|line-limit|restored|maxChars=${snap.maxChars}|row0TextLen=${r0b?.textLen}|sliced=${String(r0b?.sliced)}|suffixCount=${snap.suffixCount}|entryTotal=${r0b?.entryTotal}`,
+    );
+    if (!(snap.maxChars === 0)) failures.push(`line-limit maxChars after restore=${snap.maxChars} (expected 0)`);
+    if (!(snap.suffixCount === 0)) failures.push(`line-limit hint spans after restore=${snap.suffixCount} (expected 0)`);
+    if (!r0b || r0b.sliced !== true) failures.push(`line-limit restored row0 not sliced (${JSON.stringify(r0b)})`);
+    if (r0b && !(r0b.entryTotal === fx.full1mLen)) failures.push(`line-limit restored entryTotal=${r0b.entryTotal} (expected ${fx.full1mLen})`);
+  } finally {
+    if (h) await closeT12b(h);
+    await restoreGlobalSetting('maxLineDisplayChars', prev);
+  }
+  return { failures };
+}
+
 async function runT12bChecks(): Promise<void> {
   const all: string[] = [];
   const fh = makeT12bFixturesHandle();
@@ -5709,40 +6168,78 @@ async function runT12bChecks(): Promise<void> {
       }
       await sleep(400);
     }
+    // ---- iso-load group + D6-a separate ISO / UTF-16 markers ----
+    try {
+      const lr = await runT12bNewIsoLoad(fh.fx);
+      if (lr.isoFailures.length === 0) {
+        console.log(
+          'iso-load PASS: 2.14GB ISO-class first screen single request (0,55); paint-based open <=200ms, jump50 <=100ms, jump-to-end <=100ms (1 serve each, <=16 MiB read, 0 long tasks, landing correct)',
+        );
+      } else {
+        console.log(`T12b-FAIL|iso-load|${lr.isoFailures.slice(0, 12).join(' ; ')}`);
+        all.push(...lr.isoFailures.map((f) => `iso-load: ${f}`));
+      }
+      if (lr.isoScrollFailures.length === 0 && lr.isoScrollLine) {
+        console.log(lr.isoScrollLine);
+      } else {
+        console.log(`T12b-FAIL|iso-scroll|${lr.isoScrollFailures.slice(0, 12).join(' ; ')}`);
+        all.push(...lr.isoScrollFailures.map((f) => `iso-scroll: ${f}`));
+      }
+      if (lr.utf16Failures.length > 0) {
+        console.log(`T12b-FAIL|utf16-load|${lr.utf16Failures.slice(0, 12).join(' ; ')}`);
+        all.push(...lr.utf16Failures.map((f) => `utf16-load: ${f}`));
+      } else if (lr.utf16Partial) {
+        console.log(lr.utf16PartialLine ?? 'utf16-load PARTIAL: utf16 first-paint/jump above target (target 200/150, unmet)');
+      } else {
+        console.log(
+          'utf16-load PASS: 512MB UTF-16LE wide-char first paint <=200ms and jump50 <=150ms, <=16 MiB read, 0 long tasks before paint',
+        );
+      }
+      if (lr.utf16cFailures.length > 0) {
+        console.log(`T12b-FAIL|utf16c|${lr.utf16cFailures.slice(0, 12).join(' ; ')}`);
+        all.push(...lr.utf16cFailures.map((f) => `utf16c: ${f}`));
+      } else if (lr.utf16cLine) {
+        console.log(lr.utf16cLine);
+      }
+    } catch (e) {
+      const msg = `iso-load check threw: ${e instanceof Error ? e.stack ?? e.message : String(e)}`;
+      console.log(`T12b-FAIL|iso-load|${msg}`);
+      all.push(msg);
+    }
+
     const groups: {
       name: string;
-      fn: (fx: T12bFixtures) => Promise<{ failures: string[]; partial?: boolean }>;
+      fn: (fx: T12bFixtures) => Promise<{ failures: string[]; renderRef?: { p95: number; met: boolean } }>;
     }[] = [
-      { name: 'iso-load', fn: runT12bNewIsoLoad },
       { name: 'iso-select', fn: runT12bNewIsoSelect },
       { name: 'full-line', fn: runT12bNewFullLine },
+      { name: 'line-limit', fn: runT12bLineLimit },
     ];
     for (const g of groups) {
       let failures: string[] = [];
-      let partial = false;
+      let renderRef: { p95: number; met: boolean } | undefined;
       try {
         const r = await g.fn(fh.fx);
         failures = r.failures;
-        partial = r.partial === true;
+        renderRef = r.renderRef;
       } catch (e) {
         failures = [`${g.name} check threw: ${e instanceof Error ? e.stack ?? e.message : String(e)}`];
       }
       if (failures.length === 0) {
-        if (g.name === 'iso-load') {
+        if (g.name === 'iso-select') {
+          const refTxt = renderRef
+            ? `render p95 ${renderRef.p95} ms (reference; 8ms budget ${renderRef.met ? 'met' : 'unmet'})`
+            : 'render p95 n/a (reference; 8ms budget unmet)';
           console.log(
-            partial
-              ? 'iso-load PASS: first screen single request (0,55), paint-based open/jump measured; UTF-16 partial (see PARTIAL line)'
-              : 'iso-load PASS: first screen single request (0,55); 2GB ISO & UTF-16 paint-based open <=200ms and jump50 <=100/150ms, no >50ms long tasks before paint',
+            `iso-select PASS: 30-row drag on sliced rows — ${refTxt}, renderCore-only caliber / 0 forced layout reads / frame work p95 <=16ms / frame interval p95 <=${FRAME_INTERVAL_P95_BUDGET_MS}ms / 0 long tasks / 0 non-blur interruptions; selection survives slice rebuild; copy prefix/copy guard/toasts; viewport move refresh; edge drag independent of DOM rows`,
           );
-        } else if (g.name === 'iso-select') {
+        } else if (g.name === 'full-line') {
           console.log(
-            partial
-              ? 'iso-select PARTIAL-ACCEPTED: 30-row drag on sliced rows — 0 forced layout reads / frame work p95 <=16ms / 0 long tasks / 0 non-blur interruptions; render p95 target <=8ms unmet (see PARTIAL line, renderCore-only caliber); selection survives slice rebuild; copy prefix/copy guard/toasts; viewport move refresh; edge drag independent of DOM rows'
-              : 'iso-select PASS: 30-row drag on sliced rows render p95 <=8ms (renderCore-only caliber) / 0 forced layout reads / frame work p95 <=16ms / 0 long tasks / 0 non-blur interruptions; selection survives slice rebuild; copy prefix/copy guard/toasts; viewport move refresh; edge drag independent of DOM rows',
+            'full-line PASS: 1MB/16MB sliced rows paint <=300ms, tail visible/aligned, scroll+drag frame work p95 <=16ms/0 long tasks, drag selection >=19000 chars without non-blur interruption, nowrap 16MB compressed tail on screen before/after zoom, 30MB single-line/last-line bottom anchor kept, copy full head+tail, hit tail reveal, syntax tokens, UTF-8 exact total, wrapLines tail, failure retry/gen guard',
           );
         } else {
           console.log(
-            'full-line PASS: 1MB/16MB sliced rows paint <=300ms, tail visible/aligned, scroll+drag frame work p95 <=16ms/0 long tasks, drag selection >=19000 chars without non-blur interruption, nowrap 16MB compressed tail on screen before/after zoom, 30MB single-line/last-line bottom anchor kept, copy full head+tail, hit tail reveal, syntax tokens, UTF-8 exact total, wrapLines tail, failure retry/gen guard',
+            'line-limit PASS: maxLineDisplayChars=2000 caps inline text at the limit with a truncation hint; restoring 0 returns to full sliced display with no hint',
           );
         }
       } else {

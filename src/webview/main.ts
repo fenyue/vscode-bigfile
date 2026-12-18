@@ -230,6 +230,11 @@ interface LineEntry {
    * (T12b P1-12). Kept off lineOffsets — a lone write would punch holes into
    * the wrap layout's prefix-sum tables. */
   nextOffset?: number;
+  /** Memoized textColumns(entry.text)/length for entrySliceStats: textColumns
+   * iterates the slice codepoint-by-codepoint and entrySliceStats runs several
+   * times per rendered sliced row (renderCore hot path, D3), so the scan is
+   * done once per slice text + layout metrics. */
+  sliceColsCache?: { text: string; wide: number; tab: number; value: number };
 }
 
 interface Mark {
@@ -375,7 +380,16 @@ let hasSlicedLines = false;
 /** Total cached line text chars across lineCache (bounded, R6). */
 let lineCacheChars = 0;
 /** Optional render timing hook (set only by the test probe block). */
-let renderProfiler: { begin(): number; end(token: number, ms: number): void } | undefined;
+let renderProfiler:
+  | {
+      begin(): number;
+      end(token: number, ms: number): void;
+      /** Test-only renderCore stage boundary (D3 breakdown); undefined in prod. */
+      mark?(id: number): void;
+      /** Test-only per-render row counter (D3 breakdown); undefined in prod. */
+      count?(id: number): void;
+    }
+  | undefined;
 /** Optional post-render hook (test probe first-paint timeline); undefined in prod. */
 let probeRenderHook: ((renderMs: number) => void) | undefined;
 /** Pending search-hit reveal inside a sliced line (gotoOffset undisplayed tail). */
@@ -1544,10 +1558,18 @@ function entrySliceStats(entry: LineEntry): SliceStats {
   const bytes = Math.max(0, entry.contentBytes ?? 0);
   let colsPerChar = entry.colsPerChar;
   if (entry.text.length > 0) {
-    const measured = textColumns(entry.text, wideColsPerChar, tabSize) / entry.text.length;
-    if (Number.isFinite(measured) && measured > 0) {
-      colsPerChar = Math.max(0.25, Math.min(4, measured));
+    // Memoize textColumns on the entry: it scans the slice codepoint-by-codepoint
+    // and entrySliceStats runs several times per sliced row per render.
+    const cache = entry.sliceColsCache;
+    let measuredCols: number;
+    if (cache && cache.text === entry.text && cache.wide === wideColsPerChar && cache.tab === tabSize) {
+      measuredCols = cache.value;
+    } else {
+      const measured = textColumns(entry.text, wideColsPerChar, tabSize) / entry.text.length;
+      measuredCols = Number.isFinite(measured) && measured > 0 ? Math.max(0.25, Math.min(4, measured)) : 0;
+      entry.sliceColsCache = { text: entry.text, wide: wideColsPerChar, tab: tabSize, value: measuredCols };
     }
+    if (measuredCols > 0) colsPerChar = measuredCols;
   }
   if (colsPerChar === undefined) {
     colsPerChar =
@@ -3332,7 +3354,6 @@ function virtualRowAtContentY(contentY: number): number | null {
  */
 function blankBandSliceEndpoint(
   target: { ct: HTMLElement },
-  entry: LineEntry,
   cy: number,
 ): number | null {
   const sl = target.ct.querySelector('.sl') as HTMLElement | null;
@@ -3409,8 +3430,15 @@ function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: nu
       // row's first chars (rev4 full-1m sliced drag: anchor@5 + focus@0 =
       // selLen=5 with no blur/interruption). Clamp a container hit by geometry
       // instead: below the slice band -> its last char, above -> its first.
+      // Residual collapse window (accepted, D5): when the hit is INSIDE the
+      // nominal slice band but .sl has no text yet (transient between row
+      // creation and the slice reply render), blankBandSliceEndpoint returns
+      // null and child-index 0 stands. It cannot persist a wrong endpoint: the
+      // next slice reply/render rebuilds the row and restoreTextSelection
+      // re-derives the endpoint from the saved char, and the drag probe waits
+      // until the slice covers the hit point before each move.
       if (local !== null && local === 0 && rowEntry?.sliced === true) {
-        const clamped = blankBandSliceEndpoint(target, rowEntry, cy);
+        const clamped = blankBandSliceEndpoint(target, cy);
         if (clamped !== null) local = clamped;
       }
       if (local !== null) {
@@ -4230,7 +4258,9 @@ function renderCoreImpl(): void {
   // keep tracking endpoints during drags too so a slice reply/late batch that
   // rebuilds an endpoint row can restore the native selection instead of
   // letting it collapse (T12b fatal item 5 / item 9).
+  renderProfiler?.mark?.(1);
   const capturedSel = captureTextSelection();
+  renderProfiler?.mark?.(0);
   const savedSel = pendingSelRestore ?? capturedSel;
   const selSpan = savedSel
     ? {
@@ -4271,6 +4301,7 @@ function renderCoreImpl(): void {
   const measureAll = wrapMeasureAll;
   wrapMeasureAll = false;
   for (let i = lo; i < hi; i++) {
+    renderProfiler?.count?.(0);
     const entry = lineCache.get(i);
     if (!entry) missing = true;
     let r = rowEls.get(i);
@@ -4289,15 +4320,23 @@ function renderCoreImpl(): void {
       wireRowEdit(i, r);
       createdAny = true;
       changedRows.add(i);
+      renderProfiler?.count?.(1);
     }
     positionTextRow(i, r, first, baseTop);
-    if (fillRow(i, r, entry)) {
+    renderProfiler?.mark?.(2);
+    const filledRow = fillRow(i, r, entry);
+    renderProfiler?.mark?.(0);
+    renderProfiler?.count?.(filledRow ? 2 : 3);
+    if (filledRow) {
       anyFilled = true;
       changedRows.add(i);
     }
     if (entry?.sliced) {
+      renderProfiler?.count?.(5);
+      renderProfiler?.mark?.(3);
       positionSliceElement(r, entry);
       ensureSliceForLine(i, entry, first, baseTop, translateY);
+      renderProfiler?.mark?.(0);
     }
   }
   // Rows retained out of window by a live selection still follow the new
@@ -4305,23 +4344,36 @@ function renderCoreImpl(): void {
   if (selSpan) {
     for (const [line, r] of rowEls) {
       if (line < lo || line >= hi) {
+        renderProfiler?.count?.(4);
         positionTextRow(line, r, first, baseTop);
         const entry = lineCache.get(line);
-        if (fillRow(line, r, entry)) {
+        renderProfiler?.mark?.(2);
+        const filledRetained = fillRow(line, r, entry);
+        renderProfiler?.mark?.(0);
+        renderProfiler?.count?.(filledRetained ? 2 : 3);
+        if (filledRetained) {
           anyFilled = true;
           changedRows.add(line);
         }
         if (entry?.sliced) {
+          renderProfiler?.count?.(5);
+          renderProfiler?.mark?.(3);
           positionSliceElement(r, entry);
           ensureSliceForLine(line, entry, first, baseTop, translateY);
+          renderProfiler?.mark?.(0);
         }
       }
     }
   }
   if (wrapPerLine() && (measureAll || changedRows.size > 0)) {
+    renderProfiler?.mark?.(4);
     applyMeasuredWrapRows(changedRows, measureAll);
+    renderProfiler?.mark?.(0);
   }
+  renderProfiler?.mark?.(5);
   applyContentWidth();
+  renderProfiler?.mark?.(0);
+  renderProfiler?.mark?.(6);
   if (pendingSelRestore) {
     const need =
       selectionEndpointNeedsRestore(pendingSelRestore.anchor) ||
@@ -4330,6 +4382,7 @@ function renderCoreImpl(): void {
   } else if (capturedSel) {
     restoreTextSelectionIfNeeded(capturedSel);
   }
+  renderProfiler?.mark?.(0);
   if (missing) {
     let reqHi = hi;
     // First screen: ask for a full viewport's worth even when the pre-reveal
@@ -5795,6 +5848,8 @@ function buildTextProbeSnapshot(seq: number, errors: string[]): Record<string, u
       bottom: probeRound1(rect.bottom),
       textLen: text.length,
       textTail: text.slice(-64),
+      textHead: text.slice(0, 32),
+      suffixText: (r.ct.querySelector('.sfx') as HTMLElement | null)?.textContent ?? '',
       sliced: entry?.sliced === true,
       sliceStart: entry?.sliceStart ?? -1,
       sliceEnd: entry?.sliceEnd ?? -1,
@@ -7951,6 +8006,7 @@ function probeVisibleAudit(): Record<string, any> {
       left: probeRound(rr.left, 1),
       right: probeRound(rr.right, 1),
       textLen,
+      textTail: (content.textContent ?? '').slice(-32),
       sliced: entry?.sliced === true,
       sliceStart,
       sliceEnd,
@@ -8067,6 +8123,52 @@ function probeVisibleAudit(): Record<string, any> {
     };
     break;
   }
+  const rowKeys = Array.from(rowEls.keys()).sort((a, b) => a - b);
+  const briefLines =
+    rowKeys.length <= 12 ? rowKeys : rowKeys.slice(0, 6).concat(rowKeys.slice(-6));
+  const rowElsBrief = briefLines.map((line) => {
+    const rr = rowEls.get(line)!.root.getBoundingClientRect();
+    return {
+      line,
+      top: probeRound(rr.top, 1),
+      bottom: probeRound(rr.bottom, 1),
+      textLen: (rowEls.get(line)!.ct.textContent ?? '').length,
+    };
+  });
+  const firstNow = firstVisible();
+  const naturalWrap = wrapPerLine()
+    ? wrapSpacerHeight(rowTops, estRowH(), totalLines, WRAP_SPACER_MAX, lastLineSlotPx())
+    : 0;
+  // Probe-only diagnostics for jump/landing triage (never in production).
+  const diag = {
+    scrollTop: probeRound(scroller.scrollTop, 1),
+    scrollHeight: scroller.scrollHeight,
+    clientHeight: scroller.clientHeight,
+    viewportH,
+    unitRowH,
+    estRowH: probeRound(estRowH(), 2),
+    effectiveChars,
+    wrapPerLine: wrapPerLine(),
+    rowTopsLen: rowTops.length,
+    rowTopsTail: rowTops.length > 0 ? rowTops.slice(-2).map((v) => probeRound(v, 1)) : [],
+    naturalWrap: probeRound(naturalWrap, 1),
+    spacerH: probeRound(spacerH, 1),
+    firstNow,
+    firstTop: probeRound(scrollToY(firstNow), 1),
+    lastTop: probeRound(topOfLine(totalLines - 1, rowTops, estRowH()), 1),
+    lastRender: lastRenderGeom
+      ? {
+          first: lastRenderGeom.first,
+          translateY: probeRound(lastRenderGeom.translateY, 1),
+          lo: lastRenderGeom.lo,
+          hi: lastRenderGeom.hi,
+        }
+      : null,
+    rowsTransform: rowsEl.style.transform,
+    rowElsSize: rowEls.size,
+    rowElsBrief,
+    pendingJump: pendingWrapJumpLine ? { line: pendingWrapJumpLine.line } : null,
+  };
   return {
     viewport: {
       top: probeRound(viewTop, 1),
@@ -8104,6 +8206,7 @@ function probeVisibleAudit(): Record<string, any> {
     pendingHitReveal: pendingHitReveal ? { ...pendingHitReveal } : null,
     pendingMark: pendingMark ? { ...pendingMark } : null,
     effectiveChars,
+    diag,
   };
 }
 function probeAuditFilled(a: Record<string, any>, minCoveragePct: number): boolean {
@@ -8262,6 +8365,73 @@ let textPerfRenderMs: number[] = [];
 let textPerfFrameMs: number[] = [];
 let textPerfLayoutReads = 0;
 
+/** D3 renderCore stage breakdown (probe-only): ids match the mark() calls in
+ * renderCoreImpl; stage 0 is the residual "other" bucket (row removal,
+ * positionTextRow, transform, missing-row request, scheduling). */
+const STAGE_NAMES = ['other', 'selCapture', 'fillRow', 'slice', 'wrapMeasure', 'contentWidth', 'selRestore'];
+const STAGE_COUNT_NAMES = ['rowsLooped', 'rowsNew', 'fillChanged', 'fillUnchanged', 'rowsRetained', 'rowsSliced'];
+interface ProbeStageRender {
+  total: number;
+  stages: number[];
+  counts: number[];
+  created: number;
+  textWrites: number;
+  appends: number;
+}
+let probeStageRenders: ProbeStageRender[] = [];
+let probeStageOpen = -1;
+let probeStageLast = 0;
+let probeStageCurStages: number[] = new Array(STAGE_NAMES.length).fill(0);
+let probeStageCurCounts: number[] = new Array(STAGE_COUNT_NAMES.length).fill(0);
+
+function textPerfStageSummary(): Record<string, unknown> {
+  const recs = probeStageRenders;
+  const n = recs.length;
+  if (n === 0) return { renders: 0 };
+  const sorted = recs.slice().sort((a, b) => a.total - b.total);
+  const p95 = sorted[Math.min(n - 1, Math.floor(0.95 * (n - 1)))];
+  const stagesAvg: Record<string, number> = {};
+  const stagesAtP95: Record<string, number> = {};
+  for (let k = 0; k < STAGE_NAMES.length; k++) {
+    stagesAvg[STAGE_NAMES[k]] = +(recs.reduce((s, r) => s + r.stages[k], 0) / n).toFixed(3);
+    stagesAtP95[STAGE_NAMES[k]] = +(p95.stages[k] ?? 0).toFixed(3);
+  }
+  const countSums = new Array<number>(STAGE_COUNT_NAMES.length).fill(0);
+  let created = 0;
+  let textWrites = 0;
+  let appends = 0;
+  for (const r of recs) {
+    for (let k = 0; k < countSums.length; k++) countSums[k] += r.counts[k];
+    created += r.created;
+    textWrites += r.textWrites;
+    appends += r.appends;
+  }
+  const countsAvg: Record<string, number> = {};
+  STAGE_COUNT_NAMES.forEach((name, k) => {
+    countsAvg[name] = +(countSums[k] / n).toFixed(2);
+  });
+  return {
+    renders: n,
+    totalAtP95: +p95.total.toFixed(3),
+    stagesAtP95,
+    stagesAvg,
+    countsAvg,
+    nodesAtP95: { created: p95.created, textWrites: p95.textWrites, appends: p95.appends },
+    nodesAvg: { created: +(created / n).toFixed(2), textWrites: +(textWrites / n).toFixed(2), appends: +(appends / n).toFixed(2) },
+  };
+}
+
+function probePerfDiag(): Record<string, unknown> {
+  const mem = (performance as unknown as { memory?: { usedJSHeapSize?: number } }).memory;
+  return {
+    uptimeMs: probeRound(performance.now()),
+    domNodes: document.getElementsByTagName('*').length,
+    lineCache: lineCache.size,
+    rowEls: rowEls.size,
+    heapMB: mem && typeof mem.usedJSHeapSize === 'number' ? Math.round(mem.usedJSHeapSize / 1048576) : -1,
+  };
+}
+
 function textPerfReads(c: BinaryProbeCounts): number {
   return (
     c.readClientHeight +
@@ -8293,6 +8463,8 @@ function textPerfResetState(): void {
   textPerfRenderMs = [];
   textPerfFrameMs = [];
   textPerfLayoutReads = 0;
+  probeStageRenders = [];
+  probeStageOpen = -1;
   probeMonitorPaused = true;
 }
 
@@ -8316,12 +8488,40 @@ renderProfiler = {
   begin(): number {
     binaryProbeCounts = emptyBinaryProbeCounts();
     textRenderActive = true;
+    probeStageCurStages = new Array(STAGE_NAMES.length).fill(0);
+    probeStageCurCounts = new Array(STAGE_COUNT_NAMES.length).fill(0);
+    probeStageOpen = -1;
+    probeStageLast = performance.now();
     return 0;
   },
   end(_token: number, ms: number): void {
+    const endNow = performance.now();
+    if (probeStageOpen >= 1) probeStageCurStages[probeStageOpen] += endNow - probeStageLast;
+    probeStageOpen = -1;
     textRenderActive = false;
     textPerfRenderMs.push(ms);
     textPerfLayoutReads += textPerfReads(binaryProbeCounts);
+    let stageSum = 0;
+    for (let k = 1; k < STAGE_NAMES.length; k++) stageSum += probeStageCurStages[k];
+    const stages = probeStageCurStages.slice();
+    stages[0] = Math.max(0, ms - stageSum);
+    probeStageRenders.push({
+      total: ms,
+      stages,
+      counts: probeStageCurCounts.slice(),
+      created: binaryProbeCounts.created,
+      textWrites: binaryProbeCounts.rowTextWrites,
+      appends: binaryProbeCounts.rowAppends,
+    });
+  },
+  mark(id: number): void {
+    const now = performance.now();
+    if (probeStageOpen >= 1) probeStageCurStages[probeStageOpen] += now - probeStageLast;
+    probeStageOpen = id >= 1 && id < STAGE_NAMES.length ? id : -1;
+    probeStageLast = now;
+  },
+  count(id: number): void {
+    if (id >= 0 && id < probeStageCurCounts.length) probeStageCurCounts[id]++;
   },
 };
 
@@ -8605,6 +8805,8 @@ async function textPerfDragGrow(params: Record<string, unknown>): Promise<Record
     sliceRepliesApplied,
     elapsedMs: probeRound(now - actionStart),
     interrupted,
+    stages: textPerfStageSummary(),
+    diag: probePerfDiag(),
   };
   } finally {
     window.removeEventListener('blur', probeBlurListener, true);
@@ -8656,10 +8858,18 @@ async function textPerfSlicedDrag(params: Record<string, unknown>): Promise<Reco
   const actionStart = performance.now();
   const frameWork: number[] = [];
   const frameIntervals: number[] = [];
+  const frameIntervalsAll: number[] = [];
   let prevTs = await probeRaf();
+  let prevStepWaited = false;
   let missedTargets = 0;
   let rearmed = 0;
   let interrupted = 0;
+  let waitFramesMax = 0;
+  let waitMsMax = 0;
+  let waitFramesTotal = 0;
+  let waitMsTotal = 0;
+  let waitTimeouts = 0;
+  const PROBE_SLICE_WAIT_MAX_FRAMES = 300;
   // Blur-gated re-arm, same rule as textPerfDragGrow (T12b P1-6): only a real
   // window blur justifies re-arming; anything else is a genuine interruption
   // and aborts the measurement instead of masking it.
@@ -8669,12 +8879,27 @@ async function textPerfSlicedDrag(params: Record<string, unknown>): Promise<Reco
     blurEvents++;
   };
   window.addEventListener('blur', probeBlurListener, true);
+  const hitCovered = (): boolean => {
+    const rNow = rowEls.get(line);
+    const slNow = rNow ? (rNow.ct.querySelector('.sl') as HTMLElement | null) : null;
+    if (!slNow || (slNow.textContent ?? '').length === 0) return false;
+    const sr = slNow.getBoundingClientRect();
+    const px = viewportClientLeft + viewportW - 2; // clamped caret x (right-1 zone)
+    const py = viewportClientTop + Math.floor(viewportH * 0.5);
+    return py >= sr.top - 1 && py <= sr.bottom + 1 && px <= sr.right + 1;
+  };
   try {
     for (let i = 0; i < steps; i++) {
       await new Promise<void>((resolve) => {
         requestAnimationFrame((ts) => {
-          frameIntervals.push(ts - prevTs);
+          // D2: an interval spanning a slice-coverage wait is NOT a rendered
+          // frame gap — the wait is reported separately (waitFramesMax /
+          // waitMsMax / waitTimeouts). Only consecutive active frames count.
+          // frameIntervalsAll keeps the raw consecutive-rAF gaps for evidence.
+          if (!prevStepWaited) frameIntervals.push(ts - prevTs);
+          frameIntervalsAll.push(ts - prevTs);
           prevTs = ts;
+          prevStepWaited = false;
           const t0 = performance.now();
           setScrollerTop(scroller.scrollTop + delta);
           render();
@@ -8718,16 +8943,54 @@ async function textPerfSlicedDrag(params: Record<string, unknown>): Promise<Reco
       // Wait (bounded, outside the measured frame) until the rendered slice
       // actually covers the hit point; covered-hit moves keep the benchmark
       // representative of a real feed-paced drag.
-      const hitCovered = (): boolean => {
-        const rNow = rowEls.get(line);
-        const slNow = rNow ? (rNow.ct.querySelector('.sl') as HTMLElement | null) : null;
-        if (!slNow || (slNow.textContent ?? '').length === 0) return false;
-        const sr = slNow.getBoundingClientRect();
-        const px = viewportClientLeft + viewportW - 2; // clamped caret x (right-1 zone)
-        const py = viewportClientTop + Math.floor(viewportH * 0.5);
-        return py >= sr.top - 1 && py <= sr.bottom + 1 && px <= sr.right + 1;
-      };
-      for (let g = 0; g < 300 && !hitCovered(); g++) await probeRaf();
+      let waitedFrames = 0;
+      const waitStart = performance.now();
+      while (!hitCovered()) {
+        if (waitedFrames >= PROBE_SLICE_WAIT_MAX_FRAMES) {
+          waitTimeouts++;
+          break;
+        }
+        await probeRaf();
+        waitedFrames++;
+      }
+      if (waitedFrames > 0) {
+        const waitMs = performance.now() - waitStart;
+        waitFramesTotal += waitedFrames;
+        waitMsTotal += waitMs;
+        if (waitedFrames > waitFramesMax) waitFramesMax = waitedFrames;
+        if (waitMs > waitMsMax) waitMsMax = waitMs;
+        prevStepWaited = true; // next step's rAF gap spans these waiting frames
+      }
+    }
+    // Feed-paced final position: if the last step's pointermove ran before the
+    // covering slice reply landed, its hit-test clamped to the old slice end
+    // (probe-observed 18,508-char selection instead of 19,300). Wait outside
+    // the measured frames for the settled slice, then re-dispatch the same
+    // final pointermove so the selection matches the final pointer position.
+    if (prevStepWaited && interrupted === 0) {
+      let settleFrames = 0;
+      while (!hitCovered() && settleFrames < PROBE_SLICE_WAIT_MAX_FRAMES) {
+        await probeRaf();
+        settleFrames++;
+      }
+      if (hitCovered()) {
+        const fx = viewportClientLeft + viewportW + 2;
+        const fy = viewportClientTop + Math.floor(viewportH * 0.5);
+        window.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            buttons: 1,
+            clientX: fx,
+            clientY: fy,
+            pointerId: 98,
+            pointerType: 'mouse',
+            view: window,
+          }),
+        );
+        await probeRaf();
+      }
     }
     window.dispatchEvent(
       new PointerEvent('pointerup', {
@@ -8785,6 +9048,14 @@ async function textPerfSlicedDrag(params: Record<string, unknown>): Promise<Reco
     frameWorkMax: textPerfMax(frameWork),
     frameIntervalP95: textPerfP95(frameIntervals),
     frameIntervalMax: textPerfMax(frameIntervals),
+    intervalSamples: frameIntervals.length,
+    frameIntervalAllP95: textPerfP95(frameIntervalsAll),
+    frameIntervalAllMax: textPerfMax(frameIntervalsAll),
+    waitFramesMax,
+    waitMsMax: +waitMsMax.toFixed(2),
+    waitFramesTotal,
+    waitMsTotal: +waitMsTotal.toFixed(2),
+    waitTimeouts,
     longTasks: lt.length,
     longTaskDurations: lt.map((e) => probeRound(e.duration)),
     longTaskMax: lt.length > 0 ? probeRound(Math.max(...lt.map((e) => e.duration))) : 0,
@@ -9044,6 +9315,63 @@ function probeCopyGuard(): Record<string, unknown> {
   };
 }
 
+/** D6-d: dispatch a real ClipboardEvent('copy') with a DataTransfer stub so the
+ * production window copy handler runs through its actual event path (sliced
+ * row -> preventDefault + host copyRangeText; normal row -> untouched). */
+function probeDispatchCopyEvent(params: Record<string, unknown>): Record<string, unknown> {
+  const target = binaryProbeParamString(params, 'target', 'body');
+  const el = target === 'input' ? searchInput : document.body;
+  let dt: DataTransfer | null = null;
+  try {
+    dt = new DataTransfer();
+  } catch {
+    dt = null;
+  }
+  let ev: ClipboardEvent;
+  try {
+    ev = dt
+      ? new ClipboardEvent('copy', { bubbles: true, cancelable: true, composed: true, clipboardData: dt })
+      : new ClipboardEvent('copy', { bubbles: true, cancelable: true, composed: true });
+  } catch (e) {
+    return { error: String(e) };
+  }
+  const before = ev.clipboardData ? ev.clipboardData.getData('text/plain') : '';
+  const res = el.dispatchEvent(ev);
+  return {
+    prevented: ev.defaultPrevented || res === false,
+    targetTag: el.tagName,
+    hasClipboardData: !!ev.clipboardData,
+    before,
+    after: ev.clipboardData ? ev.clipboardData.getData('text/plain') : '',
+  };
+}
+
+/** D6-i: per-rAF scrollTop samples for a short window after a jump lands. */
+async function probeSampleScrollTop(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const durationMs = Math.max(50, binaryProbeParamNumber(params, 'durationMs', 500));
+  const start = performance.now();
+  const first = scroller.scrollTop;
+  let min = first;
+  let max = first;
+  let frames = 0;
+  while (performance.now() - start < durationMs) {
+    await probeRaf();
+    const v = scroller.scrollTop;
+    if (v < min) min = v;
+    if (v > max) max = v;
+    frames++;
+  }
+  const last = scroller.scrollTop;
+  return {
+    start: +first.toFixed(1),
+    min: +min.toFixed(1),
+    max: +max.toFixed(1),
+    last: +last.toFixed(1),
+    dropPx: +(first - min).toFixed(1),
+    frames,
+  };
+}
+
 function probeToastState(): Record<string, unknown> {
   const nodes = Array.from(toastLayer.children).map((n) => ({
     text: n.textContent ?? '',
@@ -9234,6 +9562,12 @@ window.addEventListener('message', (ev: MessageEvent) => {
           break;
         case 'toastState':
           data = probeToastState();
+          break;
+        case 'dispatchCopyEvent':
+          data = probeDispatchCopyEvent(params ?? {});
+          break;
+        case 'sampleScrollTop':
+          data = await probeSampleScrollTop(params ?? {});
           break;
         case 'viewportMove':
           data = probeViewportMove();
