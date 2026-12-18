@@ -199,39 +199,98 @@ Every number is **user-visible paint time**: the probe waits for the host
 reply and DOM fill, then records a double-`requestAnimationFrame` paint and
 `PerformanceObserver('longtask')` entries (async probes, no synchronous
 render loops). Fixtures are generated at test runtime under `os.tmpdir()`
-(2.14 GB ISO-class file of 7,600 lines, 512 MB UTF-16LE file of 1,024 × 256K
-wide characters, 1 MB / 16 MB single lines, 30 × 40 KB sliced lines, etc.) and
-deleted afterwards. Ranges below are rg-extracted min/max over **all 13
-retained full-integration runs** (round-2 finals, round-3 runs, round-4 review
-reruns; warm-cache runs sit at the low end, cold first runs of the day at the
-top).
+(2.14 GB ISO-class file of 7,600 lines, 512 MB UTF-16LE file of 1024 × 262144
+wide characters, plus the common-char / random-16-bit UTF-16 variants, 1 MB /
+16 MB single lines, 30 × 40 KB sliced lines, etc.) and deleted afterwards.
+
+**Range rule (reproducible):** only **clean complete runs on the release build**
+count — logs with `T12b-FAIL|` count 0 and exactly 2 `INTEGRATION PASS` lines
+(en + zh-cn). Ranges below are min–max over the **3 final serial runs × 2
+locales** (6 samples) on commit `82498d5`, extracted mechanically by
+`tmp/2026-12-18/extract-ranges.py` → `extract-ranges.out` (every performance
+number in this section appears in that output). Pass line (user ruling
+2026-12-18): no >50 ms jank frames (`longTasks=0`) AND frame interval p95
+≤16.7 ms (1000/60 = one 60 Hz frame; named constant
+`FRAME_INTERVAL_P95_BUDGET_MS`), with frame work p95 ≤16 ms, 0 forced layout
+reads and the first-paint/jump/read-volume targets unchanged. `render p95
+≤8 ms` is an engineering reference budget (one 120 Hz frame), printed honestly
+as a reference rather than a pass gate: `iso-select PASS` is uniform and
+carries `render p95 X ms (reference; 8ms budget met|unmet)`.
 
 | Case | Measured range (target) |
 | --- | --- |
-| 2.14 GB ISO-class, first screen | paint 123–169 ms (≤200 ms), 0 long tasks, 1 `reqLines` request `lines:0:55`, 100% viewport coverage / 0 gaps; webview first fill 53–78 ms |
-| 2.14 GB ISO-class, jump to 50% | paint 32–37 ms (≤100 ms), 1 serve event / 1 lines batch, 2.65 MiB read (≤16 MB), lands on line 3800, 0 long tasks |
-| 512 MB UTF-16LE wide chars, first screen | cold paint 337–777 ms (target ≤200 ms, **unmet — known limitation**, PARTIAL line printed; 1 wide-char shaping long task) |
-| 512 MB UTF-16LE, jump to 50% | paint 23–35 ms (≤150 ms), 1 serve event / 1 lines batch, 0.21 MiB read, line 512 visible (webview + probe assert) |
-| 1 MB / 16 MB single line, first screen | paint 83–105 / 79–97 ms (≤300 ms), 0 long tasks, DOM holds a 5,660-char slice, no truncation hint |
-| 1 MB / 16 MB long-line scroll | render p95 0.8–1.3 ms, frame work p95 0.5–1.0 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks |
-| 1 MB / 16 MB long-line sliced drag | render p95 2.5–3.8 ms, frame work p95 1.3–2.2 ms, frame interval p95 8.4 ms, 0 layout reads, 0 long tasks, 19,300-char selection kept |
-| Ctrl+C full long line | 1 MB in 103–125 ms, 16 MB in 554–768 ms, exact head/tail |
-| 30-row sliced selection drag | render p95 6.3–13.5 ms (target ≤8 ms — unmet in round-3 runs, PARTIAL printed), frame work p95 up to 9.2 ms, frame interval p95 8.4–8.5 ms, 0 forced layout reads, 0 long tasks, 30 sliced lines selected |
+| 2.14 GB ISO-class, first screen | paint 144–171 ms (≤200 ms), 0 long tasks, 1 `reqLines` request `lines:0:55`, 100% viewport coverage / 0 gaps; webview first fill 67.1–80.5 ms, script start delay 75–94 ms, 66.37–98.37 MiB read (includes concurrent index scan) |
+| 2.14 GB ISO-class, 12-step scroll (1/6 screen/step) | render p95 0.9–1.3 ms (reference), frame work p95 0.9–1.4 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks, coverage 100% / gaps 0 |
+| 2.14 GB ISO-class, jump to 50% | paint 32–43 ms (≤100 ms), 1 serve event / 1 lines batch, 2.65 MiB read (≤16 MB), lands on line 3800, 0 long tasks; 500 ms scrollTop sample start/min/max/last all 4008297, dropPx 0, frames 61 (no rebound asserted) |
+| 2.14 GB ISO-class, jump to end (line 7599) | paint 33–42 ms (≤100 ms), 1 serve event / 1 lines batch, 2.08 MiB read (≤16 MB), last line text painted, 0 long tasks; compressed-regime viewport coverage 2.9% / 1 gap is the known bottom-blank limitation (see below) |
+| 512 MB UTF-16LE random wide chars, first screen | paint 417–746 ms (target ≤200 ms, **unmet — known limitation**), 1 long task (247–584 ms) before paint; `utf16-load PARTIAL` line printed |
+| 512 MB UTF-16LE random wide chars, jump to 50% | paint 23–518 ms (target ≤150 ms, **unmet in en samples**), 1 serve event / 1 lines batch, 0.21 MiB read, line 512 visible, 0–1 long tasks (PARTIAL) |
+| 512 MB UTF-16LE common-char fixture, first screen | paint 193–218 ms (target ≤200 ms; some samples meet it, not all), 0 long tasks before paint |
+| 512 MB UTF-16LE random 16-bit code units, first screen | paint 753–1020 ms, 2 long tasks (521–723 ms); 12-step scroll render p95 317.8–392 ms, frame interval p95 416.6–666.7 ms, 10–12 long tasks (report-only) |
+| 512 MB UTF-16LE random wide chars, 12-step scroll | render p95 40.2–106.4 ms, frame interval p95 16.7–100 ms, 0–6 long tasks (report-only) |
+| 1 MB / 16 MB single line, first screen | paint 93–119 / 92–110 ms (≤300 ms), 0 long tasks, DOM holds a 5660-char slice, no truncation hint |
+| 1 MB / 16 MB long-line scroll | render p95 0.7–1.1 / 0.8–1 ms, frame work p95 0.4–0.6 / 0.3–0.6 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks |
+| 1 MB / 16 MB long-line sliced drag | render p95 2.0–2.3 / 1.9–2.6 ms, frame work p95 0.9–1.1 / 1–1.5 ms, frame interval p95 8.4 ms, 0 layout reads, 0 long tasks, 19300-char selection kept; slice-wait stats max 0 frames / 0 ms (ceilings 30 frames / 100 ms) |
+| 16 MB sliced drag with 40 ms injected slice delay (D2 repro) | active frame interval p95 8.3–8.4 ms while all-rAF p95 including waits is 50–50.1 ms; frame work p95 0.5–0.8 ms; waits max 5–6 frames / 41.5–50.2 ms, total 50–52 frames / 416.9–432.3 ms, 0 timeouts; 19300-char selection kept |
+| Ctrl+C full long line | 1 MB in 107–128 ms, 16 MB in 626–772 ms, exact head/mid/tail |
+| 30-row sliced selection drag | render p95 1.4–1.8 ms (reference; 8 ms budget met in all 6 samples), render max 1.8–2.8 ms, frame work p95 1.7–2.1 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks, 30 sliced lines selected |
 | Edge drag per pointer move | 1 `getBoundingClientRect` with 30 DOM rows and with 1 DOM row (independent of rendered row count) |
 
-Caliber: `renderP95` samples `renderCore` only. The post-render
-`measureRenderedSlicesAndCorrect` layout correction and wheel-zoom's
-`refreshViewportMetrics` run outside that sample and are covered by the frame
-work / long-task budgets instead.
+Caliber notes (T12b round-4):
+- `renderP95` samples `renderCore` only. The post-render
+  `measureRenderedSlicesAndCorrect` layout correction and wheel-zoom's
+  `refreshViewportMetrics` run outside that sample and are covered by the frame
+  work / long-task budgets instead. `0 forced layout reads` counts reads inside
+  `renderCore` only (`measureRenderedSlicesAndCorrect` is outside that counter).
+- `readMB` is the reader-byte delta recorded around the serve window: on
+  first-screen opens it includes concurrent background index-scan reads, while
+  jump50 / jump-end run after scan completion and measure only their own line
+  reads.
+- Frame interval caliber (D2): `frameIntervalP95` counts only consecutive
+  active frames — a rAF gap spanning a slice-coverage wait is excluded and
+  reported separately as `waitFramesMax` / `waitMsMax` / `waitFramesTotal` /
+  `waitMsTotal` / `waitTimeouts`, with hard ceilings `waitFramesMax <= 30` and
+  `waitMsMax <= 100` (exceeding fails). Injecting a 40 ms slice-reply delay
+  into the 16 MB drag (probe-only) raised all-rAF p95 from 8.3–8.4 ms to
+  50–50.1 ms and waits to 5–6 frames / 41.5–50.2 ms while active frame
+  interval p95 stayed 8.3–8.4 ms and frame work p95 0.5–0.8 ms — the historical
+  borderline interval outlier was sampling a wait frame, not a slow render.
+- 30-row sliced drag (D3): the `slice` stage (slice positioning /
+  `ensureSliceForLine`) is 0.9–1.4 ms at p95 and 0.448–0.503 ms average;
+  unchanged rows dominate (averages 15.5 `fillUnchanged` vs 0.5 `fillChanged`,
+  14 `rowsRetained`, 16 `rowsSliced`). Memoizing `entrySliceStats`' textColumns
+  scan per slice removed repeated per-render codepoint scans without changing
+  behavior. A second same-process drag (uptime 2637.4–2704.5 ms) measured
+  render p95 1.3–1.6 ms with 30 row elements / 30 cached lines and heap
+  80–95 MiB — no accumulation across uptime or open panels; en and zh-cn are
+  separate processes and their per-locale ranges overlap (en 1.4–1.6 ms, zh-cn
+  1.6–1.8 ms), so the earlier higher zh-half samples were run/process variance,
+  not degradation.
+- Explicit `maxLineDisplayChars=2000` (D6-c): inline visible content is 2000
+  chars with 1 truncation marker; the host returns totals=-1 for a capped fetch
+  (protocol contract locked by a unit test), so the marker is the existing
+  documented ellipsis `…` rather than a character count. Restoring 0 returns to
+  the 5660-char slice with no marker (`line-limit PASS`). Real `ClipboardEvent`
+  copy paths (sliced-row selection gives host full content, 20-char spot check;
+  cross-slice multi-line selections 1657 / 1672 chars; plain-row selection is
+  not hijacked) and latest-toast-only reads are asserted.
 
-For the 512 MB UTF-16LE fixture, Chromium's text shaping of the first visible
-slice (about 3.1K random wide CJK code points) blocks the cold first paint for
-337–777 ms across retained runs on this machine (one long task of several
-hundred ms), so the 200 ms goal is not met — warm-cache runs land at the low
-end of the range. The suite prints `iso-load PARTIAL: utf16 first-paint/jump ...`
-instead of claiming the target; layout, fill coverage, exact first-line landing
-and the jump target are still asserted. Host serve timings are not used as paint
-numbers.
+For the 512 MB UTF-16LE fixtures (D4): the random wide-code-point fixture still
+exceeds the 200 ms target (417–746 ms; 1 long task 247–584 ms) and prints
+`utf16-load PARTIAL: ...`. The common-char fixture (same scale, high-frequency
+CJK + ASCII) measured 193–218 ms with 0 long tasks before paint — it removes
+the >50 ms long-task stall seen in the random sample, but does not meet 200 ms
+in every sample. Attribution therefore stays only where measured: font
+fallback of rare glyphs accounts for the >50 ms long-task stall, not the whole
+first-screen latency; the remaining cost tracks host/webview startup plus
+first-screen slice/fill (webview first fill 118.5–138.8 ms vs paint 193–218 ms
+for common chars; 339.5–671.5 ms vs paint 417–746 ms for random wide chars).
+Host-side detection (no VSCode): both the synthetic 2.14 GB ISO-class head and
+a minimal ISO 9660 image (32 KB zero system area + volume descriptor +
+directory record + file data) resolve to `windows-1252` single-byte (0x0A
+newline grid, `Buffer.indexOf` scan), confirming the real ISO text-mode decode
+path. A 512 MB UTF-16LE index scan (64 chunks) measured max 8.99 ms per chunk
+and 348.54 ms total (report-only; targets ≤16 ms / ≤500 ms).
 
 ### Known limitation: compressed wrap regions (natural height > 8M px)
 
@@ -240,13 +299,18 @@ mapping compresses proportionally onto that cap. Scrolling to the very bottom
 of such a compressed region can leave the last screen blank (the rows nearest
 the bottom cannot all be materialized inside the capped spacer). This is the
 deliberate trade-off that keeps 40M-line files scrollable at all; integration
-assertions for bottom-of-file behavior therefore run only on non-compressed
-fixtures (natural height under the cap, hard-asserted).
+assertions for full-viewport bottom-of-file coverage run only on
+non-compressed fixtures (natural height under the cap, hard-asserted). The
+2.14 GB ISO jump-to-end check asserts the last line's painted text, paint
+latency and read volume only, and logs coverage 2.9% / 1 gap as evidence of
+this limitation.
 
-A related nowrap cap: in unlimited mode a single line above roughly 80M
-characters (~670M px at default font metrics) needs a compression factor below
-the 0.05 floor, clamps there, and its tail becomes unreachable — no test
-fixture approaches this size.
+A related nowrap cap: in unlimited mode a single line above roughly 83.9M
+characters (~671M px at the default 8 px ASCII width and 66 px gutter:
+33554432 px content cap minus gutter and 12 px pad, divided by the 0.05
+compression floor) needs a compression factor below the 0.05 floor, clamps
+there, and its tail becomes unreachable — no test fixture approaches this
+size.
 
 Long-line slicing and the per-line layout are documented in "How it stays fast"
 below.
