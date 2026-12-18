@@ -146,7 +146,8 @@ silently copying a partial selection.
   the visible part; scrolling, wrapping and selection still work) and Ctrl+C
   copies the complete line(s). An explicit positive value keeps the legacy
   per-line character cap with an ellipsis marker (display only — the file is
-  never modified).
+  never modified); with a positive cap, Ctrl+C on a truncated line copies the
+  visible text including that ellipsis marker.
 - `viewbigfile.encoding` (default `auto`) — text encoding used for line
   decoding and search. `auto` uses a BOM and a 64 KB heuristic; explicit
   values: `utf8`, `utf16le`, `utf16be`, `gbk`, `gb18030`, `big5`,
@@ -203,37 +204,54 @@ render loops). Fixtures are generated at test runtime under `os.tmpdir()`
 wide characters, plus the common-char / random-16-bit UTF-16 variants, 1 MB /
 16 MB single lines, 30 × 40 KB sliced lines, etc.) and deleted afterwards.
 
-**Range rule (reproducible):** only **clean complete runs on the release build**
-count — logs with `T12b-FAIL|` count 0 and exactly 2 `INTEGRATION PASS` lines
-(en + zh-cn). Ranges below are min–max over the **3 final serial runs × 2
-locales** (6 samples) on commit `82498d5`, extracted mechanically by
-`tmp/2026-12-18/extract-ranges.py` → `extract-ranges.out` (every performance
-number in this section appears in that output). Pass line (user ruling
-2026-12-18): no >50 ms jank frames (`longTasks=0`) AND frame interval p95
-≤16.7 ms (1000/60 = one 60 Hz frame; named constant
-`FRAME_INTERVAL_P95_BUDGET_MS`), with frame work p95 ≤16 ms, 0 forced layout
-reads and the first-paint/jump/read-volume targets unchanged. `render p95
-≤8 ms` is an engineering reference budget (one 120 Hz frame), printed honestly
-as a reference rather than a pass gate: `iso-select PASS` is uniform and
-carries `render p95 X ms (reference; 8ms budget met|unmet)`.
+**Range rule (reproducible):** only **clean complete runs on the development
+build** count — unminified with the test probes compiled in and launch arg
+`--disable-gpu`; the numbers are therefore conservative — logs with
+`T12b-FAIL|` count 0 and exactly 2 `INTEGRATION PASS` lines. Each run launches
+twice: **launch #1 requests `locale=en` and launch #2 requests `locale=zh-cn`,
+but the test profile ships no language pack so both launches actually run the
+English UI** (`vscode.env.language` stays `en`); differences between #1 and #2
+represent run-to-run variance only. Ranges below are min–max over the **3
+final serial runs × 2 launches (#1/#2)** (6 samples) on commit `67cc9f6`,
+extracted mechanically by `tmp/2026-12-18/extract-ranges.py` →
+`extract-ranges.out`. Every performance number in this section appears in
+that output except the documented non-extracted log/check fields (the ISO
+first-screen request count, and first-screen coverage/blank-band fields).
+Later runs on the same commit (for example a maintainer's local re-check) may
+put a few metrics outside these ranges due to run-to-run variance; the
+pass-line conclusions are unaffected. The D7 observation "first launch slow,
+second launch fast" has an undecided cause (cold/warm process versus the
+requested locale affecting font fallback; neither controlled experiment was
+run) and is left for a later task. Pass line (user ruling 2026-12-18): no
+>50 ms jank frames (`longTasks=0`) AND frame interval p95 ≤16.7 ms (1000/60 =
+one 60 Hz frame; named constant `FRAME_INTERVAL_P95_BUDGET_MS`), with frame
+work p95 ≤16 ms, 0 forced layout reads and the first-paint/jump/read-volume
+targets unchanged. `render p95 ≤8 ms` is an engineering reference budget (one
+120 Hz frame), printed honestly as a reference rather than a pass gate:
+`iso-select PASS` is uniform and carries `render p95 X ms (reference; 8ms
+budget met|unmet)`. The full-line cases additionally keep their earlier hard
+`render p95 <=16 ms` gate, which is stricter than the perceptibility line.
+Measured frame interval p95 = 8.4 ms is this machine's 120 Hz refresh-period
+floor (touching the bottom); the same 16.7 ms hard line is stricter on a 60 Hz
+screen (one frame there versus two 120 Hz frames here).
 
 | Case | Measured range (target) |
 | --- | --- |
-| 2.14 GB ISO-class, first screen | paint 144–171 ms (≤200 ms), 0 long tasks, 1 `reqLines` request `lines:0:55`, 100% viewport coverage / 0 gaps; webview first fill 67.1–80.5 ms, script start delay 75–94 ms, 66.37–98.37 MiB read (includes concurrent index scan) |
-| 2.14 GB ISO-class, 12-step scroll (1/6 screen/step) | render p95 0.9–1.3 ms (reference), frame work p95 0.9–1.4 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks, coverage 100% / gaps 0 |
-| 2.14 GB ISO-class, jump to 50% | paint 32–43 ms (≤100 ms), 1 serve event / 1 lines batch, 2.65 MiB read (≤16 MB), lands on line 3800, 0 long tasks; 500 ms scrollTop sample start/min/max/last all 4008297, dropPx 0, frames 61 (no rebound asserted) |
-| 2.14 GB ISO-class, jump to end (line 7599) | paint 33–42 ms (≤100 ms), 1 serve event / 1 lines batch, 2.08 MiB read (≤16 MB), last line text painted, 0 long tasks; compressed-regime viewport coverage 2.9% / 1 gap is the known bottom-blank limitation (see below) |
-| 512 MB UTF-16LE random wide chars, first screen | paint 417–746 ms (target ≤200 ms, **unmet — known limitation**), 1 long task (247–584 ms) before paint; `utf16-load PARTIAL` line printed |
-| 512 MB UTF-16LE random wide chars, jump to 50% | paint 23–518 ms (target ≤150 ms, **unmet in en samples**), 1 serve event / 1 lines batch, 0.21 MiB read, line 512 visible, 0–1 long tasks (PARTIAL) |
-| 512 MB UTF-16LE common-char fixture, first screen | paint 193–218 ms (target ≤200 ms; some samples meet it, not all), 0 long tasks before paint |
-| 512 MB UTF-16LE random 16-bit code units, first screen | paint 753–1020 ms, 2 long tasks (521–723 ms); 12-step scroll render p95 317.8–392 ms, frame interval p95 416.6–666.7 ms, 10–12 long tasks (report-only) |
-| 512 MB UTF-16LE random wide chars, 12-step scroll | render p95 40.2–106.4 ms, frame interval p95 16.7–100 ms, 0–6 long tasks (report-only) |
-| 1 MB / 16 MB single line, first screen | paint 93–119 / 92–110 ms (≤300 ms), 0 long tasks, DOM holds a 5660-char slice, no truncation hint |
-| 1 MB / 16 MB long-line scroll | render p95 0.7–1.1 / 0.8–1 ms, frame work p95 0.4–0.6 / 0.3–0.6 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks |
-| 1 MB / 16 MB long-line sliced drag | render p95 2.0–2.3 / 1.9–2.6 ms, frame work p95 0.9–1.1 / 1–1.5 ms, frame interval p95 8.4 ms, 0 layout reads, 0 long tasks, 19300-char selection kept; slice-wait stats max 0 frames / 0 ms (ceilings 30 frames / 100 ms) |
-| 16 MB sliced drag with 40 ms injected slice delay (D2 repro) | active frame interval p95 8.3–8.4 ms while all-rAF p95 including waits is 50–50.1 ms; frame work p95 0.5–0.8 ms; waits max 5–6 frames / 41.5–50.2 ms, total 50–52 frames / 416.9–432.3 ms, 0 timeouts; 19300-char selection kept |
-| Ctrl+C full long line | 1 MB in 107–128 ms, 16 MB in 626–772 ms, exact head/mid/tail |
-| 30-row sliced selection drag | render p95 1.4–1.8 ms (reference; 8 ms budget met in all 6 samples), render max 1.8–2.8 ms, frame work p95 1.7–2.1 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks, 30 sliced lines selected |
+| 2.14 GB ISO-class, first screen | paint 118–149 ms (≤200 ms), 0 long tasks, 1 `reqLines` request `lines:0:55`, 100% viewport coverage / 0 gaps; webview first fill 50.5–76.7 ms, script start delay 68–74 ms, 58.37–98.37 MiB read (includes concurrent index scan) |
+| 2.14 GB ISO-class, 12-step scroll (1/6 screen/step) | render p95 0.8–1 ms (reference), frame work p95 0.9–1.1 ms, frame interval p95 8.4–8.6 ms, 0 forced layout reads, 0 long tasks, coverage 100% / gaps 0 |
+| 2.14 GB ISO-class, jump to 50% | paint 33–35 ms (≤100 ms), 1 serve event / 1 lines batch, 2.65 MiB read (≤16 MB), lands on line 3800, 0 long tasks; 500 ms scrollTop sample start/min/max/last all 4008297, dropPx 0, frames 61 (no rebound asserted) |
+| 2.14 GB ISO-class, jump to end (line 7599) | paint 25–36 ms (≤100 ms), 1 serve event / 1 lines batch, 2.08 MiB read (≤16 MB), last line text painted, 0 long tasks; compressed-regime viewport coverage 2.9% / 1 gap is the known bottom-blank limitation (see below) |
+| 512 MB UTF-16LE random wide chars, first screen | paint 351–657 ms (target ≤200 ms, **unmet — known limitation**; launch #1 653–657 ms, launch #2 351–364 ms), 1 long task (212–503 ms) before paint; `utf16-load PARTIAL` line printed |
+| 512 MB UTF-16LE random wide chars, jump to 50% | paint 24–484 ms (target ≤150 ms, **unmet in launch #1 samples**; launch #1 476–484 ms, launch #2 24–26 ms), 1 serve event / 1 lines batch, 0.21 MiB read, line 512 visible, 0–1 long tasks (PARTIAL) |
+| 512 MB UTF-16LE common-char fixture, first screen | paint 154–188 ms (target ≤200 ms; all 6 samples met it in this run and printed `utf16c PASS`; an unmet run prints `utf16c PARTIAL ... >200ms`), 0 long tasks before paint |
+| 512 MB UTF-16LE random 16-bit code units, first screen | paint 699–887 ms, 2 long tasks (479–619 ms); 12-step scroll render p95 295.4–348.5 ms, frame interval p95 400.1–566.3 ms, 10–12 long tasks (report-only) |
+| 512 MB UTF-16LE random wide chars, 12-step scroll | render p95 37.6–93.2 ms, frame interval p95 16.6–91.6 ms, 0–6 long tasks (report-only) |
+| 1 MB / 16 MB single line, first screen | paint 94–121 / 93–101 ms (≤300 ms), 0 long tasks, DOM holds a 5660-char slice, no truncation hint |
+| 1 MB / 16 MB long-line scroll | render p95 0.7–1 / 0.7–1 ms, frame work p95 0.4–0.5 / 0.3–0.5 ms, frame interval p95 8.4 / 8.4–8.8 ms, 0 forced layout reads, 0 long tasks |
+| 1 MB / 16 MB long-line sliced drag | render p95 1.6–1.8 / 1.6–1.9 ms, frame work p95 0.9–1.1 / 0.9–1.3 ms, frame interval p95 8.4 ms, 0 layout reads, 0 long tasks, 19300-char selection kept; slice-wait stats max 0 frames / 0 ms for 1 MB and up to 4 frames / 30.7 ms for 16 MB (ceilings 30 frames / 100 ms) |
+| 16 MB sliced drag with 40 ms injected slice delay (D2 repro) | active frame interval p95 8.3–8.4 ms while all-rAF p95 including waits is 50–50.1 ms; frame work p95 0.4–0.8 ms; waits max 5 frames / 41.8–42.6 ms, total 50–51 frames / 409.2–423.4 ms, 0 timeouts; 19300-char selection kept |
+| Ctrl+C full long line | 1 MB in 105–121 ms, 16 MB in 564–699 ms, exact head/mid/tail |
+| 30-row sliced selection drag | render p95 1.1–1.3 ms (reference; 8 ms budget met in all 6 samples), render max 1.3–1.8 ms, frame work p95 1.4–1.5 ms, frame interval p95 8.4 ms, 0 forced layout reads, 0 long tasks, 30 sliced lines selected |
 | Edge drag per pointer move | 1 `getBoundingClientRect` with 30 DOM rows and with 1 DOM row (independent of rendered row count) |
 
 Caliber notes (T12b round-4):
@@ -252,45 +270,52 @@ Caliber notes (T12b round-4):
   `waitMsTotal` / `waitTimeouts`, with hard ceilings `waitFramesMax <= 30` and
   `waitMsMax <= 100` (exceeding fails). Injecting a 40 ms slice-reply delay
   into the 16 MB drag (probe-only) raised all-rAF p95 from 8.3–8.4 ms to
-  50–50.1 ms and waits to 5–6 frames / 41.5–50.2 ms while active frame
-  interval p95 stayed 8.3–8.4 ms and frame work p95 0.5–0.8 ms — the historical
-  borderline interval outlier was sampling a wait frame, not a slow render.
+  50–50.1 ms and waits to 5 frames / 41.8–42.6 ms (total 50–51 frames /
+  409.2–423.4 ms) while active frame interval p95 stayed 8.3–8.4 ms and frame
+  work p95 0.4–0.8 ms — the historical borderline interval outlier was
+  sampling a wait frame, not a slow render.
 - 30-row sliced drag (D3): the `slice` stage (slice positioning /
-  `ensureSliceForLine`) is 0.9–1.4 ms at p95 and 0.448–0.503 ms average;
+  `ensureSliceForLine`) is 0.8–1 ms at p95 and 0.39–0.441 ms average;
   unchanged rows dominate (averages 15.5 `fillUnchanged` vs 0.5 `fillChanged`,
   14 `rowsRetained`, 16 `rowsSliced`). Memoizing `entrySliceStats`' textColumns
   scan per slice removed repeated per-render codepoint scans without changing
-  behavior. A second same-process drag (uptime 2637.4–2704.5 ms) measured
-  render p95 1.3–1.6 ms with 30 row elements / 30 cached lines and heap
-  80–95 MiB — no accumulation across uptime or open panels; en and zh-cn are
-  separate processes and their per-locale ranges overlap (en 1.4–1.6 ms, zh-cn
-  1.6–1.8 ms), so the earlier higher zh-half samples were run/process variance,
-  not degradation.
+  behavior. A second same-process drag (uptime 2889.6–2929.8 ms) measured
+  render p95 1.1–1.3 ms with 30 row elements / 30 cached lines and heap
+  80–85 MiB — no accumulation across uptime or open panels; both launches
+  actually run the English UI and their per-launch ranges overlap (launch #1
+  1.1–1.3 ms, launch #2 1.2–1.3 ms), so differences between launches are
+  run-to-run variance, not degradation.
 - Explicit `maxLineDisplayChars=2000` (D6-c): inline visible content is 2000
   chars with 1 truncation marker; the host returns totals=-1 for a capped fetch
   (protocol contract locked by a unit test), so the marker is the existing
-  documented ellipsis `…` rather than a character count. Restoring 0 returns to
-  the 5660-char slice with no marker (`line-limit PASS`). Real `ClipboardEvent`
-  copy paths (sliced-row selection gives host full content, 20-char spot check;
-  cross-slice multi-line selections 1657 / 1672 chars; plain-row selection is
-  not hijacked) and latest-toast-only reads are asserted.
+  documented ellipsis `…` rather than a character count. With an explicit cap,
+  Ctrl+C on a truncated row copies the visible text including that ellipsis
+  marker. Restoring 0 returns to the 5660-char slice with no marker
+  (`line-limit PASS`). Real `ClipboardEvent` copy paths (sliced-row selection
+  gives host full content, 20-char spot check; cross-slice multi-line
+  selections 1657 / 1672 chars; plain-row selection is not hijacked) and
+  latest-toast-only reads are asserted.
 
 For the 512 MB UTF-16LE fixtures (D4): the random wide-code-point fixture still
-exceeds the 200 ms target (417–746 ms; 1 long task 247–584 ms) and prints
+exceeds the 200 ms target (351–657 ms; 1 long task 212–503 ms) and prints
 `utf16-load PARTIAL: ...`. The common-char fixture (same scale, high-frequency
-CJK + ASCII) measured 193–218 ms with 0 long tasks before paint — it removes
-the >50 ms long-task stall seen in the random sample, but does not meet 200 ms
-in every sample. Attribution therefore stays only where measured: font
-fallback of rare glyphs accounts for the >50 ms long-task stall, not the whole
-first-screen latency; the remaining cost tracks host/webview startup plus
-first-screen slice/fill (webview first fill 118.5–138.8 ms vs paint 193–218 ms
-for common chars; 339.5–671.5 ms vs paint 417–746 ms for random wide chars).
-Host-side detection (no VSCode): both the synthetic 2.14 GB ISO-class head and
-a minimal ISO 9660 image (32 KB zero system area + volume descriptor +
-directory record + file data) resolve to `windows-1252` single-byte (0x0A
-newline grid, `Buffer.indexOf` scan), confirming the real ISO text-mode decode
-path. A 512 MB UTF-16LE index scan (64 chunks) measured max 8.99 ms per chunk
-and 348.54 ms total (report-only; targets ≤16 ms / ≤500 ms).
+CJK + ASCII) measured 154–188 ms with 0 long tasks before paint — all six
+samples met 200 ms here and printed `utf16c PASS`; an unmet run prints
+`utf16c PARTIAL: ... >200ms`, so both outcomes are reported. Font fallback for
+rare glyphs is one of the main suspected directions for the >50 ms long-task
+stall, but it has not been isolated/proven with a CPU profile; the two
+fixtures also change the number of distinct code points at the same time
+(261 versus about 5660), so the comparison is not single-variable. Attribution
+therefore stays only where measured: the remaining cost tracks host/webview
+startup plus first-screen slice/fill (webview first fill 91.5–117 ms vs paint
+154–188 ms for common chars; 280.9–586.4 ms vs paint 351–657 ms for random
+wide chars). Host-side detection (no VSCode): both the synthetic 2.14 GB
+ISO-class head and a minimal ISO 9660 image (32 KB zero system area + volume
+descriptor + directory record + file data) resolve to `windows-1252`
+single-byte (0x0A newline grid, `Buffer.indexOf` scan), confirming the real
+ISO text-mode decode path. A 512 MB UTF-16LE index scan (64 chunks) measured
+max 8.99 ms per chunk and 348.54 ms total (report-only; targets ≤16 ms /
+≤500 ms).
 
 ### Known limitation: compressed wrap regions (natural height > 8M px)
 
@@ -398,7 +423,7 @@ npm run compile
 npm test                    # unit + smoke tests (no VSCode needed)
 npm run test:integration    # real VSCode host via @vscode/test-electron
 npx vsce package --allow-missing-repository
-code --install-extension viewbigfile-0.2.4.vsix --force
+code --install-extension viewbigfile-<版本号>.vsix --force
 ```
 
 ## Support
