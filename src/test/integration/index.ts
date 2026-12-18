@@ -752,8 +752,11 @@ export async function run(): Promise<void> {
         stepProbe.lastReqRowsFirstRow >= initReqFirst + initReqCount - 1 - prefetchRows,
         `reqRows stays within one screen of prefetch before the missing run (${stepDiag})`,
       );
+      // Real upper bound = the missing run (one row here) + one prefetch
+      // screen each side; the old prefetchRows*4 slack let a whole-window
+      // refetch pass.
       assert.ok(
-        stepProbe.lastReqRowsCount <= prefetchRows * 2 + prefetchRows * 2 + 4,
+        stepProbe.lastReqRowsCount <= prefetchRows * 2 + 4,
         `reqRows is a bounded missing run + prefetch, not the whole window (${stepDiag})`,
       );
     }
@@ -1728,6 +1731,39 @@ export async function run(): Promise<void> {
         `binary-sig: rebuild count an order of magnitude below fills (rebuilds=${rebuilds}, calls=${calls})`,
       );
       console.log(`binary-sig PASS: one-row scroll rebuilt ${rebuilds}/${calls} visited rows (unchanged rows skipped)`);
+
+      // ---- binary-sig-cursor (review 0.4.9): cursor steps rebuild only the
+      // rows the cursor touches, never the whole window ----
+      await probe.send('fillStats', { reset: true });
+      await probe.send('reset');
+      const cs0 = (await probe.send('fillStats', {})) as ProbeData;
+      const sigCursorSteps = 20;
+      for (let i = 0; i < sigCursorSteps; i++) {
+        st = (await probe.send('key', { key: 'ArrowRight' })) as ProbeData;
+      }
+      await sleep(BINARY_PROBE_SETTLE_MS);
+      const cs1 = (await probe.send('fillStats', {})) as ProbeData;
+      const cursorRebuilds = Number(cs1.rebuilds) - Number(cs0.rebuilds);
+      const windowRows = Number(cs1.rowCount);
+      assert.equal(st.curCount, 1, 'binary-sig-cursor: exactly one cursor cell stays painted');
+      assert.ok(
+        windowRows > 0,
+        'binary-sig-cursor: a full window of rows must be rendered to compare against',
+      );
+      // Each step busts only the cursor row's signature (plus one boundary
+      // row on a row crossing), so rebuilds stay ~1 per step; the old global
+      // cursor/selection signature rebuilt every visible row per step.
+      assert.ok(
+        cursorRebuilds <= 2 * sigCursorSteps + 8,
+        `binary-sig-cursor: ${sigCursorSteps} cursor steps must not rebuild the whole window (rebuilds=${cursorRebuilds}, bound=${2 * sigCursorSteps + 8}, windowRows=${windowRows})`,
+      );
+      assert.ok(
+        cursorRebuilds * 8 <= windowRows * sigCursorSteps,
+        `binary-sig-cursor: rebuilds must stay an order below the full-window-per-step baseline (rebuilds=${cursorRebuilds}, windowRows=${windowRows}, steps=${sigCursorSteps})`,
+      );
+      console.log(
+        `binary-sig-cursor PASS: ${sigCursorSteps} ArrowRight steps rebuilt ${cursorRebuilds} row(s) vs a ${windowRows}-row window`,
+      );
 
       // ---- status-top (K7): segmented info in the toolbar, bottom bar hidden ----
       const wpTop = await bp.probeWebviewForTest();

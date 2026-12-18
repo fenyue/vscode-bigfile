@@ -5040,22 +5040,36 @@ function binaryCellClass(absByte: number, isMod: boolean, zone: 'hex' | 'ascii')
  * K3 anti-flicker: a row is rebuilt only when its signature changes — row
  * data (identity/version/lengths), cursor, selection, search hits and grid
  * metrics all feed the signature, so any state a cell could render busts it.
+ * Cursor/selection feed a row's signature only while they intersect that row
+ * (review 0.4.9): a step or drag elsewhere must not rebuild the whole
+ * window, and leaving the row flips the component to '' so stale cur/sel
+ * classes always repaint away. editMode only shades the cursor frame, so it
+ * rides inside the cursor component too.
  * An unchanged signature leaves the previous DOM untouched.
  */
 function binaryRowSignature(i: number, row: BinaryRowJson | undefined): string {
   if (!row) return `ph|${bytesPerRow}|${bytesPerGroup}|${offsetWidth}`;
+  const lo = row.offset;
+  const hi = row.offset + row.bytes.length; // filled bytes only — empty cells render no cur/sel
+  const cur =
+    cursor.byte >= lo && cursor.byte < hi
+      ? `${cursor.byte}|${cursor.nibble}|${lastZone}|${editMode ? 1 : 0}`
+      : '';
+  const sel =
+    anchorByte >= 0 &&
+    focusByte >= 0 &&
+    Math.max(anchorByte, focusByte) >= lo &&
+    Math.min(anchorByte, focusByte) < hi
+      ? `${anchorByte}|${focusByte}`
+      : '';
   return [
     row.offset,
     row.bytes.length,
     row.edited.length,
     binaryRowVers.get(row) ?? 0,
     hitSetVersion,
-    editMode ? 1 : 0,
-    cursor.byte,
-    cursor.nibble,
-    lastZone,
-    anchorByte,
-    focusByte,
+    cur,
+    sel,
     bytesPerRow,
     bytesPerGroup,
     offsetWidth,
