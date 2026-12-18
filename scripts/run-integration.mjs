@@ -11,16 +11,27 @@ const root = import.meta.dirname;
 const extDir = process.env.VIEWER_EXT_DIR || path.resolve(root, '..');
 
 async function main() {
-  // en validates the fallback; zh-cn would exercise the localized branch, but
-  // the isolated test profile ships no language pack, so vscode.env.language
-  // silently stays "en" (the suite prints a degraded-run warning). zh paths
-  // are covered by unit tests (i18n.test.ts) until a language pack is bundled.
-  for (const locale of ['en', 'zh-cn']) {
-    console.log(`--- integration run (locale=${locale}) ---`);
+  // Both launches request a locale, but the isolated test profile ships no
+  // language pack, so vscode.env.language silently stays "en" for both. The
+  // suite does not print any degraded-run warning; launch #2 is a repeated
+  // English run, and differences between #1/#2 are run-to-run variance only.
+  // zh paths stay covered by unit tests (i18n.test.ts) until a language pack
+  // is bundled.
+  const runs = [
+    { index: 1, requestedLocale: 'en' },
+    { index: 2, requestedLocale: 'zh-cn' },
+  ];
+  for (const run of runs) {
+    console.log(
+      `--- integration run #${run.index} (requested locale=${run.requestedLocale}; actual en) ---`,
+    );
+    console.log(
+      `[integration] run #${run.index}: requested locale=${run.requestedLocale}, but the test profile has no language pack so vscode.env.language remains "en"; this launch is an English run.`,
+    );
     await runTests({
       extensionDevelopmentPath: extDir,
       extensionTestsPath: path.resolve(root, '..', 'out-test', 'test', 'integration', 'index.js'),
-      launchArgs: ['--disable-gpu', '--disable-workspace-trust', `--locale=${locale}`],
+      launchArgs: ['--disable-gpu', '--disable-workspace-trust', `--locale=${run.requestedLocale}`],
     });
   }
 }

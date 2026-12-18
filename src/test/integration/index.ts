@@ -4258,6 +4258,8 @@ async function runModeSwitchFixChecks(): Promise<void> {
 const FRAME_INTERVAL_P95_BUDGET_MS = 16.7;
 /** User ruling pass line for paint-frame work: p95 frame work <= 16 ms. */
 const FRAME_WORK_P95_BUDGET_MS = 16;
+/** N3 user-perceptibility line: no single frame interval above 50 ms. */
+const FRAME_INTERVAL_MAX_JANK_MS = 50;
 const RENDER_REF_BUDGET_MS = 8;
 /** D2: bounded slice-coverage feed waits are reported separately from active
  * frame intervals and get their own hard ceilings (waitMs suggested <=100). */
@@ -4324,9 +4326,6 @@ interface T12bControl {
   sliceDelayOnce: boolean;
   calls: { lines: number; linesAtOffset: number; slice: number };
   trace: string[];
-  /** D7 diagnostic: host->webview post timestamps around a measured jump. */
-  recordPosts: boolean;
-  postTimes: { type: string; at: number }[];
 }
 
 interface T12bFixtures {
@@ -4643,8 +4642,6 @@ function patchT12bPanel(panel: unknown): { undo: () => void; ctl: T12bControl } 
     sliceDelayOnce: false,
     calls: { lines: 0, linesAtOffset: 0, slice: 0 },
     trace: [],
-    recordPosts: false,
-    postTimes: [],
   };
   const origPost = self?.post;
   if (self && typeof origPost === 'function') {
@@ -4654,10 +4651,6 @@ function patchT12bPanel(panel: unknown): { undo: () => void; ctl: T12bControl } 
       if (t === 'init' || t === 'lines' || t === 'reload') {
         ctl.trace.push(`post:${t}@${Date.now()}`);
         if (ctl.trace.length > 40) ctl.trace.shift();
-      }
-      if (ctl.recordPosts) {
-        ctl.postTimes.push({ type: typeof t === 'string' ? t : '', at: Date.now() });
-        if (ctl.postTimes.length > 400) ctl.postTimes.shift();
       }
       boundPost.call(this, m);
     };
@@ -4850,109 +4843,12 @@ function t12bLongTaskSummary(list: { start: number; duration: number }[]): strin
   return list.map((e) => `${Math.round(e.duration)}ms@${Math.round(e.start)}`).join(',');
 }
 
-interface T12bD7Ctx {
-  jt0: number;
-  hostPendingBefore: { kind: string; firstLine?: number; offset?: number; count?: number; ageMs: number }[];
-}
-
-/** D7 diagnostic jump start: the preceding settle waitPainted({d7Arm:true})
- * already reset the webview D7 timeline without an extra roundtrip, so this
- * runs synchronously right before the gotoLine command is posted. */
-function t12bD7Begin(h: { ctl: T12bControl }, file: string): T12bD7Ctx {
-  h.ctl.postTimes.length = 0;
-  h.ctl.recordPosts = true;
-  const now0 = Date.now();
-  const hostPendingBefore = t12bServeEvents
-    .filter((e) => samePath(e.file, file) && e.startedAt <= now0 && e.doneAt === 0)
-    .map((e) => ({
-      kind: e.kind,
-      ...(e.firstLine !== undefined ? { firstLine: e.firstLine } : {}),
-      ...(e.offset !== undefined ? { offset: e.offset } : {}),
-      ...(e.count !== undefined ? { count: e.count } : {}),
-      ageMs: now0 - e.startedAt,
-    }));
-  return { jt0: Date.now(), hostPendingBefore };
-}
-
-/** D7 diagnostic jump end: pulls the webview timeline + renderCore stages and
- * prints MEASURE lines (report-only, no assertions). */
-async function t12bD7End(
-  h: { probe: BinaryProbeHost; ctl: T12bControl },
-  file: string,
-  target: number,
-  jw: Record<string, any>,
-  ctx: T12bD7Ctx,
-  label: string,
-): Promise<Record<string, any>> {
-  const report = (await h.probe.send('d7Report', {})) as Record<string, any>;
-  h.ctl.recordPosts = false;
-  const jt0 = ctx.jt0;
-  const round2 = (v: unknown): number => {
-    const n = Number(v);
-    return Number.isFinite(n) ? Math.round(n * 100) / 100 : -1;
-  };
-  const firstOkEpoch = Number(jw.firstOkEpoch) > 0 ? Number(jw.firstOkEpoch) : Number(jw.epoch);
-  const paintMs = Math.round(Number(jw.epoch) - jt0);
-  const firstOkMs = Math.round(firstOkEpoch - jt0);
-  const ja = (jw.audit ?? {}) as Record<string, any>;
-  const jEvents = t12bServeEvents.filter((e) => samePath(e.file, file) && e.startedAt >= jt0 && e.doneAt > 0);
-  const jLines = jEvents.filter((e) => e.kind === 'lines' || e.kind === 'linesAtOffset');
-  const jBytes = jEvents.reduce((s, e) => s + e.bytes, 0);
-  const events = ((report.events as any[]) ?? []).map((e) => ({
-    kind: String(e.kind),
-    relMs: round2(Number(e.epoch) - jt0),
-    ...(e.detail && Object.keys(e.detail).length > 0 ? { detail: e.detail } : {}),
-  }));
-  const renders = ((report.renders as any[]) ?? []).map((r) => ({
-    startMs: round2(Number(r.startEpoch) - jt0),
-    endMs: round2(Number(r.endEpoch) - jt0),
-    ms: round2(r.total),
-    stages: r.stages ?? {},
-    counts: r.counts ?? {},
-    created: r.created ?? 0,
-    textWrites: r.textWrites ?? 0,
-    appends: r.appends ?? 0,
-  }));
-  const longTaskSpans = ((report.longTasks as any[]) ?? [])
-    .filter((e) => Number(e.endEpoch) >= jt0 - 50 && Number(e.startEpoch) <= Number(jw.epoch) + 100)
-    .map((e) => ({
-      startMs: round2(Number(e.startEpoch) - jt0),
-      endMs: round2(Number(e.endEpoch) - jt0),
-      durationMs: round2(e.duration),
-    }));
-  const serves = jEvents.map((e) => ({
-    kind: e.kind,
-    firstLine: e.firstLine ?? null,
-    offset: e.offset ?? null,
-    count: e.count ?? null,
-    startMs: e.startedAt - jt0,
-    doneMs: e.doneAt - jt0,
-    bytes: e.bytes,
-  }));
-  const posts = h.ctl.postTimes.map((p) => ({ type: p.type, relMs: p.at - jt0 }));
-  const rs = (report.renderStats ?? {}) as Record<string, any>;
-  const goto = report.goto ?? null;
-  const renderSum = renders.reduce((s, r) => s + Number(r.ms ?? 0), 0);
-  const firstRenderStart = renders.length > 0 ? Math.min(...renders.map((r) => Number(r.startMs))) : -1;
-  const lastRenderEnd = renders.length > 0 ? Math.max(...renders.map((r) => Number(r.endMs))) : -1;
-  const gotoAtMs = goto && Number.isFinite(Number(goto.epoch)) ? round2(Number(goto.epoch) - jt0) : -1;
-  const firstReplyEvent = events.find((e) => (e.kind === 'lines' || e.kind === 'lineSlice') && e.relMs >= 0);
-  const firstReplyMs = firstReplyEvent ? Number(firstReplyEvent.relMs) : -1;
-  const postRenderToFirstOkMs =
-    lastRenderEnd >= 0 && firstOkEpoch > 0 ? round2(firstOkEpoch - (jt0 + lastRenderEnd)) : -1;
-  console.log(
-    `T12b-MEASURE|D7|${label}|target=${target}|paintMs=${paintMs}|firstOkMs=${firstOkMs}|gotoMsgMs=${gotoAtMs}|firstReplyMsgMs=${firstReplyMs}|firstRenderStartMs=${round2(firstRenderStart)}|lastRenderEndMs=${round2(lastRenderEnd)}|postRenderToFirstOkMs=${postRenderToFirstOkMs}|longTasks=${jw.longTasks}|longTaskDurations=${JSON.stringify(jw.longTaskDurations ?? [])}|coverage=${ja.coveragePct}|gaps=${Array.isArray(ja.gaps) ? ja.gaps.length : -1}|firstLine=${ja.firstLine}|readMB=${(jBytes / (1024 * 1024)).toFixed(2)}|serveEvents=${jEvents.length}|lineEvents=${jLines.length}|kinds=${jEvents.map((e) => `${e.kind}:${e.firstLine ?? e.offset}:${e.count}`).join('|')}|jumpRenderCount=${rs.renderCount ?? -1}|jumpRenderP95=${rs.renderP95 ?? -1}|jumpRenderMax=${rs.renderMax ?? -1}|jumpLayoutReads=${rs.layoutReadsDuringRender ?? -1}|renderWallSumMs=${round2(renderSum)}`,
-  );
-  console.log(
-    `T12b-MEASURE|D7|${label}|detail|hostPendingBefore=${JSON.stringify(ctx.hostPendingBefore)}|initial=${JSON.stringify(report.initial ?? null)}|goto=${JSON.stringify(goto)}|serves=${JSON.stringify(serves)}|posts=${JSON.stringify(posts)}|events=${JSON.stringify(events)}|renders=${JSON.stringify(renders)}|longTaskSpans=${JSON.stringify(longTaskSpans)}|pendingAfter=${JSON.stringify(report.pendingAfter ?? null)}|diag=${JSON.stringify(report.diag ?? null)}`,
-  );
-  return { report, paintMs, firstOkMs, jt0 };
-}
-
 interface T12bLoadResult {
   isoFailures: string[];
   isoScrollFailures: string[];
   isoScrollLine: string | null;
+  /** D9 N4: measured jump-to-end viewport coverage (known compressed-zone limit). */
+  isoJumpEndCoverage: number | null;
   utf16Failures: string[];
   utf16Partial: boolean;
   utf16PartialLine: string | null;
@@ -4960,10 +4856,29 @@ interface T12bLoadResult {
   utf16cLine: string | null;
 }
 
+/** D8 action assertions use the existing baseline probe: read current
+ * scrollTop through visibleAudit (the production probe is unchanged). */
+async function t12bReadScrollTop(h: { probe: BinaryProbeHost }): Promise<number> {
+  const audit = (await h.probe.send('visibleAudit', {})) as Record<string, any>;
+  return Number((audit.viewport as any)?.scrollTop ?? NaN);
+}
+
+/** D9 N9: when iso-select retries after a window blur, print every attempt's
+ * numbers as MEASURE lines (normal single-attempt runs print no extra line). */
+function t12bLogGrowAttempts(phase: string, attempts: Record<string, any>[]): void {
+  if (attempts.length <= 1) return;
+  attempts.forEach((g, idx) => {
+    console.log(
+      `T12b-MEASURE|iso-select|${phase}Retry|attempt=${idx + 1}|rearmed=${g.rearmed}|steps=${g.steps}|renders=${g.renderCount}|renderP95=${g.renderP95}|renderMax=${g.renderMax}|frameWorkP95=${g.frameWorkP95}|frameWorkMax=${g.frameWorkMax}|frameIntervalP95=${g.frameIntervalP95}|frameIntervalMax=${g.frameIntervalMax}|intervalSamples=${g.frames}|layoutReads=${g.layoutReadsDuringRender}|selLen=${g.selTextLen}|interrupted=${g.interrupted}|elapsedMs=${g.elapsedMs}`,
+    );
+  });
+}
+
 async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
   const isoFailures: string[] = [];
   const isoScrollFailures: string[] = [];
   let isoScrollLine: string | null = null;
+  let isoJumpEndCoverage: number | null = null;
   const utf16Failures: string[] = [];
   let utf16Partial = false;
   let utf16PartialLine: string | null = null;
@@ -5005,10 +4920,15 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
         const isoSteps = 12;
         const isoVpH = Number((a.viewport as any)?.height ?? 400);
         const isoDelta = Math.max(1, Math.round(isoVpH / 6));
+        const isoScrollTopBefore = await t12bReadScrollTop(h);
         await h.probe.send('textPerfReset', {});
         const iscroll = (await h.probe.send('textScrollSteps', { n: isoSteps, delta: isoDelta })) as Record<string, any>;
+        const isoScrollTopAfter = await t12bReadScrollTop(h);
+        const isoScrollTopDelta = isoScrollTopAfter - isoScrollTopBefore;
+        const isoRenderCount = Number(iscroll.renderCount);
+        const isoIntervalSamples = Number(iscroll.frames);
         console.log(
-          `T12b-MEASURE|iso-load|iso2g-scroll|steps=${isoSteps}|delta=${isoDelta}|renders=${iscroll.renders}|scrollTopBefore=${iscroll.scrollTopBefore}|scrollTopAfter=${iscroll.scrollTopAfter}|scrollTopDelta=${iscroll.scrollTopDelta}|renderP95=${iscroll.renderP95}|renderMax=${iscroll.renderMax}|frameWorkP95=${iscroll.frameWorkP95}|frameWorkMax=${iscroll.frameWorkMax}|frameIntervalP95=${iscroll.frameIntervalP95}|layoutReads=${iscroll.layoutReadsDuringRender}|longTasks=${iscroll.longTasks}|elapsedMs=${iscroll.elapsedMs}`,
+          `T12b-MEASURE|iso-load|iso2g-scroll|steps=${isoSteps}|delta=${isoDelta}|renders=${isoRenderCount}|scrollTopBefore=${isoScrollTopBefore}|scrollTopAfter=${isoScrollTopAfter}|scrollTopDelta=${isoScrollTopDelta}|intervalSamples=${isoIntervalSamples}|renderP95=${iscroll.renderP95}|renderMax=${iscroll.renderMax}|frameWorkP95=${iscroll.frameWorkP95}|frameWorkMax=${iscroll.frameWorkMax}|frameIntervalP95=${iscroll.frameIntervalP95}|frameIntervalMax=${iscroll.frameIntervalMax}|layoutReads=${iscroll.layoutReadsDuringRender}|longTasks=${iscroll.longTasks}|elapsedMs=${iscroll.elapsedMs}`,
         );
         const isw = (await h.probe.send('waitPainted', { timeoutMs: 6000, minCoveragePct: 95 })) as Record<string, any>;
         const isa = isw.audit as Record<string, any>;
@@ -5016,13 +4936,16 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
         console.log(
           `T12b-MEASURE|iso-load|iso2g-scroll-audit|ok=${String(isw.ok)}|coverage=${isa.coveragePct}|gaps=${isGaps}|firstLine=${isa.firstLine}|longTasks=${isw.longTasks}`,
         );
-        if (!(Number(iscroll.renders) >= isoSteps)) {
-          isoScrollFailures.push(`iso-scroll rendered ${iscroll.renders} times < ${isoSteps} steps (scroll did not happen/render)`);
+        if (!(isoRenderCount >= isoSteps)) {
+          isoScrollFailures.push(`iso-scroll rendered ${isoRenderCount} times < ${isoSteps} steps (scroll did not happen/render)`);
+        }
+        if (!(isoIntervalSamples >= isoSteps - 1)) {
+          isoScrollFailures.push(`iso-scroll intervalSamples=${isoIntervalSamples} < steps-1=${isoSteps - 1} (too few active frame samples)`);
         }
         const isoMinScrollDelta = 0.9 * isoSteps * isoDelta;
-        if (!(Number(iscroll.scrollTopDelta) >= isoMinScrollDelta)) {
+        if (!(isoScrollTopDelta >= isoMinScrollDelta)) {
           isoScrollFailures.push(
-            `iso-scroll scrollTop delta ${iscroll.scrollTopDelta}px < ${isoMinScrollDelta.toFixed(1)}px (0.9 x ${isoSteps} x ${isoDelta}px; before=${iscroll.scrollTopBefore} after=${iscroll.scrollTopAfter})`,
+            `iso-scroll scrollTop delta ${isoScrollTopDelta}px < ${isoMinScrollDelta.toFixed(1)}px (0.9 x ${isoSteps} x ${isoDelta}px; before=${isoScrollTopBefore} after=${isoScrollTopAfter})`,
           );
         }
         if (!(Number(iscroll.frameWorkP95) <= FRAME_WORK_P95_BUDGET_MS)) {
@@ -5031,6 +4954,9 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
         if (!(Number(iscroll.longTasks) === 0)) isoScrollFailures.push(`iso-scroll had long tasks ${JSON.stringify(iscroll.longTaskDurations)}`);
         if (!(Number(iscroll.frameIntervalP95) <= FRAME_INTERVAL_P95_BUDGET_MS)) {
           isoScrollFailures.push(`iso-scroll frame interval p95 ${iscroll.frameIntervalP95}ms > ${FRAME_INTERVAL_P95_BUDGET_MS}ms`);
+        }
+        if (!(Number(iscroll.frameIntervalMax) <= FRAME_INTERVAL_MAX_JANK_MS)) {
+          isoScrollFailures.push(`iso-scroll frame interval max ${iscroll.frameIntervalMax}ms > ${FRAME_INTERVAL_MAX_JANK_MS}ms`);
         }
         if (!(Number(iscroll.layoutReadsDuringRender) === 0)) {
           isoScrollFailures.push(`iso-scroll forced layout reads ${iscroll.layoutReadsDuringRender} (expected 0)`);
@@ -5044,10 +4970,9 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       }
       // jump 50%
       const total = await waitScanCompletely(h.p, 15000);
-      await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95, d7Arm: true });
+      await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95 });
       const target = Math.floor(total / 2);
-      const d7ctx = t12bD7Begin(h, fx.iso);
-      const jt0 = d7ctx.jt0;
+      const jt0 = Date.now();
       h.p.gotoLine(target);
       const jw = (await h.probe.send('waitPainted', {
         timeoutMs: 4000,
@@ -5070,7 +4995,6 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       if (jEvents.length !== 1) isoFailures.push(`iso2g jump50 expected exactly 1 serve event (got ${jEvents.length}: ${jEvents.map((e) => e.kind).join(',')})`);
       if (jBytes > 16 * 1024 * 1024) isoFailures.push(`iso2g jump50 read ${jBytes} bytes > 16MB`);
       if (Number(jw.longTasks) > 0) isoFailures.push(`iso2g jump50 had long tasks: ${JSON.stringify(jw.longTaskDurations)}`);
-      await t12bD7End(h, fx.iso, target, jw, d7ctx, 'E2|iso2g-jump50');
       // D6-i: sample scrollTop every frame for 500ms after the jump lands to
       // check for a rebound to the top. The devA sample was stable (dropPx 0
       // over 61 frames), so assert no rebound to the first screen.
@@ -5117,6 +5041,7 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       const eLines = eEvents.filter((e) => e.kind === 'lines' || e.kind === 'linesAtOffset');
       const eBytes = eEvents.reduce((s, e) => s + e.bytes, 0);
       const ea = ew.audit as Record<string, any>;
+      isoJumpEndCoverage = Number(ea.coveragePct);
       const eRow = ((ea.rows as any[]) ?? []).find((r) => r.line === endTarget);
       const endTextOk =
         !!eRow &&
@@ -5139,37 +5064,6 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       if (!endTextOk) isoFailures.push(`iso2g jump-end did not land on the last line text (tail=${JSON.stringify(eRow?.textTail ?? null)})`);
     } finally {
       await closeT12b(h);
-    }
-  }
-
-  // ---- D7 E3 (old order): utf16 fixture, no scroll, direct jump 50% ----
-  {
-    let hOld: Awaited<ReturnType<typeof openT12bPanel>> | undefined;
-    try {
-      const tOpenOld = Date.now();
-      hOld = await openT12bPanel(fx.utf16);
-      hOld.p.reveal();
-      const { wp: wpOld, tl: tlOld, wallMs: wallOld } = await t12bWaitFirstPaint(hOld.probe, tOpenOld);
-      const tScanOld = Date.now();
-      const totalOld = await waitScanCompletely(hOld.p, 15000);
-      const scanWaitMsOld = Date.now() - tScanOld;
-      await hOld.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95, d7Arm: true });
-      const targetOld = Math.floor(totalOld / 2);
-      const ctxOld = t12bD7Begin(hOld, fx.utf16);
-      hOld.p.gotoLine(targetOld);
-      const jwOld = (await hOld.probe.send('waitPainted', {
-        timeoutMs: 6000,
-        minCoveragePct: 95,
-        requireLine: targetOld,
-      })) as Record<string, any>;
-      console.log(
-        `T12b-MEASURE|D7|E3|utf16-oldorder-open|openPaintMs=${wallOld}|webviewFirstFillMs=${tlOld.firstFillMs}|firstWpOk=${String(wpOld.ok)}|scanWaitMs=${scanWaitMsOld}`,
-      );
-      await t12bD7End(hOld, fx.utf16, targetOld, jwOld, ctxOld, 'E3|utf16-oldorder-jump50');
-    } catch (e) {
-      console.log(`T12b-MEASURE|D7|E3|utf16-oldorder-jump50|error=${JSON.stringify(String(e))}`);
-    } finally {
-      if (hOld) await closeT12b(hOld);
     }
   }
 
@@ -5203,26 +5097,29 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
         const utfSteps = 12;
         const utfVpH = Number((a.viewport as any)?.height ?? 400);
         const utfDelta = Math.max(1, Math.round(utfVpH / 6));
+        const utfScrollTopBefore = await t12bReadScrollTop(h);
         await h.probe.send('textPerfReset', {});
         const uscroll = (await h.probe.send('textScrollSteps', { n: utfSteps, delta: utfDelta })) as Record<string, any>;
+        const utfScrollTopAfter = await t12bReadScrollTop(h);
+        const utfScrollTopDelta = utfScrollTopAfter - utfScrollTopBefore;
+        const utfRenderCount = Number(uscroll.renderCount);
         console.log(
-          `T12b-MEASURE|iso-load|utf16-scroll|steps=${utfSteps}|delta=${utfDelta}|renders=${uscroll.renders}|scrollTopBefore=${uscroll.scrollTopBefore}|scrollTopAfter=${uscroll.scrollTopAfter}|scrollTopDelta=${uscroll.scrollTopDelta}|renderP95=${uscroll.renderP95}|renderMax=${uscroll.renderMax}|frameWorkP95=${uscroll.frameWorkP95}|frameIntervalP95=${uscroll.frameIntervalP95}|layoutReads=${uscroll.layoutReadsDuringRender}|longTasks=${uscroll.longTasks}|elapsedMs=${uscroll.elapsedMs}`,
+          `T12b-MEASURE|iso-load|utf16-scroll|steps=${utfSteps}|delta=${utfDelta}|renders=${utfRenderCount}|scrollTopBefore=${utfScrollTopBefore}|scrollTopAfter=${utfScrollTopAfter}|scrollTopDelta=${utfScrollTopDelta}|intervalSamples=${uscroll.frames}|renderP95=${uscroll.renderP95}|renderMax=${uscroll.renderMax}|frameWorkP95=${uscroll.frameWorkP95}|frameIntervalP95=${uscroll.frameIntervalP95}|frameIntervalMax=${uscroll.frameIntervalMax}|layoutReads=${uscroll.layoutReadsDuringRender}|longTasks=${uscroll.longTasks}|elapsedMs=${uscroll.elapsedMs}`,
         );
-        if (!(Number(uscroll.renders) >= utfSteps)) {
-          utf16Failures.push(`utf16 scroll rendered ${uscroll.renders} times < ${utfSteps} steps (scroll did not happen/render)`);
+        if (!(utfRenderCount >= utfSteps)) {
+          utf16Failures.push(`utf16 scroll rendered ${utfRenderCount} times < ${utfSteps} steps (scroll did not happen/render)`);
         }
         const utfMinScrollDelta = 0.9 * utfSteps * utfDelta;
-        if (!(Number(uscroll.scrollTopDelta) >= utfMinScrollDelta)) {
+        if (!(utfScrollTopDelta >= utfMinScrollDelta)) {
           utf16Failures.push(
-            `utf16 scroll scrollTop delta ${uscroll.scrollTopDelta}px < ${utfMinScrollDelta.toFixed(1)}px (0.9 x ${utfSteps} x ${utfDelta}px; before=${uscroll.scrollTopBefore} after=${uscroll.scrollTopAfter})`,
+            `utf16 scroll scrollTop delta ${utfScrollTopDelta}px < ${utfMinScrollDelta.toFixed(1)}px (0.9 x ${utfSteps} x ${utfDelta}px; before=${utfScrollTopBefore} after=${utfScrollTopAfter})`,
           );
         }
       }
       const total = await waitScanCompletely(h.p, 15000);
-      await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95, d7Arm: true });
+      await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95 });
       const target = Math.floor(total / 2);
-      const d7ctx = t12bD7Begin(h, fx.utf16);
-      const jt0 = d7ctx.jt0;
+      const jt0 = Date.now();
       h.p.gotoLine(target);
       const jw = (await h.probe.send('waitPainted', {
         timeoutMs: 6000,
@@ -5230,7 +5127,6 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
         requireLine: target,
       })) as Record<string, any>;
       const jms = Math.round(Number(jw.epoch) - jt0);
-      const d7 = await t12bD7End(h, fx.utf16, target, jw, d7ctx, 'E3|utf16-scrollorder-jump50|E4');
       const jEvents = t12bServeEvents.filter(
         (e) => samePath(e.file, fx.utf16) && e.startedAt >= jt0 && e.doneAt > 0,
       );
@@ -5262,7 +5158,7 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
   }
 
   // ---- D4: common-char UTF-16LE fixture (report-only first-paint target;
-  // conditional PASS line when a run meets <=200ms with no pre-paint long task) ----
+  // every non-failing run prints utf16c PASS or utf16c PARTIAL) ----
   {
     t12bServeEvents.length = 0;
     const tOpen = Date.now();
@@ -5283,37 +5179,16 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       // single evidence run, but first paint still exceeded 200ms (225ms), so
       // per the task's "若归因不成立" branch the <=200ms target is NOT a hard
       // failure assertion: the measured value is always printed as MEASURE,
-      // and a PASS line is emitted only on runs that meet wallMs<=200ms with
-      // zero pre-paint long tasks. Failing wp.ok still fails the fixture.
+      // and a result line is always printed (PASS when wallMs<=200ms with zero
+      // pre-paint long tasks, otherwise PARTIAL). Failing wp.ok still fails.
       if (!wp.ok) utf16cFailures.push(`utf16c first screen not filled: coverage=${a.coveragePct} gaps=${JSON.stringify(a.gaps)} blank=${JSON.stringify(a.blankPoints)}`);
-      if (utf16cFailures.length === 0 && wallMs >= 0 && wallMs <= 200 && preLt.length === 0) {
-        utf16cLine = `utf16c PASS: common-char UTF-16 fixture first paint openPaintMs=${wallMs} <=200ms, no >50ms long task (longTaskMax=${longTaskMax})`;
-      }
-      // D7 E1 (report-only): common-char UTF-16 fixture, scroll 12 steps then
-      // jump 50% — fast jump (<=150ms, 0 long tasks) supports the font-fallback
-      // explanation; ~500ms would support the encoding-independent one.
-      if (wp.ok) {
-        try {
-          const cVpH = Number((a.viewport as any)?.height ?? 400);
-          const cDelta = Math.max(1, Math.round(cVpH / 6));
-          await h.probe.send('textPerfReset', {});
-          const cscroll = (await h.probe.send('textScrollSteps', { n: 12, delta: cDelta })) as Record<string, any>;
-          console.log(
-            `T12b-MEASURE|D7|E1|utf16c-scroll|steps=12|delta=${cDelta}|renderP95=${cscroll.renderP95}|renderMax=${cscroll.renderMax}|frameWorkP95=${cscroll.frameWorkP95}|frameIntervalP95=${cscroll.frameIntervalP95}|layoutReads=${cscroll.layoutReadsDuringRender}|longTasks=${cscroll.longTasks}|elapsedMs=${cscroll.elapsedMs}`,
-          );
-          const totalC = await waitScanCompletely(h.p, 15000);
-          await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95, d7Arm: true });
-          const targetC = Math.floor(totalC / 2);
-          const ctxC = t12bD7Begin(h, fx.utf16c);
-          h.p.gotoLine(targetC);
-          const jwC = (await h.probe.send('waitPainted', {
-            timeoutMs: 6000,
-            minCoveragePct: 95,
-            requireLine: targetC,
-          })) as Record<string, any>;
-          await t12bD7End(h, fx.utf16c, targetC, jwC, ctxC, 'E1|utf16c-scrollorder-jump50');
-        } catch (e) {
-          console.log(`T12b-MEASURE|D7|E1|utf16c-scrollorder-jump50|error=${JSON.stringify(String(e))}`);
+      if (utf16cFailures.length === 0) {
+        if (wallMs >= 0 && wallMs <= 200 && preLt.length === 0) {
+          utf16cLine = `utf16c PASS: common-char UTF-16 fixture first paint openPaintMs=${wallMs} <=200ms, no >50ms long task (longTaskMax=${longTaskMax})`;
+        } else if (wallMs > 200) {
+          utf16cLine = `utf16c PARTIAL: common-char UTF-16 fixture first paint openPaintMs=${wallMs} >200ms (target <=200ms unmet; longTaskMax=${longTaskMax}, prePaintLongTasks=${preLt.length})`;
+        } else {
+          utf16cLine = `utf16c PARTIAL: common-char UTF-16 fixture first paint openPaintMs=${wallMs} <=200ms but pre-paint long tasks=${preLt.length} (longTaskMax=${longTaskMax}; target <=200ms + 0 long tasks unmet)`;
         }
       }
     } finally {
@@ -5339,18 +5214,22 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
         const rSteps = 12;
         const rvH = Number((a.viewport as any)?.height ?? 400);
         const rDelta = Math.max(1, Math.round(rvH / 6));
+        const rScrollTopBefore = await t12bReadScrollTop(h);
         await h.probe.send('textPerfReset', {});
         const rscroll = (await h.probe.send('textScrollSteps', { n: rSteps, delta: rDelta })) as Record<string, any>;
+        const rScrollTopAfter = await t12bReadScrollTop(h);
+        const rScrollTopDelta = rScrollTopAfter - rScrollTopBefore;
+        const rRenderCount = Number(rscroll.renderCount);
         console.log(
-          `T12b-MEASURE|iso-load|utf16r-scroll|steps=${rSteps}|delta=${rDelta}|renders=${rscroll.renders}|scrollTopBefore=${rscroll.scrollTopBefore}|scrollTopAfter=${rscroll.scrollTopAfter}|scrollTopDelta=${rscroll.scrollTopDelta}|renderP95=${rscroll.renderP95}|renderMax=${rscroll.renderMax}|frameWorkP95=${rscroll.frameWorkP95}|frameIntervalP95=${rscroll.frameIntervalP95}|layoutReads=${rscroll.layoutReadsDuringRender}|longTasks=${rscroll.longTasks}|elapsedMs=${rscroll.elapsedMs}`,
+          `T12b-MEASURE|iso-load|utf16r-scroll|steps=${rSteps}|delta=${rDelta}|renders=${rRenderCount}|scrollTopBefore=${rScrollTopBefore}|scrollTopAfter=${rScrollTopAfter}|scrollTopDelta=${rScrollTopDelta}|intervalSamples=${rscroll.frames}|renderP95=${rscroll.renderP95}|renderMax=${rscroll.renderMax}|frameWorkP95=${rscroll.frameWorkP95}|frameIntervalP95=${rscroll.frameIntervalP95}|frameIntervalMax=${rscroll.frameIntervalMax}|layoutReads=${rscroll.layoutReadsDuringRender}|longTasks=${rscroll.longTasks}|elapsedMs=${rscroll.elapsedMs}`,
         );
-        if (!(Number(rscroll.renders) >= rSteps)) {
-          utf16Failures.push(`utf16r scroll rendered ${rscroll.renders} times < ${rSteps} steps (scroll did not happen/render)`);
+        if (!(rRenderCount >= rSteps)) {
+          utf16Failures.push(`utf16r scroll rendered ${rRenderCount} times < ${rSteps} steps (scroll did not happen/render)`);
         }
         const rMinScrollDelta = 0.9 * rSteps * rDelta;
-        if (!(Number(rscroll.scrollTopDelta) >= rMinScrollDelta)) {
+        if (!(rScrollTopDelta >= rMinScrollDelta)) {
           utf16Failures.push(
-            `utf16r scroll scrollTop delta ${rscroll.scrollTopDelta}px < ${rMinScrollDelta.toFixed(1)}px (0.9 x ${rSteps} x ${rDelta}px; before=${rscroll.scrollTopBefore} after=${rscroll.scrollTopAfter})`,
+            `utf16r scroll scrollTop delta ${rScrollTopDelta}px < ${rMinScrollDelta.toFixed(1)}px (0.9 x ${rSteps} x ${rDelta}px; before=${rScrollTopBefore} after=${rScrollTopAfter})`,
           );
         }
       }
@@ -5363,6 +5242,7 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
     isoFailures,
     isoScrollFailures,
     isoScrollLine,
+    isoJumpEndCoverage,
     utf16Failures,
     utf16Partial,
     utf16PartialLine,
@@ -5388,12 +5268,14 @@ async function runT12bNewIsoSelect(
     const wp = await h.probe.send('waitPainted', { timeoutMs: 6000, minCoveragePct: 95 });
     if (!wp.ok) failures.push(`iso-select open not filled: ${JSON.stringify((wp.audit as any).gaps)}`);
     await h.probe.send('textPerfReset', {});
+    const growAttempts: Record<string, any>[] = [];
     let grow = (await h.probe.send('textDragGrow', {
       startLine: 0,
       startChar: 8,
       targetCount: 30,
       xMode: 'scrollbar',
     })) as Record<string, any>;
+    growAttempts.push(grow);
     // A real OS window blur during the synthetic ~1s drag invalidates the
     // frame-interval sample: retry the measurement while focus is stable.
     for (let attempt = 0; attempt < 2 && Number(grow.rearmed) > 0; attempt++) {
@@ -5403,9 +5285,11 @@ async function runT12bNewIsoSelect(
         targetCount: 30,
         xMode: 'scrollbar',
       })) as Record<string, any>;
+      growAttempts.push(grow);
     }
+    t12bLogGrowAttempts('dragGrow', growAttempts);
     console.log(
-      `T12b-MEASURE|iso-select|dragGrow|steps=${grow.steps}|renders=${grow.renderCount}|renderP95=${grow.renderP95}|renderMax=${grow.renderMax}|frameWorkP95=${grow.frameWorkP95}|frameWorkMax=${grow.frameWorkMax}|frameIntervalP95=${grow.frameIntervalP95}|layoutReads=${grow.layoutReadsDuringRender}|domRows=${grow.domRows}|anchor=${grow.anchorLine}|focus=${grow.focusLine}|selLines=${grow.selLines}|selLen=${grow.selTextLen}|slicedSel=${grow.slicedLinesInSelection}|longTasks=${grow.longTasks}|rearmed=${grow.rearmed}|interrupted=${grow.interrupted}|caliber=renderCoreOnly|elapsedMs=${grow.elapsedMs}`,
+      `T12b-MEASURE|iso-select|dragGrow|steps=${grow.steps}|renders=${grow.renderCount}|renderP95=${grow.renderP95}|renderMax=${grow.renderMax}|frameWorkP95=${grow.frameWorkP95}|frameWorkMax=${grow.frameWorkMax}|frameIntervalP95=${grow.frameIntervalP95}|frameIntervalMax=${grow.frameIntervalMax}|intervalSamples=${grow.frames}|layoutReads=${grow.layoutReadsDuringRender}|domRows=${grow.domRows}|anchor=${grow.anchorLine}|focus=${grow.focusLine}|selLines=${grow.selLines}|selLen=${grow.selTextLen}|slicedSel=${grow.slicedLinesInSelection}|longTasks=${grow.longTasks}|rearmed=${grow.rearmed}|interrupted=${grow.interrupted}|caliber=renderCoreOnly|elapsedMs=${grow.elapsedMs}`,
     );
     console.log(
       `T12b-MEASURE|iso-select|dragGrowStages|stages=${JSON.stringify(grow.stages)}|diag=${JSON.stringify(grow.diag)}`,
@@ -5417,6 +5301,10 @@ async function runT12bNewIsoSelect(
       failures.push(`iso-select drag must run on genuinely sliced long rows (slicedLinesInSelection=${grow.slicedLinesInSelection})`);
     }
     if (!(Number(grow.renderCount) >= 5)) failures.push(`iso-select too few renders measured (${grow.renderCount})`);
+    const growIntervalSamples = Number(grow.frames);
+    if (!(growIntervalSamples >= Number(grow.steps) - 1)) {
+      failures.push(`iso-select drag intervalSamples=${growIntervalSamples} < steps-1=${Number(grow.steps) - 1} (too few active frame samples)`);
+    }
     // T12b P1-6: the re-arm counter must be a reported, finite field — a real
     // window blur re-arms (rearmed>0, the retry loop above re-measures); any
     // other deactivation surfaces as interrupted>0 and fails below.
@@ -5436,12 +5324,84 @@ async function runT12bNewIsoSelect(
     if (!(Number(grow.frameIntervalP95) <= FRAME_INTERVAL_P95_BUDGET_MS)) {
       failures.push(`iso-select drag frame interval p95 ${grow.frameIntervalP95}ms > ${FRAME_INTERVAL_P95_BUDGET_MS}ms`);
     }
+    if (!(Number(grow.frameIntervalMax) <= FRAME_INTERVAL_MAX_JANK_MS)) {
+      failures.push(`iso-select drag frame interval max ${grow.frameIntervalMax}ms > ${FRAME_INTERVAL_MAX_JANK_MS}ms`);
+    }
     if (!(Number(grow.longTasks) === 0)) failures.push(`iso-select drag had long tasks ${JSON.stringify(grow.longTaskDurations)}`);
     if (grow.selCollapsed === true) failures.push('iso-select drag selection collapsed');
     // T12b P1-6: a non-blur deactivation is a genuine production interruption;
     // the probe must report it instead of silently re-arming.
     if (Number(grow.interrupted) !== 0) {
       failures.push(`iso-select drag was interrupted ${grow.interrupted}x outside a window blur (rearmed=${grow.rearmed})`);
+    }
+
+    // W6: real ClipboardEvent('copy') on the 30-row sliced selection left by
+    // dragGrow — host expands full endpoints; assert exact length/head/mid/tail
+    // and zero long tasks across the copy window (copyMs logged).
+    {
+      const copyStride = fx.slicedLineLen + 1;
+      const copyAnchorLine = Number(grow.anchorLine);
+      const copyFocusLine = Number(grow.focusLine);
+      const copyAnchorChar = Number(grow.anchorChar);
+      const copyFocusChar = Number(grow.focusChar);
+      const copyStartOffset = copyAnchorLine * copyStride + copyAnchorChar;
+      const copyEndOffset = copyFocusLine * copyStride + copyFocusChar;
+      const copyExpectedLen = copyEndOffset - copyStartOffset;
+      const copyEndpointsOk =
+        Number.isInteger(copyAnchorLine) &&
+        Number.isInteger(copyFocusLine) &&
+        Number.isInteger(copyAnchorChar) &&
+        Number.isInteger(copyFocusChar) &&
+        copyAnchorLine === 0 &&
+        copyFocusLine >= 29 &&
+        copyAnchorChar >= 0 &&
+        copyFocusChar >= 0 &&
+        copyExpectedLen > 0;
+      const copyExpected = copyEndpointsOk ? t12bExpectedFileRange(fx.sliced, copyStartOffset, copyExpectedLen) : '';
+      const copyWindowProbe = h.probe.send('waitPainted', { timeoutMs: 250, minCoveragePct: 999 });
+      const copyStart = Date.now();
+      const copyEv = (await h.probe.send('dispatchCopyEvent', { target: 'body' })) as Record<string, any>;
+      let copyClip = '';
+      const copyDeadline = Date.now() + 15000;
+      while (Date.now() < copyDeadline) {
+        try {
+          copyClip = await vscode.env.clipboard.readText();
+        } catch {
+          copyClip = '';
+        }
+        if (copyExpectedLen > 0 && copyClip.length === copyExpectedLen) break;
+        await sleep(30);
+      }
+      const copyMs = Date.now() - copyStart;
+      const copyWindow = (await copyWindowProbe) as Record<string, any>;
+      const copyLenOk = copyEndpointsOk && copyClip.length === copyExpectedLen;
+      const copyHeadOk = copyLenOk && copyClip.slice(0, 64) === copyExpected.slice(0, 64);
+      const copyMidAt = Math.floor(copyExpectedLen / 2);
+      const copyMidOk =
+        copyLenOk && copyClip.slice(copyMidAt, copyMidAt + 64) === copyExpected.slice(copyMidAt, copyMidAt + 64);
+      const copyTailOk = copyLenOk && copyClip.slice(copyExpectedLen - 64) === copyExpected.slice(copyExpectedLen - 64);
+      const copyLongTasks = Number(copyWindow.longTasks);
+      console.log(
+        `T12b-MEASURE|iso-select|copy30|prevented=${String(copyEv.prevented)}|fromLine=${copyAnchorLine}|fromChar=${copyAnchorChar}|toLine=${copyFocusLine}|toChar=${copyFocusChar}|clipLen=${copyClip.length}|expected=${copyExpectedLen}|copyMs=${copyMs}|headOk=${String(copyHeadOk)}|midOk=${String(copyMidOk)}|tailOk=${String(copyTailOk)}|longTasks=${copyLongTasks}`,
+      );
+      if (!copyEndpointsOk) {
+        failures.push(
+          `copy30 setup: invalid 30-row selection endpoints (anchor=${copyAnchorLine}:${copyAnchorChar}, focus=${copyFocusLine}:${copyFocusChar})`,
+        );
+      }
+      if (copyEv.prevented !== true) {
+        failures.push(`copy30: real ClipboardEvent('copy') not routed through host copy handler (prevented=${copyEv.prevented})`);
+      }
+      if (!copyLenOk) failures.push(`copy30: clipboard length=${copyClip.length} (expected ${copyExpectedLen})`);
+      else {
+        if (!copyHeadOk) failures.push('copy30: clipboard head mismatch');
+        if (!copyMidOk) failures.push('copy30: clipboard middle mismatch');
+        if (!copyTailOk) failures.push('copy30: clipboard tail mismatch');
+      }
+      if (!(copyLongTasks === 0)) {
+        failures.push(`copy30: copy window had long tasks (longTasks=${copyLongTasks}, durations=${JSON.stringify(copyWindow.longTaskDurations ?? [])})`);
+      }
+      await h.p.probeTextForTest({ op: 'clearSelection' });
     }
 
     // Edge drag DOM-row independence (large DOM then small DOM).
@@ -5638,12 +5598,14 @@ async function runT12bNewIsoSelect(
     // same process: if render p95 does not grow, the en/zh difference is a
     // cross-run environment effect, not per-process state accumulation.
     await h.probe.send('textPerfReset', {});
+    const grow2Attempts: Record<string, any>[] = [];
     let grow2 = (await h.probe.send('textDragGrow', {
       startLine: 0,
       startChar: 8,
       targetCount: 30,
       xMode: 'scrollbar',
     })) as Record<string, any>;
+    grow2Attempts.push(grow2);
     for (let attempt = 0; attempt < 2 && Number(grow2.rearmed) > 0; attempt++) {
       grow2 = (await h.probe.send('textDragGrow', {
         startLine: 0,
@@ -5651,9 +5613,11 @@ async function runT12bNewIsoSelect(
         targetCount: 30,
         xMode: 'scrollbar',
       })) as Record<string, any>;
+      grow2Attempts.push(grow2);
     }
+    t12bLogGrowAttempts('dragGrow2', grow2Attempts);
     console.log(
-      `T12b-MEASURE|iso-select|dragGrow2|renders=${grow2.renderCount}|renderP95=${grow2.renderP95}|renderMax=${grow2.renderMax}|frameWorkP95=${grow2.frameWorkP95}|frameIntervalP95=${grow2.frameIntervalP95}|layoutReads=${grow2.layoutReadsDuringRender}|selLen=${grow2.selTextLen}|interrupted=${grow2.interrupted}|stages=${JSON.stringify(grow2.stages)}|diag=${JSON.stringify(grow2.diag)}`,
+      `T12b-MEASURE|iso-select|dragGrow2|renders=${grow2.renderCount}|renderP95=${grow2.renderP95}|renderMax=${grow2.renderMax}|frameWorkP95=${grow2.frameWorkP95}|frameIntervalP95=${grow2.frameIntervalP95}|frameIntervalMax=${grow2.frameIntervalMax}|intervalSamples=${grow2.frames}|layoutReads=${grow2.layoutReadsDuringRender}|selLen=${grow2.selTextLen}|interrupted=${grow2.interrupted}|stages=${JSON.stringify(grow2.stages)}|diag=${JSON.stringify(grow2.diag)}`,
     );
   } finally {
     await closeT12b(h);
@@ -5742,18 +5706,25 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
         }
 
         // Async frame/paint scroll measurement inside the huge sliced row.
+        const fullScrollTopBefore = await t12bReadScrollTop(h);
         await h.probe.send('textPerfReset', {});
         const fullScrollSteps = 16;
         const fullScrollDelta = 400;
         const scroll = (await h.probe.send('textScrollSteps', { n: fullScrollSteps, delta: fullScrollDelta })) as Record<string, any>;
+        const fullScrollTopAfter = await t12bReadScrollTop(h);
+        const fullScrollTopDelta = fullScrollTopAfter - fullScrollTopBefore;
+        const fullIntervalSamples = Number(scroll.frames);
         console.log(
-          `T12b-MEASURE|full-line|${label}|scroll|steps=${fullScrollSteps}|delta=${fullScrollDelta}|renders=${scroll.renderCount}|scrollTopBefore=${scroll.scrollTopBefore}|scrollTopAfter=${scroll.scrollTopAfter}|scrollTopDelta=${scroll.scrollTopDelta}|renderP95=${scroll.renderP95}|renderMax=${scroll.renderMax}|frameWorkP95=${scroll.frameWorkP95}|frameWorkMax=${scroll.frameWorkMax}|frameIntervalP95=${scroll.frameIntervalP95}|layoutReads=${scroll.layoutReadsDuringRender}|longTasks=${scroll.longTasks}|elapsedMs=${scroll.elapsedMs}`,
+          `T12b-MEASURE|full-line|${label}|scroll|steps=${fullScrollSteps}|delta=${fullScrollDelta}|renders=${scroll.renderCount}|scrollTopBefore=${fullScrollTopBefore}|scrollTopAfter=${fullScrollTopAfter}|scrollTopDelta=${fullScrollTopDelta}|intervalSamples=${fullIntervalSamples}|renderP95=${scroll.renderP95}|renderMax=${scroll.renderMax}|frameWorkP95=${scroll.frameWorkP95}|frameWorkMax=${scroll.frameWorkMax}|frameIntervalP95=${scroll.frameIntervalP95}|frameIntervalMax=${scroll.frameIntervalMax}|layoutReads=${scroll.layoutReadsDuringRender}|longTasks=${scroll.longTasks}|elapsedMs=${scroll.elapsedMs}`,
         );
         if (!(Number(scroll.renderCount) >= fullScrollSteps)) failures.push(`${label} scroll rendered ${scroll.renderCount} times < ${fullScrollSteps} steps`);
+        if (!(fullIntervalSamples >= fullScrollSteps - 1)) {
+          failures.push(`${label} scroll intervalSamples=${fullIntervalSamples} < steps-1=${fullScrollSteps - 1} (too few active frame samples)`);
+        }
         const fullMinScrollDelta = 0.9 * fullScrollSteps * fullScrollDelta;
-        if (!(Number(scroll.scrollTopDelta) >= fullMinScrollDelta)) {
+        if (!(fullScrollTopDelta >= fullMinScrollDelta)) {
           failures.push(
-            `${label} scroll scrollTop delta ${scroll.scrollTopDelta}px < ${fullMinScrollDelta.toFixed(1)}px (0.9 x ${fullScrollSteps} x ${fullScrollDelta}px; before=${scroll.scrollTopBefore} after=${scroll.scrollTopAfter})`,
+            `${label} scroll scrollTop delta ${fullScrollTopDelta}px < ${fullMinScrollDelta.toFixed(1)}px (0.9 x ${fullScrollSteps} x ${fullScrollDelta}px; before=${fullScrollTopBefore} after=${fullScrollTopAfter})`,
           );
         }
         if (!(Number(scroll.renderP95) <= 16)) failures.push(`${label} scroll render p95 ${scroll.renderP95}ms > 16ms`);
@@ -5761,14 +5732,20 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
         if (!(Number(scroll.frameIntervalP95) <= FRAME_INTERVAL_P95_BUDGET_MS)) {
           failures.push(`${label} scroll frame interval p95 ${scroll.frameIntervalP95}ms > ${FRAME_INTERVAL_P95_BUDGET_MS}ms`);
         }
+        if (!(Number(scroll.frameIntervalMax) <= FRAME_INTERVAL_MAX_JANK_MS)) {
+          failures.push(`${label} scroll frame interval max ${scroll.frameIntervalMax}ms > ${FRAME_INTERVAL_MAX_JANK_MS}ms`);
+        }
         if (!(Number(scroll.longTasks) === 0)) failures.push(`${label} scroll had long tasks ${JSON.stringify(scroll.longTaskDurations)}`);
 
         // Drag selection on the genuinely sliced huge row.
         await h.probe.send('textPerfReset', {});
         const sdrag = (await h.probe.send('textSlicedDrag', { line: 0, steps: 12, delta: 280 })) as Record<string, any>;
         console.log(
-          `T12b-MEASURE|full-line|${label}|drag|steps=${sdrag.steps}|renders=${sdrag.renderCount}|renderP95=${sdrag.renderP95}|frameWorkP95=${sdrag.frameWorkP95}|frameIntervalP95=${sdrag.frameIntervalP95}|layoutReads=${sdrag.layoutReadsDuringRender}|longTasks=${sdrag.longTasks}|domRows=${sdrag.domRows}|selLen=${sdrag.selTextLen}|selCollapsed=${String(sdrag.selCollapsed)}|slicedSel=${sdrag.slicedLinesInSelection}|rearmed=${sdrag.rearmed}|interrupted=${sdrag.interrupted}|intervalSamples=${sdrag.intervalSamples}|waitFramesMax=${sdrag.waitFramesMax}|waitMsMax=${sdrag.waitMsMax}|waitFramesTotal=${sdrag.waitFramesTotal}|waitMsTotal=${sdrag.waitMsTotal}|waitTimeouts=${sdrag.waitTimeouts}|elapsedMs=${sdrag.elapsedMs}`,
+          `T12b-MEASURE|full-line|${label}|drag|steps=${sdrag.steps}|renders=${sdrag.renderCount}|renderP95=${sdrag.renderP95}|frameWorkP95=${sdrag.frameWorkP95}|frameIntervalP95=${sdrag.frameIntervalP95}|frameIntervalMax=${sdrag.frameIntervalMax}|layoutReads=${sdrag.layoutReadsDuringRender}|longTasks=${sdrag.longTasks}|domRows=${sdrag.domRows}|selLen=${sdrag.selTextLen}|selCollapsed=${String(sdrag.selCollapsed)}|slicedSel=${sdrag.slicedLinesInSelection}|rearmed=${sdrag.rearmed}|interrupted=${sdrag.interrupted}|intervalSamples=${sdrag.intervalSamples}|waitFramesMax=${sdrag.waitFramesMax}|waitMsMax=${sdrag.waitMsMax}|waitFramesTotal=${sdrag.waitFramesTotal}|waitMsTotal=${sdrag.waitMsTotal}|waitTimeouts=${sdrag.waitTimeouts}|elapsedMs=${sdrag.elapsedMs}`,
         );
+        if (!(Number(sdrag.intervalSamples) >= Number(sdrag.steps) - 1)) {
+          failures.push(`${label} drag intervalSamples=${sdrag.intervalSamples} < steps-1=${Number(sdrag.steps) - 1} (too few active frame samples)`);
+        }
         // D2: slice-coverage feed waits are excluded from active frame
         // intervals and bounded separately (hard ceilings, not thresholds).
         if (!(Number(sdrag.waitTimeouts) === 0)) {
@@ -5802,6 +5779,9 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
         if (!(Number(sdrag.frameIntervalP95) <= FRAME_INTERVAL_P95_BUDGET_MS)) {
           failures.push(`${label} drag frame interval p95 ${sdrag.frameIntervalP95}ms > ${FRAME_INTERVAL_P95_BUDGET_MS}ms`);
         }
+        if (!(Number(sdrag.frameIntervalMax) <= FRAME_INTERVAL_MAX_JANK_MS)) {
+          failures.push(`${label} drag frame interval max ${sdrag.frameIntervalMax}ms > ${FRAME_INTERVAL_MAX_JANK_MS}ms`);
+        }
         if (!(Number(sdrag.longTasks) === 0)) failures.push(`${label} drag had long tasks ${JSON.stringify(sdrag.longTaskDurations)}`);
         await h.p.probeTextForTest({ op: 'clearSelection' });
 
@@ -5820,7 +5800,7 @@ async function runT12bNewFullLine(fx: T12bFixtures): Promise<{ failures: string[
           h.ctl.sliceDelayMs = 0;
           const sliceCallsAfterDelay = h.ctl.calls.slice;
           console.log(
-            `T12b-MEASURE|full-line|${label}|dragDelay|delayMs=40|sliceCalls=${sliceCallsAfterDelay - sliceCallsBeforeDelay}|steps=${ddrag.steps}|renderP95=${ddrag.renderP95}|frameWorkP95=${ddrag.frameWorkP95}|frameIntervalP95=${ddrag.frameIntervalP95}|frameIntervalAllP95=${ddrag.frameIntervalAllP95}|frameIntervalAllMax=${ddrag.frameIntervalAllMax}|intervalSamples=${ddrag.intervalSamples}|layoutReads=${ddrag.layoutReadsDuringRender}|longTasks=${ddrag.longTasks}|waitFramesMax=${ddrag.waitFramesMax}|waitMsMax=${ddrag.waitMsMax}|waitFramesTotal=${ddrag.waitFramesTotal}|waitMsTotal=${ddrag.waitMsTotal}|waitTimeouts=${ddrag.waitTimeouts}|selLen=${ddrag.selTextLen}|selCollapsed=${String(ddrag.selCollapsed)}`,
+            `T12b-MEASURE|full-line|${label}|dragDelay|delayMs=40|sliceCalls=${sliceCallsAfterDelay - sliceCallsBeforeDelay}|steps=${ddrag.steps}|renderP95=${ddrag.renderP95}|frameWorkP95=${ddrag.frameWorkP95}|frameIntervalP95=${ddrag.frameIntervalP95}|frameIntervalMax=${ddrag.frameIntervalMax}|frameIntervalAllP95=${ddrag.frameIntervalAllP95}|frameIntervalAllMax=${ddrag.frameIntervalAllMax}|intervalSamples=${ddrag.intervalSamples}|layoutReads=${ddrag.layoutReadsDuringRender}|longTasks=${ddrag.longTasks}|waitFramesMax=${ddrag.waitFramesMax}|waitMsMax=${ddrag.waitMsMax}|waitFramesTotal=${ddrag.waitFramesTotal}|waitMsTotal=${ddrag.waitMsTotal}|waitTimeouts=${ddrag.waitTimeouts}|selLen=${ddrag.selTextLen}|selCollapsed=${String(ddrag.selCollapsed)}`,
           );
           await h.p.probeTextForTest({ op: 'clearSelection' });
         }
@@ -6390,7 +6370,7 @@ async function runT12bChecks(): Promise<void> {
       const lr = await runT12bNewIsoLoad(fh.fx);
       if (lr.isoFailures.length === 0) {
         console.log(
-          'iso-load PASS: 2.14GB ISO-class first screen single request (0,55); paint-based open <=200ms, jump50 <=100ms, jump-to-end <=100ms (1 serve each, <=16 MiB read, 0 long tasks, landing correct)',
+          `iso-load PASS: 2.14GB ISO-class first screen single request (0,55); paint-based open <=200ms, jump50 <=100ms, jump-to-end <=100ms (1 serve each, <=16 MiB read, 0 long tasks, landing correct); landing viewport coverage ${lr.isoJumpEndCoverage ?? -1}% (compressed-zone known limit)`,
         );
       } else {
         console.log(`T12b-FAIL|iso-load|${lr.isoFailures.slice(0, 12).join(' ; ')}`);
