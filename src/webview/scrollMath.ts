@@ -585,7 +585,7 @@ export function wrapSpacerHeight(
 
 /** Largest line whose natural top is ≤ y (topOfLine is strictly monotone:
  * every row is at least one unit tall, so a binary search cannot stick). */
-function lineAtNatural(y: number, rowTops: number[], estRowH: number, totalLines: number): number {
+export function lineAtNatural(y: number, rowTops: number[], estRowH: number, totalLines: number): number {
   if (!(y > 0)) return 0;
   let lo = 0;
   let hi = totalLines - 1;

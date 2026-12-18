@@ -20,6 +20,7 @@ import {
   MAX_DISPLAY_COLS_PER_CHAR,
   WALK_BYTE_CAP,
   displayLengthOfLine,
+  lineAtNatural,
   lineToScroll,
   MAX_LINE_DISPLAY_CHARS_DEFAULT,
   pickEvictionLines,
@@ -446,6 +447,13 @@ interface RenderGeom {
   hi: number;
 }
 let lastRenderGeom: RenderGeom | null = null;
+/** Fine wheel position: viewport top is `fineIntra` natural screen px below
+ * the top of `fineLine`. null = derive from scroller.scrollTop. scrollTop is an
+ * integer bounded by the ~33.5M px spacer, so in a large compressed file one
+ * scrollTop px is hundreds of rows; the wheel tracks the exact screen-pixel
+ * position here and only writes the nearest scrollTop for the scrollbar. */
+let fineLine: number | null = null;
+let fineIntra = 0;
 // ---- per-line wrap layout (wordWrap + auto wrapLines, virtual branch) ----
 /** Byte offset of each tracked line start, -1 = unknown; fed by `lines` batches. */
 let lineOffsets: number[] = [];
@@ -586,6 +594,8 @@ interface BinaryRowMap {
   first: number;
   baseY: number;
   clientHeight: number;
+  fineLine: number | null;
+  fineIntra: number;
 }
 let binaryRowMap: BinaryRowMap | undefined;
 /** Test-only hook (T11c probe): reports each selection flush duration in ms
@@ -701,6 +711,9 @@ const scrollTracker = createScrollTracker(scroller.scrollTop, scroller.scrollLef
 let userScrollCount = 0;
 function setScrollerTop(value: number): void {
   if (!Number.isFinite(value)) return;
+  // Any explicit navigation/restore leaves fine wheel mode: scrollTop becomes
+  // the source of truth again.
+  clearFinePos();
   const beforeTop = scroller.scrollTop;
   const beforeLeft = scroller.scrollLeft;
   scroller.scrollTop = Math.max(0, value);
@@ -958,7 +971,7 @@ function topByteOffsetForSwitch(): number | null {
  * wrap mode (0 when the line starts at the viewport top / non-wrapped mode). */
 function topLineInnerByteOffset(line: number): number {
   if (binaryMode) return 0;
-  const top = scroller.scrollTop;
+  const top = fineLine !== null ? naturalTopOfLine(fineLine) + fineIntra : scroller.scrollTop;
   let lineTop: number;
   let lineHeight: number;
   if (fullWrap) {
@@ -1889,6 +1902,8 @@ function recomputeSampleForLine(i: number): void {
 interface ScrollAnchor {
   line: number;
   frac: number;
+  /** Set when the anchor came from fine wheel mode: natural px below line top. */
+  fineIntra?: number;
 }
 
 /** Scroll-space height of one line slot (handles compressed mapping). */
@@ -1909,6 +1924,9 @@ function scrollSpanOfLine(line: number): number {
 /** Capture the current top line + fraction inside its slot so a rowTops
  * rewrite keeps the reader at the same place (compressed regime included). */
 function captureScrollAnchor(): ScrollAnchor {
+  if (fineLine !== null) {
+    return { line: fineLine, frac: 0, fineIntra };
+  }
   const line = firstVisible();
   const base = scrollToY(line);
   const slot = scrollSpanOfLine(line);
@@ -1924,6 +1942,10 @@ function scrollTopForLineFrac(line: number, frac: number): number {
 
 function restoreScrollAnchor(a: ScrollAnchor | null): void {
   if (!a || a.line < 0 || a.line >= totalLines) return;
+  if (a.fineIntra !== undefined) {
+    setFinePos(a.line, a.fineIntra);
+    return;
+  }
   setScrollerTop(scrollTopForLineFrac(a.line, a.frac));
 }
 
@@ -2141,7 +2163,7 @@ function applyMeasuredWrapRows(candidates: Set<number>, all: boolean): void {
     if (wrapPerLine()) {
       const first = firstVisible();
       const baseTop = topOfLine(first, rowTops, estRowH());
-      rowsEl.style.transform = `translateY(${scrollToY(first)}px)`;
+      rowsEl.style.transform = `translateY(${renderTranslateY(first)}px)`;
       for (const [line, r] of rowEls) {
         // Parked selection-retained rows keep their off-screen position
         // until they re-enter the visible window (which unparks them).
@@ -2330,6 +2352,230 @@ function lineAtY(y: number, clientHeight?: number): number {
   return scrollToLine(y, totalLines, spacerH, rowH, vh);
 }
 
+// ---- fine-grained wheel position (screen-row scrolling) ----
+// A wheel notch moves one third of the viewport height in screen pixels in
+// every mode. The DOM rows are positioned by their natural rowBoxH heights;
+// the compressed scrollbar only scales where a line sits.
+interface FinePos {
+  line: number;
+  intra: number;
+}
+
+function naturalTopOfLine(line: number): number {
+  if (totalLines <= 0) return 0;
+  const l = Math.max(0, Math.min(totalLines - 1, line));
+  if (wrapPerLine()) return topOfLine(l, rowTops, estRowH());
+  return l * rowH;
+}
+
+function naturalContentHeight(): number {
+  if (totalLines <= 0) return 0;
+  if (wrapPerLine()) {
+    const eh = estRowH();
+    const tail = lastLineSlotPx() ?? eh;
+    return totalLines === 1 ? tail : topOfLine(totalLines - 1, rowTops, eh) + tail;
+  }
+  return totalLines * rowH;
+}
+
+function naturalMaxTop(): number {
+  if (totalLines <= 0) return 0;
+  const vh = viewportH > 0 ? viewportH : 400;
+  const m = naturalScrollMap();
+  // Native regime: the DOM cannot scroll past content-end minus viewport.
+  if (m.natural <= m.spacer) return Math.max(0, m.natural - vh);
+  // Compressed regime: the scrollbar maps its max position to the last line's
+  // top (not content-end minus viewport); allow wheel at least that far.
+  return Math.max(naturalTopOfLine(totalLines - 1), m.natural - vh);
+}
+
+function lineAtNaturalTop(top: number): number {
+  if (totalLines <= 0) return 0;
+  if (wrapPerLine()) return lineAtNatural(top, rowTops, estRowH(), totalLines);
+  return Math.max(0, Math.min(totalLines - 1, Math.floor(top / rowH)));
+}
+
+interface NaturalScrollMap {
+  natural: number;
+  spacer: number;
+  maxScroll: number;
+  denom: number;
+}
+
+function naturalScrollMap(): NaturalScrollMap {
+  const vh = viewportH > 0 ? viewportH : 400;
+  if (wrapPerLine()) {
+    const eh = estRowH();
+    const tail = lastLineSlotPx() ?? eh;
+    const spacer = wrapSpacerHeight(rowTops, eh, totalLines, WRAP_SPACER_MAX, tail);
+    const natural = totalLines === 1 ? tail : topOfLine(totalLines - 1, rowTops, eh) + tail;
+    return {
+      natural,
+      spacer,
+      maxScroll: Math.max(0, spacer - vh),
+      denom: totalLines <= 1 ? 0 : topOfLine(totalLines - 1, rowTops, eh),
+    };
+  }
+  const natural = totalLines * rowH;
+  const spacer = spacerHeight(totalLines, rowH, SPACER_MAX);
+  return {
+    natural,
+    spacer,
+    maxScroll: Math.max(0, spacer - vh),
+    denom: totalLines <= 1 ? 0 : (totalLines - 1) * rowH,
+  };
+}
+
+/** Map a natural viewport top onto the integer scrollTop (proportional in the
+ * compressed regime, exact in the native regime). */
+function fineScrollTopForNatural(top: number): number {
+  if (totalLines <= 0) return 0;
+  const m = naturalScrollMap();
+  if (m.natural <= m.spacer) return Math.max(0, Math.min(m.maxScroll, Math.round(top)));
+  if (m.denom <= 0 || m.maxScroll <= 0) return 0;
+  return Math.max(0, Math.min(m.maxScroll, Math.round((top / m.denom) * m.maxScroll)));
+}
+
+/** Clamp (line, intra) to the content top/bottom. */
+function fineClampPos(line: number, intra: number): FinePos {
+  if (totalLines <= 0) return { line: 0, intra: 0 };
+  const l0 = Number.isFinite(line) ? Math.floor(line) : 0;
+  let l = Math.max(0, Math.min(totalLines - 1, l0));
+  let off = Number.isFinite(intra) ? Math.max(0, intra) : 0;
+  const maxTop = naturalMaxTop();
+  const flatTop = naturalTopOfLine(l) + off;
+  if (flatTop > maxTop) {
+    const top = maxTop;
+    l = lineAtNaturalTop(top);
+    off = Math.max(0, top - naturalTopOfLine(l));
+  }
+  return { line: l, intra: off };
+}
+
+/** Move a (line, intra) position by `deltaPx` natural screen pixels using the
+ * same per-line rowBoxH heights the renderer positions rows with. */
+function fineStepPos(line: number, intra: number, deltaPx: number): FinePos {
+  if (totalLines <= 0) return { line: 0, intra: 0 };
+  let l = Math.max(0, Math.min(totalLines - 1, line));
+  let off = Math.max(0, Math.min(Math.max(1, rowBoxH(l)), intra));
+  let rem = Number.isFinite(deltaPx) ? deltaPx : 0;
+  if (rem > 0) {
+    while (rem > 0) {
+      const h = Math.max(1, rowBoxH(l));
+      const avail = h - off;
+      if (rem < avail) {
+        off += rem;
+        rem = 0;
+        break;
+      }
+      rem -= avail;
+      if (l >= totalLines - 1) {
+        off = h;
+        break;
+      }
+      l++;
+      off = 0;
+    }
+  } else if (rem < 0) {
+    rem = -rem;
+    while (rem > 0) {
+      if (off > 0) {
+        if (rem < off) {
+          off -= rem;
+          rem = 0;
+          break;
+        }
+        rem -= off;
+        off = 0;
+      }
+      if (l <= 0) {
+        off = 0;
+        break;
+      }
+      l--;
+      off = Math.max(1, rowBoxH(l));
+    }
+  }
+  return fineClampPos(l, off);
+}
+
+/** (line, intra) represented by the current rendered viewport / scrollTop. */
+function finePosFromScroll(): FinePos {
+  if (totalLines <= 0) return { line: 0, intra: 0 };
+  const g = lastRenderGeom;
+  if (g) {
+    let line = Math.max(0, Math.min(totalLines - 1, g.first));
+    let intra = scroller.scrollTop - g.translateY;
+    let guard = 0;
+    while (intra < 0 && line > 0 && guard++ < 4096) {
+      const h = Math.max(1, rowBoxH(line - 1));
+      if (-intra < h) {
+        line--;
+        intra += h;
+        break;
+      }
+      intra += h;
+      line--;
+    }
+    guard = 0;
+    while (line < totalLines - 1 && guard++ < 4096) {
+      const h = Math.max(1, rowBoxH(line));
+      if (intra < h) break;
+      intra -= h;
+      line++;
+    }
+    return fineClampPos(line, intra);
+  }
+  const m = naturalScrollMap();
+  const y = scroller.scrollTop;
+  const top =
+    m.natural <= m.spacer
+      ? y
+      : m.denom > 0 && m.maxScroll > 0
+        ? (y / m.maxScroll) * m.denom
+        : 0;
+  const line = lineAtNaturalTop(top);
+  return fineClampPos(line, top - naturalTopOfLine(line));
+}
+
+/** Write the scrollbar thumb position for the current fine (line, intra) and
+ * keep the resulting DOM scroll event classified as programmatic. */
+function syncFineScrollTop(): void {
+  if (fineLine === null) return;
+  const target = fineScrollTopForNatural(naturalTopOfLine(fineLine) + fineIntra);
+  const before = scroller.scrollTop;
+  if (target !== before) scroller.scrollTop = target;
+  const after = scroller.scrollTop;
+  if (after !== before || after !== scrollTracker.observed.top) {
+    scrollTracker.markProgrammatic(after, scroller.scrollLeft);
+  }
+}
+
+function setFinePos(line: number, intra: number): void {
+  if (totalLines <= 0) {
+    clearFinePos();
+    return;
+  }
+  const p = fineClampPos(line, intra);
+  fineLine = p.line;
+  fineIntra = p.intra;
+  syncFineScrollTop();
+}
+
+function clearFinePos(): void {
+  fineLine = null;
+  fineIntra = 0;
+}
+
+/** Block translateY for a render starting at `first` (fine mode included). */
+function renderTranslateY(first: number): number {
+  if (fineLine !== null) {
+    if (first === fineLine) return effectiveScrollTop() - fineIntra;
+    return effectiveScrollTop() - (naturalTopOfLine(fineLine) + fineIntra - naturalTopOfLine(first));
+  }
+  return scrollToY(first);
+}
+
 const FONT_PERSIST_MS = 400;
 let fontPersistTimer = 0;
 
@@ -2365,6 +2611,20 @@ function fontAnchorAt(clientY: number): FontAnchor | undefined {
   if (totalLines <= 0) return undefined;
   const rect = scroller.getBoundingClientRect();
   const cursorY = clientY - rect.top;
+  if (fineLine !== null) {
+    // Fine wheel mode displays natural row heights: walk from the fine top by
+    // the cursor offset using the same rowBoxH boxes the renderer draws.
+    let line = fineLine;
+    let offset = fineIntra + cursorY;
+    let guard = 0;
+    while (line < totalLines - 1 && guard++ < 4096) {
+      const h = Math.max(1, rowBoxH(line));
+      if (offset < h) break;
+      offset -= h;
+      line++;
+    }
+    return { line, offset: Math.max(0, offset), cursorY };
+  }
   const contentY = cursorY + scroller.scrollTop;
   const line = lineAtY(contentY);
   const offset = contentY - scrollToY(line);
@@ -2381,6 +2641,8 @@ function applyFontSize(size: number, anchor?: FontAnchor): void {
   const prevUnit = unitRowH;
   const prevTop = scroller.scrollTop;
   const top = firstVisible();
+  const wasFine = fineLine !== null;
+  const fineIntraBefore = fineIntra;
   userFontPx = size > 0 ? clampFontPx(size) : 0;
   document.body.style.fontSize = userFontPx > 0 ? `${userFontPx}px` : '';
   applyRowMetrics();
@@ -2388,9 +2650,19 @@ function applyFontSize(size: number, anchor?: FontAnchor): void {
   relayout();
   const rowScale = prevUnit > 0 ? unitRowH / prevUnit : 1;
   if (fullWrap) {
+    clearFinePos();
     restoreContentLeft();
     const topRow = rowEls.get(top);
     setScrollerTop(topRow ? topRow.root.offsetTop : Math.round(prevTop * rowScale));
+  } else if (wasFine) {
+    // Keep the exact screen-pixel position in fine wheel mode (natural px
+    // offsets cannot be added to the compressed scrollTop above).
+    const targetLine = anchor ? anchor.line : top;
+    const delta = anchor
+      ? anchor.offset * rowScale - anchor.cursorY
+      : fineIntraBefore * rowScale;
+    const target = fineStepPos(targetLine, 0, delta);
+    setFinePos(target.line, target.intra);
   } else if (anchor) {
     // The anchored offset was measured at the old unit row height; scale it
     // with the new row height so the same point inside the line stays under
@@ -2690,71 +2962,67 @@ function relayout(): void {
   // The wrap spacer reads the same rowTops table the renderer positions rows
   // with — estimate segment included — so scrollbar and rows never disagree.
   updateSpacerHeight();
+  if (fineLine !== null) syncFineScrollTop();
   render();
 }
 
-/** Plain mouse-wheel scrolling in text mode: one notch advances a fixed number
- * of lines instead of native pixels. Native pixel scrolling maps 1 px to many
- * lines on compressed huge layouts (a 91M-line ISO with the 8M px spacer
- * jumped ~8 lines per pixel, i.e. 500-1000 lines per notch), and even on
- * normal files Chromium's ~100 px notch is ~5 lines. Hex mode keeps its own
- * native wheel path. */
-const WHEEL_LINES_PER_NOTCH = 3;
+/** Mouse-wheel scrolling: one notch moves one third of the viewport height in
+ * screen pixels (visual rows), in every mode — text wrap/nowrap and hex. On
+ * huge files the compressed scrollbar maps one integer scrollTop px to
+ * hundreds of rows, so the wheel drives the fine natural position above
+ * instead of stepping scrollTop. */
 const WHEEL_NOTCH_PX = 100;
+const WHEEL_SCREEN_FRACTION = 1 / 3;
 let wheelScrollRemainder = 0;
+let fineWheelRenderQueued = false;
 
-function wheelLinesForEvent(e: WheelEvent): number {
+function wheelScrollPxForEvent(e: WheelEvent): number {
   const d = Number.isFinite(e.deltaY) ? e.deltaY : 0;
   if (d === 0) return 0;
-  if (e.deltaMode === 1) return (d / 3) * WHEEL_LINES_PER_NOTCH;
-  if (e.deltaMode === 2) {
-    const perPage = Math.max(1, Math.round(viewportH / Math.max(1, unitRowH)));
-    return d * perPage;
-  }
-  return (d / WHEEL_NOTCH_PX) * WHEEL_LINES_PER_NOTCH;
+  const vh = viewportH > 0 ? viewportH : 400;
+  // deltaMode 1 reports ~3 lines per notch; deltaMode 2 is page-based.
+  if (e.deltaMode === 1) return (d / 3) * (vh * WHEEL_SCREEN_FRACTION);
+  if (e.deltaMode === 2) return d * vh;
+  return (d / WHEEL_NOTCH_PX) * (vh * WHEEL_SCREEN_FRACTION);
 }
 
-function scrollTextByWheelLines(lines: number, discrete: boolean): void {
-  if (!Number.isFinite(lines) || lines === 0 || totalLines <= 0) return;
-  let deltaPx: number;
+function scheduleFineWheelRender(): void {
+  if (fineWheelRenderQueued) return;
+  fineWheelRenderQueued = true;
+  requestAnimationFrame(() => {
+    fineWheelRenderQueued = false;
+    if (fineLine !== null) render();
+  });
+}
+
+function scrollByWheelPixels(px: number, discrete: boolean): void {
+  if (!Number.isFinite(px) || px === 0 || totalLines <= 0) return;
   if (fullWrap) {
-    deltaPx = lines * unitRowH;
-  } else if (wrapPerLine()) {
-    const eh = estRowH();
-    const tailSlot = lastLineSlotPx();
-    const denom = topOfLine(totalLines - 1, rowTops, eh);
-    const natural = denom + (tailSlot ?? eh);
-    const spacer = wrapSpacerHeight(rowTops, eh, totalLines, WRAP_SPACER_MAX, tailSlot);
-    if (natural <= spacer || denom <= 0) {
-      deltaPx = lines * unitRowH;
-    } else {
-      deltaPx = (lines * unitRowH * Math.max(1, spacer - viewportH)) / denom;
+    // Natural DOM flow: rows already scroll natively; accumulate sub-pixel
+    // deltas and write integer scrollTop.
+    const deltaPx = px;
+    if ((wheelScrollRemainder > 0) !== (deltaPx > 0)) wheelScrollRemainder = 0;
+    wheelScrollRemainder += deltaPx;
+    let whole =
+      wheelScrollRemainder > 0 ? Math.floor(wheelScrollRemainder) : Math.ceil(wheelScrollRemainder);
+    if (whole === 0 && discrete) {
+      whole = deltaPx > 0 ? 1 : -1;
+      wheelScrollRemainder = 0;
     }
-  } else {
-    const natural = totalLines * rowH;
-    const spacer = spacerHeight(totalLines, rowH, SPACER_MAX);
-    if (natural <= spacer) {
-      deltaPx = lines * rowH;
-    } else {
-      deltaPx = (lines * rowH * Math.max(1, spacer - viewportH)) / Math.max(1, natural);
-    }
+    if (whole === 0) return;
+    wheelScrollRemainder -= whole;
+    const cur = scroller.scrollTop;
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const next = Math.max(0, Math.min(maxTop, cur + whole));
+    if (next !== cur) setScrollerTop(next);
+    return;
   }
-  if ((wheelScrollRemainder > 0) !== (deltaPx > 0)) wheelScrollRemainder = 0;
-  wheelScrollRemainder += deltaPx;
-  let whole =
-    wheelScrollRemainder > 0 ? Math.floor(wheelScrollRemainder) : Math.ceil(wheelScrollRemainder);
-  if (whole === 0 && discrete) {
-    // A discrete notch smaller than one scrollTop pixel on a heavily
-    // compressed file still moves one pixel instead of feeling dead.
-    whole = deltaPx > 0 ? 1 : -1;
-    wheelScrollRemainder = 0;
-  }
-  if (whole === 0) return;
-  wheelScrollRemainder -= whole;
-  const cur = scroller.scrollTop;
-  const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-  const next = Math.max(0, Math.min(maxTop, cur + whole));
-  if (next !== cur) scroller.scrollTop = next;
+  const cur: FinePos =
+    fineLine !== null ? { line: fineLine, intra: fineIntra } : finePosFromScroll();
+  const next = fineStepPos(cur.line, cur.intra, px);
+  if (next.line === cur.line && next.intra === cur.intra) return;
+  setFinePos(next.line, next.intra);
+  scheduleFineWheelRender();
 }
 
 scroller.addEventListener(
@@ -2766,14 +3034,13 @@ scroller.addEventListener(
     // zero layout reads (T11c probe invariant), so never read layout there.
     if (!binaryMode) refreshViewportMetrics();
     invalidatePendingWrapNavigation();
-    if (binaryMode) return; // hex keeps native scrolling
     if (e.ctrlKey || e.metaKey || e.shiftKey) return; // zoom / horizontal
     if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
-    const lines = wheelLinesForEvent(e);
-    if (lines === 0) return;
+    const px = wheelScrollPxForEvent(e);
+    if (px === 0) return;
     e.preventDefault();
     const discrete = e.deltaMode === 1 || Math.abs(e.deltaY) >= 40;
-    scrollTextByWheelLines(lines, discrete);
+    scrollByWheelPixels(px, discrete);
   },
   { passive: false },
 );
@@ -2824,6 +3091,9 @@ scroller.addEventListener('scroll', () => {
   if (observation.user) {
     userScrollCount++;
     invalidatePendingWrapNavigation();
+    // A real scrollbar drag / keyboard / touch scroll takes over from the fine
+    // wheel position; the new scrollTop is authoritative.
+    clearFinePos();
   }
   if (fullWrap) return; // natural flow: the browser already scrolled the rows
   if (rafPending) return;
@@ -2884,11 +3154,23 @@ window.addEventListener('resize', () => {
   // the first-screen render/reqLines (T12b K1-c).
   if (!initReceived) return;
   const top = firstVisible();
+  const wasFine = fineLine !== null;
+  const fineIntraBefore = fineIntra;
   const prevRowH = rowH;
   applyRowMetrics();
   resetContentWidth();
   relayout();
-  if (wrapLayoutChanged || rowH !== prevRowH) {
+  if (wasFine && !fullWrap) {
+    // Keep the exact visual-row position across the resize; row heights may
+    // have changed (wrap width), so re-anchor from the top line.
+    if (wrapLayoutChanged || rowH !== prevRowH) {
+      const target = fineStepPos(top, 0, fineIntraBefore);
+      setFinePos(target.line, target.intra);
+    } else {
+      setFinePos(top, fineIntraBefore);
+    }
+    render();
+  } else if (wrapLayoutChanged || rowH !== prevRowH) {
     setScrollerTop(scrollToY(top));
     render();
   }
@@ -2919,6 +3201,7 @@ if (typeof ResizeObserver !== 'undefined') {
 
 function firstVisible(clientHeight?: number): number {
   if (fullWrap) return firstVisibleFull();
+  if (fineLine !== null) return fineLine;
   return lineAtY(effectiveScrollTop(), clientHeight);
 }
 
@@ -2940,8 +3223,11 @@ function visibleRange(): { lo: number; hi: number } {
   // near the bottom of a tall (sliced) row, that row's remaining height is
   // smaller than its full box. Subtract the intra-row offset so following
   // rows are still rendered instead of leaving a blank viewport (T12b P0-2).
-  const firstTop = scrollToY(first);
-  const intra = Math.max(0, Math.min(rowBoxH(first), effectiveScrollTop() - firstTop));
+  const firstTop = fineLine !== null ? naturalTopOfLine(first) : scrollToY(first);
+  const intra =
+    fineLine !== null
+      ? Math.max(0, Math.min(rowBoxH(first), fineIntra))
+      : Math.max(0, Math.min(rowBoxH(first), effectiveScrollTop() - firstTop));
   let y = -intra;
   let hi = first;
   while (hi < totalLines && y < budget) {
@@ -4430,7 +4716,10 @@ function renderCoreImpl(): void {
     }
   }
   const baseTop = wrapPerLine() ? topOfLine(first, rowTops, estRowH()) : 0;
-  const translateY = scrollToY(first);
+  // Fine wheel mode places the rows block directly in natural px: its top is
+  // scrollTop - intra so row `first` sits intra px above the viewport without
+  // needing a fractional scrollTop.
+  const translateY = renderTranslateY(first);
   // Same source as the scroll mapping: the block's top is exactly where
   // scrollToY(first) puts the viewport (uniform grid included).
   rowsEl.style.transform = `translateY(${translateY}px)`;
@@ -4533,10 +4822,12 @@ function renderCoreImpl(): void {
 function renderBinary(): void {
   const scrollTop = scroller.scrollTop;
   const clientH = viewportH;
-  const first = firstVisible(clientH);
-  const baseY = scrollToY(first, clientH);
-  binaryRowMap = { scrollTop, first, baseY, clientHeight: clientH };
+  const first = fineLine !== null ? fineLine : firstVisible(clientH);
+  const intraFine = fineLine !== null ? fineIntra : 0;
+  const baseY = fineLine !== null ? scrollTop - intraFine : scrollToY(first, clientH);
+  binaryRowMap = { scrollTop, first, baseY, clientHeight: clientH, fineLine, fineIntra: intraFine };
   const { lo, hi } = visibleRange();
+  lastRenderGeom = { first, baseTop: 0, translateY: baseY, lo, hi };
   for (const [line, r] of rowEls) {
     if (line < lo || line >= hi) {
       r.root.remove();
@@ -4695,7 +4986,7 @@ function applyLocalBinaryEdit(offset: number, value: number): void {
 
 /** Scroll a binary row into the viewport (cursor/keyboard navigation). */
 function ensureBinaryRowVisible(r: number): void {
-  const top = lineAtY(scroller.scrollTop);
+  const top = firstVisible();
   const visible = Math.max(1, Math.floor((scroller.clientHeight || 400) / rowH));
   if (r < top) setScrollerTop(scrollToY(r));
   else if (r >= top + visible) setScrollerTop(scrollToY(Math.max(0, r - visible + 1)));
@@ -4917,14 +5208,25 @@ function syncBinaryCursorCell(): void {
  * it, so the rest of the gesture reads no layout. */
 function binaryVisibleRowMap(scrollTop: number): BinaryRowMap {
   const cached = binaryRowMap;
-  if (cached && cached.scrollTop === scrollTop) return cached;
+  const intraFine = fineLine !== null ? fineIntra : 0;
+  if (
+    cached &&
+    cached.scrollTop === scrollTop &&
+    cached.fineLine === fineLine &&
+    cached.fineIntra === intraFine
+  ) {
+    return cached;
+  }
   const clientH = cached ? cached.clientHeight : scroller.clientHeight;
-  const first = firstVisible(clientH);
+  const first = fineLine !== null ? fineLine : firstVisible(clientH);
+  const baseY = fineLine !== null ? scrollTop - intraFine : scrollToY(first, clientH);
   const map: BinaryRowMap = {
     scrollTop,
     first,
-    baseY: scrollToY(first, clientH),
+    baseY,
     clientHeight: clientH,
+    fineLine,
+    fineIntra: intraFine,
   };
   binaryRowMap = map;
   return map;
@@ -4945,7 +5247,8 @@ function binaryByteFromEvent(
     return undefined; // keep scrollbar / outside clicks native
   }
   const scrollTop = scroller.scrollTop;
-  const rawContentY = scrollTop + relY;
+  const rawContentY =
+    fineLine !== null ? fineLine * rowH + fineIntra + relY : scrollTop + relY;
   if (!clampOutside && rawContentY >= totalLines * rowH) {
     return undefined; // blank below the last row: no byte and no focus steal
   }
@@ -5744,6 +6047,7 @@ function resetCache(): void {
   // Config/reload/encoding/mode teardown invalidates every in-flight slice
   // reply from the previous epoch (T12b item 10).
   dataGen++;
+  clearFinePos();
   // A config/reload that tears down the rows must not silently drop an edit
   // or a live selection: capture (line, char) before the old DOM is removed.
   if (editingLine >= 0) commitEdit();
