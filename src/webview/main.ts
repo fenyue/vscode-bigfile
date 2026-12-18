@@ -140,8 +140,10 @@ const OVERSCAN_PX = 300;
 const SPACER_MAX = 1 << 20;
 /** Wrap-layout spacer cap: high enough for a 16 MB single-line row (~3M px)
  * to stay in the native scroll regime so its tail is reachable (R6); still
- * far below Chromium's ~33.5M px scroll limit. Uniform grids keep SPACER_MAX. */
-const WRAP_SPACER_MAX = 8 << 20;
+ * below Chromium's ~33.5M px scroll limit. Kept large (30M rather than 8M) so
+ * a compressed multi-million-line file keeps enough scrollTop resolution for
+ * a comfortable mouse-wheel step (~3 lines per notch, see WHEEL_LINES_PER_NOTCH). */
+const WRAP_SPACER_MAX = 30 << 20;
 /** Character budget for cached line text: long entries leave first (R6). */
 const LINE_CACHE_CHAR_LIMIT = 12 * 1024 * 1024;
 /** Sliced-line window request sizing (chars; keeps DOM text bounded). The
@@ -2691,14 +2693,90 @@ function relayout(): void {
   render();
 }
 
-scroller.addEventListener('wheel', () => {
-  // Panel/toolbar moves since the last layout must refresh the cached scroller
-  // box before coordinate math uses it (T12b item 11). Binary hit-testing
-  // reads binaryGridGeom (refreshed on render), and its pointer path must do
-  // zero layout reads (T11c probe invariant), so never read layout there.
-  if (!binaryMode) refreshViewportMetrics();
-  invalidatePendingWrapNavigation();
-}, { passive: true });
+/** Plain mouse-wheel scrolling in text mode: one notch advances a fixed number
+ * of lines instead of native pixels. Native pixel scrolling maps 1 px to many
+ * lines on compressed huge layouts (a 91M-line ISO with the 8M px spacer
+ * jumped ~8 lines per pixel, i.e. 500-1000 lines per notch), and even on
+ * normal files Chromium's ~100 px notch is ~5 lines. Hex mode keeps its own
+ * native wheel path. */
+const WHEEL_LINES_PER_NOTCH = 3;
+const WHEEL_NOTCH_PX = 100;
+let wheelScrollRemainder = 0;
+
+function wheelLinesForEvent(e: WheelEvent): number {
+  const d = Number.isFinite(e.deltaY) ? e.deltaY : 0;
+  if (d === 0) return 0;
+  if (e.deltaMode === 1) return (d / 3) * WHEEL_LINES_PER_NOTCH;
+  if (e.deltaMode === 2) {
+    const perPage = Math.max(1, Math.round(viewportH / Math.max(1, unitRowH)));
+    return d * perPage;
+  }
+  return (d / WHEEL_NOTCH_PX) * WHEEL_LINES_PER_NOTCH;
+}
+
+function scrollTextByWheelLines(lines: number, discrete: boolean): void {
+  if (!Number.isFinite(lines) || lines === 0 || totalLines <= 0) return;
+  let deltaPx: number;
+  if (fullWrap) {
+    deltaPx = lines * unitRowH;
+  } else if (wrapPerLine()) {
+    const eh = estRowH();
+    const tailSlot = lastLineSlotPx();
+    const denom = topOfLine(totalLines - 1, rowTops, eh);
+    const natural = denom + (tailSlot ?? eh);
+    const spacer = wrapSpacerHeight(rowTops, eh, totalLines, WRAP_SPACER_MAX, tailSlot);
+    if (natural <= spacer || denom <= 0) {
+      deltaPx = lines * unitRowH;
+    } else {
+      deltaPx = (lines * unitRowH * Math.max(1, spacer - viewportH)) / denom;
+    }
+  } else {
+    const natural = totalLines * rowH;
+    const spacer = spacerHeight(totalLines, rowH, SPACER_MAX);
+    if (natural <= spacer) {
+      deltaPx = lines * rowH;
+    } else {
+      deltaPx = (lines * rowH * Math.max(1, spacer - viewportH)) / Math.max(1, natural);
+    }
+  }
+  if ((wheelScrollRemainder > 0) !== (deltaPx > 0)) wheelScrollRemainder = 0;
+  wheelScrollRemainder += deltaPx;
+  let whole =
+    wheelScrollRemainder > 0 ? Math.floor(wheelScrollRemainder) : Math.ceil(wheelScrollRemainder);
+  if (whole === 0 && discrete) {
+    // A discrete notch smaller than one scrollTop pixel on a heavily
+    // compressed file still moves one pixel instead of feeling dead.
+    whole = deltaPx > 0 ? 1 : -1;
+    wheelScrollRemainder = 0;
+  }
+  if (whole === 0) return;
+  wheelScrollRemainder -= whole;
+  const cur = scroller.scrollTop;
+  const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const next = Math.max(0, Math.min(maxTop, cur + whole));
+  if (next !== cur) scroller.scrollTop = next;
+}
+
+scroller.addEventListener(
+  'wheel',
+  (e: WheelEvent) => {
+    // Panel/toolbar moves since the last layout must refresh the cached scroller
+    // box before coordinate math uses it (T12b item 11). Binary hit-testing
+    // reads binaryGridGeom (refreshed on render), and its pointer path must do
+    // zero layout reads (T11c probe invariant), so never read layout there.
+    if (!binaryMode) refreshViewportMetrics();
+    invalidatePendingWrapNavigation();
+    if (binaryMode) return; // hex keeps native scrolling
+    if (e.ctrlKey || e.metaKey || e.shiftKey) return; // zoom / horizontal
+    if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    const lines = wheelLinesForEvent(e);
+    if (lines === 0) return;
+    e.preventDefault();
+    const discrete = e.deltaMode === 1 || Math.abs(e.deltaY) >= 40;
+    scrollTextByWheelLines(lines, discrete);
+  },
+  { passive: false },
+);
 scroller.addEventListener('touchstart', () => {
   invalidatePendingWrapNavigation();
 }, { passive: true });

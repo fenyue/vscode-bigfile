@@ -5070,7 +5070,13 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       }
       if (!(ems <= 100)) isoFailures.push(`iso2g jump-end paint ${ems}ms > 100ms`);
       if (eLines.length !== 1) isoFailures.push(`iso2g jump-end expected exactly 1 lines/atOffset serve (got ${eLines.length}: ${eEvents.map((e) => e.kind).join(',')})`);
-      if (eEvents.length !== 1) isoFailures.push(`iso2g jump-end expected exactly 1 serve event (got ${eEvents.length}: ${eEvents.map((e) => e.kind).join(',')})`);
+      // 0.4.7 raised the wrap spacer cap to 30M px: this 9.5M px fixture is now
+      // native layout at jump-end, so the viewport covers the previous sliced
+      // line as well (~100% coverage instead of the old 2.9% compressed-zone
+      // gap) and legitimately adds one slice serve. Still one lines serve only.
+      const eSlices = eEvents.filter((e) => e.kind === 'slice').length;
+      const eOther = eEvents.filter((e) => e.kind !== 'lines' && e.kind !== 'slice').length;
+      if (eSlices > 1 || eOther > 0) isoFailures.push(`iso2g jump-end unexpected serve events (got ${eEvents.length}: ${eEvents.map((e) => e.kind).join(',')})`);
       if (eBytes > 16 * 1024 * 1024) isoFailures.push(`iso2g jump-end read ${eBytes} bytes > 16MB`);
       if (Number(ew.longTasks) > 0) isoFailures.push(`iso2g jump-end had long tasks: ${JSON.stringify(ew.longTaskDurations)}`);
       if (!endTextOk) isoFailures.push(`iso2g jump-end did not land on the last line text (tail=${JSON.stringify(eRow?.textTail ?? null)})`);
@@ -6382,7 +6388,7 @@ async function runT12bChecks(): Promise<void> {
       const lr = await runT12bNewIsoLoad(fh.fx);
       if (lr.isoFailures.length === 0) {
         console.log(
-          `iso-load PASS: 2.14GB ISO-class first screen single request (0,55); paint-based open <=200ms, jump50 <=100ms, jump-to-end <=100ms (1 serve each, <=16 MiB read, 0 long tasks, landing correct); landing viewport coverage ${lr.isoJumpEndCoverage ?? -1}% (compressed-zone known limit)`,
+          `iso-load PASS: 2.14GB ISO-class first screen single request (0,55); paint-based open <=200ms, jump50 <=100ms, jump-to-end <=100ms (1 lines serve each, <=16 MiB read, 0 long tasks, landing correct); landing viewport coverage ${lr.isoJumpEndCoverage ?? -1}%`,
         );
       } else {
         console.log(`T12b-FAIL|iso-load|${lr.isoFailures.slice(0, 12).join(' ; ')}`);
