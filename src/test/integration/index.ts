@@ -71,6 +71,7 @@ interface PanelBridge {
     scrollerTop: number;
     rowHeight: number;
     toolbarText: string;
+    statusDisplay: string;
     visibleLo: number;
     visibleHi: number;
     visibleMissingRows: number;
@@ -705,10 +706,11 @@ export async function run(): Promise<void> {
     assert.ok(initialProbe.rowContentWidth > 0, 'binary grid must measure a positive row content width');
     assertGridScroll(initialProbe, 'initial binary grid');
 
-    // T9c: reqRows is a missing-run request, not a whole-window refetch. The
-    // initial fill covers the visible window; scrolling one row then requests
-    // at most the one newly exposed row (or none when the row height/width
-    // layout makes the shifted window fit inside the already-cached range).
+    // T9c (+0.4.9 K5 prefetch): reqRows is the missing run widened by at most
+    // one screen of rows each side (prefetch), never a whole-window refetch.
+    // The initial fill covers the visible window plus its prefetch margins, so
+    // a one-row scroll often needs no new request at all; when the shifted
+    // window does expose a gap, the request stays inside the prefetched bounds.
     assert.ok(initialProbe.reqRowsSent >= 1, 'initial binary render must emit a reqRows');
     assert.equal(initialProbe.lastReqRowsFirstRow, 0, 'initial fill starts at row 0');
     assert.ok(
@@ -725,8 +727,13 @@ export async function run(): Promise<void> {
       await sleep(50);
       stepProbe = await bp.probeWebviewForTest();
     }
+    const prefetchRows = Math.max(
+      1,
+      Math.ceil(stepProbe.clientHeight / Math.max(1, stepProbe.rowHeight || 1)),
+    );
     const stepDiag =
       `initSent=${initSent}, initFirst=${initReqFirst}, initCount=${initReqCount}, initReqEnd=${initReqFirst + initReqCount}, ` +
+      `prefetchRows=${prefetchRows}, ` +
       `got=${stepProbe.reqRowsSent}, topByte=${stepProbe.topByte}, lastFirst=${stepProbe.lastReqRowsFirstRow}, ` +
       `lastCount=${stepProbe.lastReqRowsCount}, clientHeight=${stepProbe.clientHeight}, scrollWidth=${stepProbe.scrollWidth}, ` +
       `clientWidth=${stepProbe.clientWidth}, scrollTop=${stepProbe.scrollTop}, rowContentWidth=${stepProbe.rowContentWidth}, ` +
@@ -739,13 +746,16 @@ export async function run(): Promise<void> {
       `one-row scroll emits 0 or 1 new reqRows (${stepDiag})`,
     );
     if (stepProbe.reqRowsSent === initSent + 1) {
-      assert.equal(stepProbe.lastReqRowsCount, 1, `one-row scroll requests only the newly exposed row (${stepDiag})`);
-      assert.equal(
-        stepProbe.lastReqRowsFirstRow,
-        initReqFirst + initReqCount,
-        `reqRows starts at the first missing row of the shifted window (${stepDiag})`,
+      // The gap is the shifted window's missing run; the request may extend up
+      // to one screen of prefetch rows before and after that run.
+      assert.ok(
+        stepProbe.lastReqRowsFirstRow >= initReqFirst + initReqCount - 1 - prefetchRows,
+        `reqRows stays within one screen of prefetch before the missing run (${stepDiag})`,
       );
-      assert.ok(stepProbe.lastReqRowsCount < initReqCount, `request is a missing run, not the whole window (${stepDiag})`);
+      assert.ok(
+        stepProbe.lastReqRowsCount <= prefetchRows * 2 + prefetchRows * 2 + 4,
+        `reqRows is a bounded missing run + prefetch, not the whole window (${stepDiag})`,
+      );
     }
 
     const rows = await bp.getRowsForTest(0, 2);
@@ -1554,6 +1564,197 @@ export async function run(): Promise<void> {
     bp.dispose();
   } finally {
     rm(fBin);
+  }
+
+  // 11. (0.4.9 K1 arrow-step) text mode: one ArrowUp/ArrowDown press scrolls
+  //     exactly one display line — no more native ~40px jumps.
+  {
+    const f = makeFile(
+      'arrow-step.txt',
+      Array.from({ length: 400 }, (_, i) => `line-${i}-payload`).join('\n') + '\n',
+    );
+    let p: PanelBridge | undefined;
+    try {
+      p = await openPanel(f);
+      p.reveal();
+      await waitScanDone(p, 400);
+      // The persisted test profile may carry wordWrap from earlier sections:
+      // force nowrap so the fixture exercises the virtualized fine-scroll path.
+      p.setWordWrap(false);
+      let snap = await p.probeTextForTest({ op: 'setScroll', scrollTop: 0, render: true });
+      const wrapDeadline = Date.now() + 4000;
+      while (Date.now() < wrapDeadline && (snap.wordWrap === true || snap.fullWrap === true)) {
+        await sleep(50);
+        snap = await p.probeTextForTest({ op: 'snapshot' });
+      }
+      assert.equal(snap.wordWrap, false, 'arrow-step fixture must run with wrap off');
+      const settleDeadline = Date.now() + 3000;
+      while (
+        Date.now() < settleDeadline &&
+        ((snap.rows ?? []).length === 0 || !(snap.rows as { text?: string }[])[0]?.text)
+      ) {
+        await sleep(50);
+        snap = await p.probeTextForTest({ op: 'snapshot' });
+      }
+      assert.ok((snap.rows ?? []).length > 0, 'arrow-step: rows must be rendered before keying');
+      const rowH0 = snap.rowH;
+      assert.ok(rowH0 > 0, 'arrow-step: row height must be measured');
+      assert.equal(snap.fullWrap, false, 'arrow-step fixture runs in virtualized nowrap mode');
+
+      snap = await p.probeTextForTest({ op: 'keyPress', key: 'ArrowDown' });
+      assert.ok(
+        Math.abs(snap.scrollTop - rowH0) <= 2,
+        `arrow-step: one ArrowDown moves exactly one row (scrollTop=${snap.scrollTop}, rowH=${rowH0})`,
+      );
+      assert.equal(snap.errors.length, 0, `arrow-step: probe errors ${JSON.stringify(snap.errors)}`);
+      snap = await p.probeTextForTest({ op: 'keyPress', key: 'ArrowDown' });
+      assert.ok(
+        Math.abs(snap.scrollTop - 2 * rowH0) <= 2,
+        `arrow-step: second ArrowDown moves exactly one row again (scrollTop=${snap.scrollTop}, 2*rowH=${2 * rowH0})`,
+      );
+      snap = await p.probeTextForTest({ op: 'keyPress', key: 'ArrowUp' });
+      assert.ok(
+        Math.abs(snap.scrollTop - rowH0) <= 2,
+        `arrow-step: ArrowUp moves exactly one row back up (scrollTop=${snap.scrollTop}, rowH=${rowH0})`,
+      );
+      console.log(
+        `arrow-step PASS: ArrowUp/Down step one display row per press (rowH=${rowH0.toFixed(1)}, scrollTop 0→${(2 * rowH0).toFixed(1)}→${rowH0.toFixed(1)})`,
+      );
+    } finally {
+      if (p) {
+        p.dispose();
+        await sleep(BINARY_PROBE_CLEANUP_MS);
+      }
+      rm(f);
+    }
+  }
+
+  // 12. (0.4.9 K6 binary-cursor / K3 binary-sig / K7 status-top) binary panel
+  {
+    const fBin49 = makeFile(
+      'bin-049.dat',
+      Buffer.concat([
+        Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+        Buffer.from('hello binary world\n', 'latin1'),
+        Buffer.alloc(64 * 1024, 0x00), // scrollable tail
+      ]),
+    );
+    let bp: PanelBridge | undefined;
+    let probe: BinaryProbeHost | undefined;
+    try {
+      bp = (await vscode.commands.executeCommand(
+        'viewbigfile.openAsBinary',
+        vscode.Uri.file(fBin49),
+      )) as PanelBridge | undefined;
+      assert.ok(bp, 'binary-cursor: openAsBinary must return the panel');
+      await bp.getReady();
+      bp.reveal();
+      await sleep(BINARY_PROBE_PANEL_SETTLE_MS);
+      probe = attachBinaryProbe(bp);
+
+      // ---- binary-cursor (K6): read-only click + arrows + scroll-into-view ----
+      await probe.send('reset');
+      let st = (await probe.send('state')) as ProbeData;
+      assert.equal(st.editMode, false, 'binary-cursor: fixture starts read-only');
+      const curClick = (await probe.send('click', { byte: 5, zone: 'hex' })) as ProbeData;
+      assert.equal(curClick.afterDown.editMode, false, 'binary-cursor: click must not enter edit mode');
+      assert.equal(curClick.afterDown.curCount, 1, 'binary-cursor: read-only click paints exactly one cursor cell');
+      assert.deepEqual(curClick.afterDown.curBytes, [5], 'binary-cursor: read-only click places the cursor on the clicked byte');
+      assert.ok(String(curClick.afterDown.curClass).includes('ro'), 'binary-cursor: read-only cursor frame carries the ro class');
+      st = (await probe.send('key', { key: 'ArrowRight' })) as ProbeData;
+      assert.equal(st.cursorNibble, 1, 'binary-cursor: ArrowRight steps to the low nibble');
+      assert.deepEqual(st.curBytes, [5], 'binary-cursor: nibble step keeps the byte');
+      st = (await probe.send('key', { key: 'ArrowRight' })) as ProbeData;
+      assert.equal(st.cursorNibble, 0, 'binary-cursor: nibble carry moves to the next byte');
+      assert.deepEqual(st.curBytes, [6], 'binary-cursor: carry lands on byte+1');
+      st = (await probe.send('key', { key: 'ArrowLeft' })) as ProbeData;
+      assert.deepEqual(st.curBytes, [5], 'binary-cursor: ArrowLeft carries back');
+      assert.equal(st.cursorNibble, 1, 'binary-cursor: ArrowLeft lands on the high nibble');
+      st = (await probe.send('key', { key: 'ArrowLeft' })) as ProbeData;
+      assert.deepEqual(st.curBytes, [5], 'binary-cursor: second ArrowLeft keeps the byte');
+      assert.equal(st.cursorNibble, 0, 'binary-cursor: second ArrowLeft lands on the low nibble');
+      st = (await probe.send('key', { key: 'ArrowUp' })) as ProbeData;
+      assert.deepEqual(st.curBytes, [0], 'binary-cursor: ArrowUp moves one bytesPerRow up (clamped at 0)');
+      st = (await probe.send('key', { key: 'ArrowDown' })) as ProbeData;
+      assert.deepEqual(st.curBytes, [16], 'binary-cursor: ArrowDown moves one bytesPerRow down');
+      for (let i = 0; i < 40; i++) {
+        st = (await probe.send('key', { key: 'ArrowDown' })) as ProbeData;
+      }
+      assert.ok(
+        Number(st.scrollTop) > 0,
+        `binary-cursor: cursor below the fold must scroll the row into view (scrollTop=${st.scrollTop})`,
+      );
+      assert.ok(String(st.curClass).includes('ro'), 'binary-cursor: moved cursor keeps the read-only frame');
+      assert.equal(st.curCount, 1, 'binary-cursor: exactly one cursor cell after arrow moves');
+      assert.equal(bp.getState().dirty, false, 'binary-cursor: read-only cursor moves must not mark dirty');
+      const bytes49 = await bp.getRowsForTest(0, 1);
+      assert.deepEqual(
+        bytes49.rows[0].bytes.slice(0, 4),
+        [0xde, 0xad, 0xbe, 0xef],
+        'binary-cursor: read-only cursor moves must not change data',
+      );
+      // read-only arrows move the cursor without collapsing a live selection
+      await probe.send('reset');
+      await probe.send('click', { byte: 8, zone: 'hex' });
+      await probe.send('click', { byte: 18, zone: 'hex', shiftKey: true });
+      st = (await probe.send('key', { key: 'ArrowRight' })) as ProbeData;
+      assert.equal(st.anchorByte, 8, 'binary-cursor: read-only arrows must not collapse the selection anchor');
+      assert.equal(st.focusByte, 18, 'binary-cursor: read-only arrows must not collapse the selection focus');
+      assert.equal(st.editMode, false, 'binary-cursor: arrows must not enter edit mode');
+      console.log(
+        `binary-cursor PASS: read-only click+arrows move a ro cursor with nibble carry, scroll-into-view at scrollTop=${st.scrollTop}, data/dirty untouched`,
+      );
+
+      // ---- binary-sig (K3): unchanged rows are not rebuilt while scrolling ----
+      await probe.send('fillStats', { reset: true });
+      await probe.send('reset');
+      const s1 = (await probe.send('fillStats', {})) as ProbeData;
+      await probe.send('reset'); // identical re-render: zero state change
+      const s2 = (await probe.send('fillStats', {})) as ProbeData;
+      const noChangeRebuilds = Number(s2.rebuilds) - Number(s1.rebuilds);
+      assert.equal(noChangeRebuilds, 0, `binary-sig: an unchanged re-render must rebuild no rows (got ${noChangeRebuilds})`);
+      bp.gotoOffsetForTest(16); // one-row scroll
+      await sleep(BINARY_PROBE_SETTLE_MS);
+      const s3 = (await probe.send('fillStats', {})) as ProbeData;
+      const calls = Number(s3.calls) - Number(s2.calls);
+      const rebuilds = Number(s3.rebuilds) - Number(s2.rebuilds);
+      assert.ok(calls > 0, 'binary-sig: the scrolled render must visit rows');
+      assert.ok(
+        rebuilds <= 4,
+        `binary-sig: a one-row scroll rebuilds only the entering rows (rebuilds=${rebuilds}, calls=${calls})`,
+      );
+      assert.ok(
+        rebuilds * 10 <= calls,
+        `binary-sig: rebuild count an order of magnitude below fills (rebuilds=${rebuilds}, calls=${calls})`,
+      );
+      console.log(`binary-sig PASS: one-row scroll rebuilt ${rebuilds}/${calls} visited rows (unchanged rows skipped)`);
+
+      // ---- status-top (K7): segmented info in the toolbar, bottom bar hidden ----
+      const wpTop = await bp.probeWebviewForTest();
+      assert.equal(wpTop.binary, true, 'status-top: fixture must be binary');
+      assert.equal(wpTop.statusDisplay, 'none', 'status-top: the bottom status bar must be display:none in binary mode');
+      assert.match(wpTop.toolbarText, /Size|大小/, `status-top: top bar carries Size (got "${wpTop.toolbarText}")`);
+      assert.match(wpTop.toolbarText, /Encoding|编码/, `status-top: top bar carries Encoding (got "${wpTop.toolbarText}")`);
+      assert.match(wpTop.toolbarText, /Row|行/, `status-top: top bar carries Row (got "${wpTop.toolbarText}")`);
+      assert.match(wpTop.toolbarText, /Offset|偏移/, `status-top: top bar carries Offset (got "${wpTop.toolbarText}")`);
+      assert.match(wpTop.toolbarText, /0x/, `status-top: top bar carries the hex offset (got "${wpTop.toolbarText}")`);
+      await probe.send('dragBatch', { steps: 5 }); // make a real range selection
+      await sleep(BINARY_PROBE_SETTLE_MS);
+      const wpSel = await bp.probeWebviewForTest();
+      assert.match(
+        wpSel.toolbarText,
+        /Sel|选区/,
+        `status-top: top bar carries the selection range after a drag (got "${wpSel.toolbarText}")`,
+      );
+      console.log('status-top PASS: size/encoding/row/offset live in the top toolbar, bottom bar hidden, selection segment updates live');
+    } finally {
+      if (probe) probe.dispose();
+      if (bp) {
+        bp.dispose();
+        await sleep(BINARY_PROBE_CLEANUP_MS);
+      }
+      rm(fBin49);
+    }
   }
   } finally {
     // Restore the user's own value (undefined = drop the override entirely).
@@ -4920,8 +5121,11 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       if (!(wallMs >= 0 && wallMs <= 200)) isoFailures.push(`iso2g first-screen paint ${wallMs}ms > 200ms`);
       if (preLt.length > 0) isoFailures.push(`iso2g first paint had ${preLt.length} >50ms long tasks (${t12bLongTaskSummary(preLt)})`);
       if (loads.length !== 1) isoFailures.push(`iso2g first screen must issue exactly 1 lines request (got ${loads.length}: ${ranges.join(',')})`);
-      else if (loads[0].firstLine !== 0 || loads[0].count !== 55) {
-        isoFailures.push(`iso2g first request must be (0,55) (got firstLine=${loads[0].firstLine}, count=${loads[0].count})`);
+      else if (loads[0].firstLine !== 0 || Number(loads[0].count) < 55 || Number(loads[0].count) > 155) {
+        // 0.4.9 K5 prefetch: the 55-row first window may widen by up to one
+        // screen of rows on each side (55 + ~34 prefetch observed); it must
+        // still start at 0 and stay a bounded first-screen request.
+        isoFailures.push(`iso2g first request must be (0, 55..155 prefetch window) (got firstLine=${loads[0].firstLine}, count=${loads[0].count})`);
       }
       if (!(a.rows.length > 0) || a.rows[0].sliced !== true) {
         isoFailures.push(`iso2g first screen row 0 must be a sliced row (${JSON.stringify(a.rows[0] ?? null).slice(0, 200)})`);
@@ -5105,8 +5309,8 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       );
       if (!wp.ok) utf16Failures.push(`utf16 first screen not filled: coverage=${a.coveragePct} gaps=${JSON.stringify(a.gaps)} blank=${JSON.stringify(a.blankPoints)}`);
       if (loads.length !== 1) utf16Failures.push(`utf16 first screen must issue exactly 1 lines request (got ${loads.length}: ${ranges.join(',')})`);
-      else if (loads[0].firstLine !== 0 || loads[0].count !== 55) {
-        utf16Failures.push(`utf16 first request must be (0,55) (got firstLine=${loads[0].firstLine}, count=${loads[0].count})`);
+      else if (loads[0].firstLine !== 0 || Number(loads[0].count) < 55 || Number(loads[0].count) > 155) {
+        utf16Failures.push(`utf16 first request must be (0, 55..155 prefetch window) (got firstLine=${loads[0].firstLine}, count=${loads[0].count})`);
       }
       // D6-h: 12-step scroll metrics on the random wide-char fixture. Perf
       // numbers stay report-only (wide glyphs are slow), but the scroll action

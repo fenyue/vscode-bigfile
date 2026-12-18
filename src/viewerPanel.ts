@@ -98,6 +98,7 @@ export interface TextProbeRequest {
     | 'pointerCaptureProbe'
     | 'bodyKeyScroll'
     | 'scrollKey'
+    | 'keyPress'
     | 'resetWidth'
     | 'hold';
   scrollTop?: number;
@@ -349,29 +350,42 @@ body { display: flex; flex-direction: column;
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: var(--vscode-editor-font-size, 13px);
   color: var(--vscode-foreground); background: var(--vscode-editor-background); }
-#toolbar { display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 4px; align-items: center;
-  padding: 4px 6px; border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35)); }
+#toolbar { display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 8px; align-items: center;
+  padding: 4px 8px; border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35)); }
 #toolbar .grow { flex: 1 1 auto; }
+/* K8: group separator — a thin rule between button groups. */
+#toolbar .sep { flex: 0 0 1px; align-self: stretch; margin: 3px 1px;
+  background: var(--vscode-panel-border, rgba(128,128,128,.35)); }
 #toolbar input[type=text] { flex: 0 1 220px; min-width: 90px; font: inherit;
   color: var(--vscode-input-foreground); background: var(--vscode-input-background);
   border: 1px solid var(--vscode-input-border, transparent); outline: none; padding: 2px 4px; }
 #toolbar button { font: inherit; color: var(--vscode-button-foreground, #fff);
-  background: var(--vscode-button-background, #0e639c); border: none; padding: 2px 8px; cursor: pointer; }
+  background: var(--vscode-button-background, #0e639c); border: none; padding: 2px 9px;
+  cursor: pointer; border-radius: 9px; }
 #toolbar button.secondary { color: var(--vscode-button-secondaryForeground, #ccc);
   background: var(--vscode-button-secondaryBackground, #3a3d41); }
-#toolbar button.mode-toggle { color: var(--vscode-button-secondaryForeground, #ccc);
-  background: var(--vscode-button-secondaryBackground, #3a3d41); border-radius: 2px; }
+/* K8 category colors: mode toggle = primary button; edit/save = warning tint;
+   copy = green tint. All theme variables with readable fallbacks. */
+#toolbar button.mode-toggle { color: var(--vscode-button-foreground, #fff);
+  background: var(--vscode-button-background, #0e639c); font-weight: 600; }
+#toolbar button.cat-edit { color: var(--vscode-button-secondaryForeground, #ccc);
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  border: 1px solid var(--vscode-editorWarning-foreground, #cca700); }
+#toolbar button.cat-copy { color: var(--vscode-terminal-ansiGreen, #2ea043);
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  border: 1px solid var(--vscode-terminal-ansiGreen, #2ea043); }
 #toolbar button.dirty { outline: 2px solid var(--vscode-editorWarning-foreground, #cca700); }
 #toolbar button.on { outline: 2px solid var(--vscode-button-background, #0e639c); }
 #toolbar button.wrap.on { outline: none; font-weight: 600;
   background: var(--vscode-button-background, #0e639c);
   color: var(--vscode-button-foreground, #fff); }
 #toolbar .count { min-width: 70px; }
-#toolbar select { font: inherit; color: var(--vscode-dropdown-foreground, inherit);
-  background: var(--vscode-dropdown-background, #3c3c3c);
-  border: 1px solid var(--vscode-dropdown-border, rgba(128,128,128,.35));
-  padding: 2px 4px; }
-#toolbar .status { color: var(--vscode-foreground); opacity: 1;
+/* K8: the encoding selector uses the input family (matches the text fields). */
+#toolbar select { font: inherit; color: var(--vscode-input-foreground, inherit);
+  background: var(--vscode-input-background, #3c3c3c);
+  border: 1px solid var(--vscode-input-border, rgba(128,128,128,.35));
+  border-radius: 9px; padding: 2px 4px; }
+#toolbar .status { color: var(--vscode-foreground); opacity: 1; min-width: 0;
   font-size: max(12px, var(--vscode-editor-font-size, 13px));
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 60ch; }
 /* Zoom changes the row font through body.style.fontSize; the chrome keeps the
@@ -503,23 +517,27 @@ body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
    so the text-mode selectors above stay untouched. The mode class is toggled
    by the webview from init/config messages. */
 body.binary { font-family: var(--vscode-editor-font-family, Consolas, monospace); }
-body.binary #toolbar button { font: inherit; padding: 2px 8px; border: none; cursor: pointer;
-  border-radius: 2px;
+/* K8: binary buttons stay visually identical to text mode — same paddings,
+   radius and category colors; only unclassified buttons get the flat fill. */
+body.binary #toolbar button:not(.mode-toggle):not(.cat-edit):not(.cat-copy) {
+  font: inherit; padding: 2px 9px; border: none; cursor: pointer;
   background: var(--vscode-button-secondaryBackground, #3a3d41);
   color: var(--vscode-button-secondaryForeground, #ccc); }
 body.binary #toolbar button.on { outline: 1px solid var(--vscode-focusBorder, #007fd4); font-weight: 600; }
 body.binary #toolbar button.dirty { background: var(--vscode-button-background, #0e639c);
   color: var(--vscode-button-foreground, #fff); font-weight: 600; outline: none; }
+/* K8: labels/badges are pills (rounded, backed) in both modes. */
 body.binary #toolbar .mode, body.binary #toolbar .enc-label {
-  font-size: max(12px, var(--vscode-editor-font-size, 13px)); opacity: 1; margin-left: 6px; }
+  font-size: max(12px, var(--vscode-editor-font-size, 13px)); opacity: 1; margin-left: 2px;
+  padding: 1px 9px; border-radius: 9px;
+  background: var(--vscode-button-secondaryBackground, #3a3d41); }
 body.binary #toolbar .enc-label { color: var(--vscode-descriptionForeground, #888); }
 body.binary #toolbar .mode { color: var(--vscode-foreground); }
 body.binary #toolbar .mode.dirty { color: var(--vscode-editorWarning-foreground, #cca700); }
-body.binary #toolbar select { font: inherit; padding: 1px 2px; border-radius: 2px;
-  background: var(--vscode-dropdown-background, #3c3c3c);
-  color: var(--vscode-dropdown-foreground, #ccc);
-  border: 1px solid var(--vscode-dropdown-border, #555); }
-body.binary #status { display: block; }
+body.binary #toolbar select { font: inherit; padding: 1px 2px; }
+/* K7: the bottom bar stays hidden in binary mode too — the segmented info
+   (size/encoding/row/offset/selection) lives in the top toolbar status. */
+body.binary #status { display: none; }
 /* Rows above the shared .row rule get no change: only the binary grid adopts
    hexfile's 20px fallback, palette and spacing. */
 body.binary .row { height: var(--row-h, 20px); line-height: var(--unit-row-h, 20px); }
@@ -529,11 +547,18 @@ body.binary .row .ascii { margin-left: 16px; color: var(--vscode-terminal-ansiCy
 body.binary .cell { width: 2ch; text-align: center; margin-right: 1ch; }
 body.binary .cell.gap { margin-right: 2ch; }
 body.binary .acell { width: 1ch; text-align: center; }
-body.binary .cell.empty, body.binary .acell.empty { opacity: 0.3; }
+/* K3: placeholder (not-yet-fetched) cells drop to a faint gray so the
+   fill-in swap no longer flashes, yet stays recognizable as placeholder. */
+body.binary .cell.empty, body.binary .acell.empty { opacity: 0.22;
+  background: rgba(127,127,127,0.10); }
 body.binary .cell.mod, body.binary .acell.mod { color: #f66; font-weight: 600; }
 body.binary .cell.hit, body.binary .acell.hit {
   outline: 1px solid var(--vscode-editor-findMatchHighlightBorder, #d60); }
 body.binary .cell.cur, body.binary .acell.cur { outline: 1px solid var(--vscode-focusBorder); }
+/* K6: read-only browsing cursor — same cell, softer dashed frame so it never
+   reads as an editing caret. */
+body.binary .cell.cur.ro, body.binary .acell.cur.ro {
+  outline: 1px dashed var(--vscode-focusBorder, #007fd4); }
 /* T8b: binary context menu (DOM created lazily by the webview; hexfile parity) */
 body.binary #ctxmenu { position: fixed; z-index: 30; display: none; min-width: 140px; padding: 4px 0;
   border-radius: 3px; font-size: 12px;

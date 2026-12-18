@@ -696,6 +696,15 @@ const USER_SCROLL_KEYS = new Set([
 let appliedMaxChars = -1;
 /** Binary row data: fetched slices with pending edits already applied. */
 const rowCache = new Map<number, BinaryRowJson>();
+/** Per-row render signature (K3 anti-flicker): fillBinaryRow rebuilds a row's
+ * cells only when this signature changes; identical content keeps its DOM. */
+const binaryRowSigs = new Map<number, string>();
+/** Optimistic-edit counter per cached row object: applyLocalBinaryEdit mutates
+ * bytes in place, so object identity alone cannot detect the change. */
+const binaryRowVers = new WeakMap<BinaryRowJson, number>();
+/** Bumped on every hitSet mutation: per-row signatures must invalidate when
+ * search highlights appear/disappear without a data change. */
+let hitSetVersion = 0;
 
 // ---- DOM skeleton (host HTML provides the placeholder divs) ----
 const toolbar = document.getElementById('toolbar') as HTMLElement;
@@ -774,10 +783,10 @@ hexBytesLabel.append(hexBytesBox, hexBytesText);
 
 const modeToggleBtn = mkBtn('', 'secondary mode-toggle');
 const searchBtn = mkBtn('', 'secondary');
-const editBtn = mkBtn('', 'secondary');
-const saveBtn = mkBtn('', 'secondary');
-const copyHexBtn = mkBtn('', 'secondary');
-const copyTextBtn = mkBtn('', 'secondary');
+const editBtn = mkBtn('', 'secondary cat-edit');
+const saveBtn = mkBtn('', 'secondary cat-edit');
+const copyHexBtn = mkBtn('', 'secondary cat-copy');
+const copyTextBtn = mkBtn('', 'secondary cat-copy');
 const wrapBtn = mkBtn('', 'secondary wrap', true);
 const encodingLabel = document.createElement('span');
 encodingLabel.className = 'enc-label';
@@ -792,14 +801,28 @@ hintEl.className = 'status';
 for (const el of [copyHexBtn, copyTextBtn, encodingLabel, modeLabel, hexBytesLabel]) {
   el.style.display = 'none';
 }
+/** Group separators (K8): thin vertical rules between toolbar button groups. */
+function mkSep(): HTMLSpanElement {
+  const s = document.createElement('span');
+  s.className = 'sep';
+  return s;
+}
+const sepAfterMode = mkSep(); // mode toggle | everything else
+const sepAfterView = mkSep(); // view tools | edit/save
+const sepAfterEdit = mkSep(); // edit/save | copy (binary only)
+const sepAfterCopy = mkSep(); // copy | encoding (binary only)
 toolbar.append(
   modeToggleBtn,
+  sepAfterMode,
   searchBtn,
+  wrapBtn,
+  sepAfterView,
   editBtn,
   saveBtn,
+  sepAfterEdit,
   copyHexBtn,
   copyTextBtn,
-  wrapBtn,
+  sepAfterCopy,
   encodingLabel,
   encodingSel,
   statusEl,
@@ -1420,6 +1443,31 @@ function handleBinaryKeydown(e: KeyboardEvent): void {
       ensureBinaryRowVisible(rowOfByte(cursor.byte, bytesPerRow));
       render();
     }
+    return;
+  }
+  // Read-only browsing cursor (K6): arrows move it exactly like the edit-mode
+  // byte cursor, but never touch data, dirty state or the live selection.
+  let roHandled = true;
+  switch (e.key) {
+    case 'ArrowLeft':
+      moveBinaryCursor(-1, maxByte);
+      break;
+    case 'ArrowRight':
+      moveBinaryCursor(1, maxByte);
+      break;
+    case 'ArrowUp':
+      cursor = { byte: Math.max(0, cursor.byte - bytesPerRow), nibble: 0 };
+      break;
+    case 'ArrowDown':
+      cursor = { byte: Math.min(maxByte, cursor.byte + bytesPerRow), nibble: 0 };
+      break;
+    default:
+      roHandled = false;
+  }
+  if (roHandled) {
+    e.preventDefault(); // the cursor owns the arrows; ensureBinaryRowVisible scrolls instead
+    ensureBinaryRowVisible(rowOfByte(cursor.byte, bytesPerRow));
+    render();
   }
 }
 
@@ -2426,14 +2474,22 @@ function naturalScrollMap(): NaturalScrollMap {
   };
 }
 
+/** K5 anti-jitter: the single rounding point for every per-frame px write —
+ * the scrollbar writeback (fineScrollTopForNatural) and the rows-block
+ * transform (renderTranslateY/renderBinary) both snap here, so two mappings
+ * can never disagree by 1px between frames. */
+function snapPx(v: number): number {
+  return Math.round(v);
+}
+
 /** Map a natural viewport top onto the integer scrollTop (proportional in the
  * compressed regime, exact in the native regime). */
 function fineScrollTopForNatural(top: number): number {
   if (totalLines <= 0) return 0;
   const m = naturalScrollMap();
-  if (m.natural <= m.spacer) return Math.max(0, Math.min(m.maxScroll, Math.round(top)));
+  if (m.natural <= m.spacer) return Math.max(0, Math.min(m.maxScroll, snapPx(top)));
   if (m.denom <= 0 || m.maxScroll <= 0) return 0;
-  return Math.max(0, Math.min(m.maxScroll, Math.round((top / m.denom) * m.maxScroll)));
+  return Math.max(0, Math.min(m.maxScroll, snapPx((top / m.denom) * m.maxScroll)));
 }
 
 /** Clamp (line, intra) to the content top/bottom. */
@@ -2570,8 +2626,8 @@ function clearFinePos(): void {
 /** Block translateY for a render starting at `first` (fine mode included). */
 function renderTranslateY(first: number): number {
   if (fineLine !== null) {
-    if (first === fineLine) return effectiveScrollTop() - fineIntra;
-    return effectiveScrollTop() - (naturalTopOfLine(fineLine) + fineIntra - naturalTopOfLine(first));
+    if (first === fineLine) return snapPx(effectiveScrollTop() - fineIntra);
+    return snapPx(effectiveScrollTop() - (naturalTopOfLine(fineLine) + fineIntra - naturalTopOfLine(first)));
   }
   return scrollToY(first);
 }
@@ -3128,7 +3184,45 @@ scroller.addEventListener(
 // focused; click-to-focus is what makes the viewer keyboard-scrollable.
 scroller.addEventListener('mousedown', () => scroller.focus());
 
+/** One ArrowUp/ArrowDown press scrolls exactly one display line (K1): nowrap
+ * steps one logical row, wrap layouts cross logical rows via the same fine
+ * (line, intra) position the wheel uses. Returns true when the key was
+ * consumed (the caller preventDefaults); false leaves the key native. */
+function scrollByArrowKey(dir: 1 | -1): boolean {
+  if (binaryMode || editingLine >= 0 || totalLines <= 0) return false;
+  if (fullWrap) {
+    // Natural DOM flow: no fine position — step the native scrollTop by one
+    // visual line so the press moves exactly one screen row.
+    const step = Math.max(1, Math.round(unitRowH));
+    const cur = scroller.scrollTop;
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const next = Math.max(0, Math.min(maxTop, cur + step * dir));
+    if (next === cur) return false;
+    setScrollerTop(next);
+    render();
+    return true;
+  }
+  const cur: FinePos = fineLine !== null ? { line: fineLine, intra: fineIntra } : finePosFromScroll();
+  const next = fineStepPos(cur.line, cur.intra, Math.max(1, unitRowH) * dir);
+  if (next.line === cur.line && next.intra === cur.intra) return false;
+  setFinePos(next.line, next.intra);
+  render();
+  return true;
+}
+
 scroller.addEventListener('keydown', (e: KeyboardEvent) => {
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    // Binary mode: the byte cursor owns the arrows (handleBinaryKeydown).
+    // Shift+arrows keep native behavior (selection extensions).
+    if (binaryMode || editingLine >= 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    if (scrollByArrowKey(e.key === 'ArrowDown' ? 1 : -1)) {
+      // A user scroll key supersedes any pending post-scan correction even
+      // when this handler is the one moving the scroll position.
+      invalidatePendingWrapNavigation();
+      e.preventDefault();
+    }
+    return;
+  }
   if (e.key !== 'Home' && e.key !== 'End') return; // arrows/Page keys: native scroll
   if (binaryMode && editMode) return; // binary edit mode owns Home/End (row-start/end cursor)
   // fail-closed: the row editor owns the keyboard while editing, and a file
@@ -3251,6 +3345,16 @@ function topOffset(): number {
 /** Overscan margin in rows at the current visual row height (never below 1). */
 function overscanRows(): number {
   return Math.max(1, Math.ceil(OVERSCAN_PX / rowH));
+}
+
+/** Rows in one viewport, for reqLines/reqRows prefetch sizing (K5). */
+const PREFETCH_SCREENS = 1;
+function prefetchScreenRows(): number {
+  // Why: fetching one extra screen on each side of a miss keeps the next small
+  // scroll inside warm cache instead of painting blank/placeholder rows while
+  // the round-trip lands (scroll flicker).
+  const unit = unitRowH > 0 ? unitRowH : rowH > 0 ? rowH : ROW_H;
+  return Math.max(1, Math.ceil((viewportH > 0 ? viewportH : 400) / Math.max(1, unit))) * PREFETCH_SCREENS;
 }
 
 // ---- text row order, selection guard, drag deferral ----
@@ -4793,6 +4897,7 @@ function renderCoreImpl(): void {
   }
   renderProfiler?.mark?.(0);
   if (missing) {
+    let reqLo = lo;
     let reqHi = hi;
     // First screen: ask for a full viewport's worth even when the pre-reveal
     // estimate is small, so the post-reveal resize never issues a second
@@ -4801,7 +4906,12 @@ function renderCoreImpl(): void {
       initialLinesRequested = true;
       reqHi = Math.min(totalLines, Math.max(hi, FIRST_SCREEN_MIN_ROWS));
     }
-    requestLinesRange(lo, reqHi);
+    // K5 prefetch: request one screen beyond the missing window both sides so
+    // the next small scroll stays inside already-fetched lines.
+    const pre = prefetchScreenRows();
+    reqLo = Math.max(0, reqLo - pre);
+    reqHi = Math.min(totalLines, reqHi + pre);
+    requestLinesRange(reqLo, reqHi);
   }
   if (wrapPerLine() && (anyFilled || createdAny || measureAll)) {
     for (const line of changedRows) pendingWrapMeasureLines.add(line);
@@ -4824,7 +4934,7 @@ function renderBinary(): void {
   const clientH = viewportH;
   const first = fineLine !== null ? fineLine : firstVisible(clientH);
   const intraFine = fineLine !== null ? fineIntra : 0;
-  const baseY = fineLine !== null ? scrollTop - intraFine : scrollToY(first, clientH);
+  const baseY = fineLine !== null ? snapPx(scrollTop - intraFine) : scrollToY(first, clientH);
   binaryRowMap = { scrollTop, first, baseY, clientHeight: clientH, fineLine, fineIntra: intraFine };
   const { lo, hi } = visibleRange();
   lastRenderGeom = { first, baseTop: 0, translateY: baseY, lo, hi };
@@ -4832,6 +4942,7 @@ function renderBinary(): void {
     if (line < lo || line >= hi) {
       r.root.remove();
       rowEls.delete(line);
+      binaryRowSigs.delete(line); // K3: the row's DOM is gone — its signature must go too
     }
   }
   // Same source as the scroll mapping: scrollToY(first) on the capped grid.
@@ -4860,8 +4971,15 @@ function renderBinary(): void {
   // one-row scroll becomes a 1-row reqRows; disjoint gaps fill one run per
   // reply via the render the rows handler triggers. An in-flight request that
   // already covers the run's start is awaited instead of duplicated.
+  // K5 prefetch: widen the run by one screen of rows each side so the next
+  // small scroll hits warm rows instead of painting placeholders.
   const missingRun = firstMissingRowRun(lo, hi, hasBinaryRow);
-  if (missingRun) sendBinaryRows(missingRun);
+  if (missingRun && totalRows > 0) {
+    const pre = prefetchScreenRows();
+    const firstRow = Math.max(0, missingRun.firstRow - pre);
+    const lastRow = Math.min(totalRows - 1, missingRun.firstRow + missingRun.count - 1 + pre);
+    if (lastRow >= firstRow) sendBinaryRows({ firstRow, count: lastRow - firstRow + 1 });
+  }
   // A full binary repaint (rows/scroll/reload) resets the painted baseline so
   // the next delta paint starts from what is actually in the DOM.
   const sel = binarySelectionRange();
@@ -4906,7 +5024,8 @@ function binaryCellClass(absByte: number, isMod: boolean, zone: 'hex' | 'ascii')
   }
   if (isMod) cls += ' mod';
   // One cursor frame: the active nibble/byte lives in the last focused zone.
-  if (editMode && absByte >= 0 && cursor.byte === absByte && zone === lastZone) cls += ' cur';
+  // Read-only browsing keeps a softer frame (K6): `ro` switches the outline style.
+  if (absByte >= 0 && cursor.byte === absByte && zone === lastZone) cls += editMode ? ' cur' : ' cur ro';
   return cls;
 }
 
@@ -4917,9 +5036,43 @@ function binaryCellClass(absByte: number, isMod: boolean, zone: 'hex' | 'ascii')
  * columns past a short tail row — and rows not fetched yet — pad with dimmed
  * empties so both columns stay aligned (hexfile rule). createElement/
  * textContent only.
+ *
+ * K3 anti-flicker: a row is rebuilt only when its signature changes — row
+ * data (identity/version/lengths), cursor, selection, search hits and grid
+ * metrics all feed the signature, so any state a cell could render busts it.
+ * An unchanged signature leaves the previous DOM untouched.
  */
+function binaryRowSignature(i: number, row: BinaryRowJson | undefined): string {
+  if (!row) return `ph|${bytesPerRow}|${bytesPerGroup}|${offsetWidth}`;
+  return [
+    row.offset,
+    row.bytes.length,
+    row.edited.length,
+    binaryRowVers.get(row) ?? 0,
+    hitSetVersion,
+    editMode ? 1 : 0,
+    cursor.byte,
+    cursor.nibble,
+    lastZone,
+    anchorByte,
+    focusByte,
+    bytesPerRow,
+    bytesPerGroup,
+    offsetWidth,
+  ].join('|');
+}
+
+/** Probe-only rebuild counters (compiled out of production bundles): binary-sig
+ * integration assertions measure skipped rebuilds across scroll frames. */
+let binaryFillStats: { calls: number; rebuilds: number } | undefined;
+
 function fillBinaryRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLElement }): void {
   const row = hasBinaryRow(i) ? rowCache.get(i) : undefined;
+  const sig = binaryRowSignature(i, row);
+  if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__ && binaryFillStats) binaryFillStats.calls++;
+  if (binaryRowSigs.get(i) === sig) return; // K3: identical content — keep the existing cells
+  if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__ && binaryFillStats) binaryFillStats.rebuilds++;
+  binaryRowSigs.set(i, sig);
   const offset = i * bytesPerRow;
   r.ln.textContent = formatOffset(row ? row.offset : offset, offsetWidth);
   r.ct.textContent = '';
@@ -4978,6 +5131,7 @@ function applyLocalBinaryEdit(offset: number, value: number): void {
   if (c < 0 || c >= row.bytes.length) return;
   row.bytes[c] = value;
   if (!row.edited.includes(c)) row.edited.push(c);
+  binaryRowVers.set(row, (binaryRowVers.get(row) ?? 0) + 1); // K3: invalidate the row's render signature
   if (!dirtyFlag) {
     dirtyFlag = true;
     updateToolbar();
@@ -4996,7 +5150,10 @@ function ensureBinaryRowVisible(r: number): void {
 function invalidateBinaryRows(from: number, to: number): void {
   const lo = rowOfByte(from, bytesPerRow);
   const hi = rowOfByte(to, bytesPerRow);
-  for (let r = lo; r <= hi; r++) rowCache.delete(r);
+  for (let r = lo; r <= hi; r++) {
+    rowCache.delete(r);
+    binaryRowSigs.delete(r); // K3: dropped data must rebuild, not skip
+  }
 }
 
 /** Size management for the binary row cache (same window rule as evictCache). */
@@ -5186,11 +5343,14 @@ function syncBinaryCursorCell(): void {
       const cells = (spans[s] as HTMLElement).children;
       for (let c = 0; c < cells.length; c++) {
         const cell = cells[c] as HTMLElement;
-        if (cell.classList.contains('cur')) cell.classList.remove('cur');
+        if (cell.classList.contains('cur')) {
+          cell.classList.remove('cur');
+          cell.classList.remove('ro'); // K6: the read-only frame rides on cur
+        }
       }
     }
   }
-  if (!editMode || cursor.byte < 0) return;
+  if (cursor.byte < 0) return;
   const rowIdx = Math.floor(cursor.byte / bytesPerRow);
   const row = rowEls.get(rowIdx);
   if (!row) return;
@@ -5198,7 +5358,12 @@ function syncBinaryCursorCell(): void {
   if (!zoneSpan) return;
   const col = cursor.byte - rowIdx * bytesPerRow;
   const cell = zoneSpan.children[col] as HTMLElement | undefined;
-  if (cell && cell.dataset.byte !== undefined) cell.classList.add('cur');
+  if (cell && cell.dataset.byte !== undefined) {
+    cell.classList.add('cur');
+    // K6: keep the painted frame identical to binaryCellClass output — a
+    // softer dashed outline when the cursor browses in read-only mode.
+    if (!editMode) cell.classList.add('ro');
+  }
 }
 
 /** Row mapping for `scrollTop`: reuse the mapping written by renderBinary.
@@ -5318,10 +5483,10 @@ rowsEl.addEventListener('pointerdown', (e: PointerEvent) => {
     if (name !== 'NotFoundError' && name !== 'InvalidPointerId' && name !== 'InvalidStateError') throw err;
   }
   lastZone = hit.zone;
-  if (editMode) {
-    cursor = { byte: hit.byte, nibble: 0 };
-    syncBinaryCursorCell();
-  }
+  // The browsing cursor follows clicks in edit AND read-only mode (K6); only
+  // edit mode lets it write data below.
+  cursor = { byte: hit.byte, nibble: 0 };
+  syncBinaryCursorCell();
   if (!e.shiftKey || anchorByte < 0) anchorByte = hit.byte;
   focusByte = hit.byte;
   dragging = true;
@@ -5923,12 +6088,18 @@ const STATUS_CLASS: Record<'label' | 'value' | 'offset' | 'selection', 'k' | 'v'
   selection: 'sel',
 };
 
+/** Cache key of the last top info-bar render (binary mode, K7). */
+let lastTopStatusText = '';
+
 function updateStatus(): void {
   if (!binaryMode) {
     if (lastStatusText !== '') {
       lastStatusText = '';
       statusBar.textContent = '';
     }
+    // Text mode: updateToolbar owns the top info bar; drop our diff cache so a
+    // later mode switch rebuilds the toolbar-owned DOM from scratch.
+    lastTopStatusText = '';
     return;
   }
   const encOption = encodingOptionsList.find((o) => o.id === encodingSetting);
@@ -5949,6 +6120,8 @@ function updateStatus(): void {
     cursor.byte,
     totalRows,
     row,
+    searchPct,
+    modeSwitchEstimated ? 1 : 0,
     STR.size,
     STR.encoding,
     STR.offset,
@@ -5979,10 +6152,25 @@ function updateStatus(): void {
       row: STR.row,
     },
   );
-  syncSegmentText(
-    statusBar,
-    statusSegments.map((s) => (s.kind === 'plain' ? { text: s.text } : { text: s.text, cls: STATUS_CLASS[s.kind] })),
+  const mapped = statusSegments.map((s) =>
+    s.kind === 'plain' ? { text: s.text } : { text: s.text, cls: STATUS_CLASS[s.kind] },
   );
+  // Transient search-progress / mode-switch estimate hints ride the same top
+  // bar exactly as they did when updateToolbar owned this element.
+  if (searchPct >= 0) {
+    mapped.push({ text: ' · ' });
+    mapped.push({ text: STR.searchingFmt.replace('{p}', String(searchPct)), cls: 'sel' });
+  }
+  if (modeSwitchEstimated) {
+    mapped.push({ text: ' · ' });
+    mapped.push({ text: STR.modeSwitchIndexEstimate, cls: 'sel' });
+  }
+  syncSegmentText(statusBar, mapped);
+  // K7: the binary info bar lives in the toolbar again — same segmented
+  // content (size/encoding/row/offset/selection), updated on the same key.
+  if (lastTopStatusText === '') statusEl.textContent = ''; // drop text-mode spans before diffing
+  syncSegmentText(statusEl, mapped);
+  lastTopStatusText = key;
 }
 
 function updateToolbar(): void {
@@ -6005,31 +6193,34 @@ function updateToolbar(): void {
   if (!binaryMode) wrapBtn.classList.toggle('on', wordWrap);
   copyHexBtn.style.display = binaryMode ? '' : 'none';
   copyTextBtn.style.display = binaryMode ? '' : 'none';
+  // K8: the copy group separators only exist while the copy buttons do.
+  sepAfterEdit.style.display = binaryMode ? '' : 'none';
+  sepAfterCopy.style.display = binaryMode ? '' : 'none';
   encodingLabel.style.display = binaryMode ? '' : 'none';
   modeLabel.style.display = binaryMode && editMode ? '' : 'none';
-  statusEl.style.display = binaryMode ? 'none' : '';
+  // K7: the info bar stays visible in the toolbar in every mode. In binary mode
+  // its content (size/encoding/row/offset/selection) is updateStatus's job —
+  // the segments refresh on every render there — so skip the text here.
+  statusEl.style.display = '';
   if (binaryMode && editMode) modeLabel.textContent = dirtyFlag ? `${STR.editing} · ${STR.unsaved}` : STR.editing;
   else modeLabel.textContent = '';
   modeLabel.classList.toggle('dirty', binaryMode && editMode && dirtyFlag);
-  const base = binaryMode
-    ? [
-        STR.binaryLabel,
-        formatFileSize(size),
-        STR.rowsFmt.replace('{n}', fmtInt(totalRows)),
-        labelOf(encoding as EncodingSetting),
-      ]
-    : [formatFileSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), labelOf(encoding as EncodingSetting)];
+  if (binaryMode) {
+    updateCount();
+    updateStatus();
+    return;
+  }
+  const base = [formatFileSize(size), STR.linesFmt.replace('{n}', fmtInt(totalLines)), labelOf(encoding as EncodingSetting)];
   const segments: SpanSegment[] = [];
   const add = (text: string, cls: SpanClass = 'v'): void => {
     if (segments.length > 0) segments.push({ text: ' · ' });
     segments.push({ text, cls });
   };
   for (const part of base) add(part, 'v');
-  if (!binaryMode && !scanDone) add(STR.indexingFmt.replace('{p}', String(indexPct)), 'v');
+  if (!scanDone) add(STR.indexingFmt.replace('{p}', String(indexPct)), 'v');
   const showEstimate =
     modeSwitchEstimated ||
-    (!binaryMode &&
-      pendingInitialLocate !== null &&
+    (pendingInitialLocate !== null &&
       pendingInitialLocate.gen === interactionGen &&
       pendingInitialLocate.estimated);
   if (showEstimate) add(STR.modeSwitchIndexEstimate, 'sel');
@@ -6078,6 +6269,7 @@ function resetCache(): void {
   layoutSampleBytesPerChar = DEFAULT_BYTES_PER_CHAR;
   layoutSampleColsPerChar = DEFAULT_COLS_PER_CHAR;
   rowCache.clear(); // binary rows re-fetch with pending edits overlaid
+  binaryRowSigs.clear(); // K3: rebuilt rows must not inherit stale signatures
   for (const [, r] of rowEls) r.root.remove();
   rowEls.clear();
   editingLine = -1;
@@ -6161,7 +6353,7 @@ if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
 interface TextProbeReq {
   type: 'textProbe';
   seq: number;
-  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort' | 'pointerCaptureProbe' | 'bodyKeyScroll' | 'scrollKey' | 'resetWidth' | 'hold';
+  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort' | 'pointerCaptureProbe' | 'bodyKeyScroll' | 'scrollKey' | 'keyPress' | 'resetWidth' | 'hold';
   scrollTop?: number;
   scrollLeft?: number;
   render?: boolean;
@@ -6609,6 +6801,15 @@ function handleTextProbe(req: TextProbeReq): void {
         }
         break;
       }
+      case 'keyPress': {
+        // Dispatch a key on the focused scroller and nothing else (arrow-step):
+        // any scrolling must come from the viewer's own key handlers, so the
+        // native-scroll simulation of `scrollKey` would defeat the assertion.
+        const key = req.key ?? 'ArrowDown';
+        scroller.focus();
+        scroller.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+        break;
+      }
       case 'pointerCaptureProbe': {
         // Regression: text-mode pointerdown must not call setPointerCapture
         // (pointer capture freezes Blink's native drag selection).
@@ -6712,6 +6913,8 @@ function handleWebviewProbe(req: ProbeWebviewMsg): void {
     type: 'webviewProbe',
     bodyClass: document.body.className,
     statusText: statusBar.textContent ?? '',
+    /** K7: computed visibility of the bottom bar (must be none in binary). */
+    statusDisplay: getComputedStyle(statusBar).display,
     binary: binaryMode,
     topByte:
       binaryMode && totalRows > 0
@@ -6826,11 +7029,13 @@ window.addEventListener('message', (ev: MessageEvent) => {
         lastZone = 'hex';
         binaryRowMap = undefined;
         rowCache.clear();
+        binaryRowSigs.clear(); // K3: fresh grid — no row may keep a stale signature
         binaryRowCacheBpr = bytesPerRow;
         binaryInflight = [];
         lastBinaryReqRows = null;
         binaryReqRowsSent = 0;
         hitSet.clear();
+        hitSetVersion++; // K3: signatures capture the hit set state
         hits = [];
         hitsTruncated = false;
         searchFinished = false;
@@ -7236,6 +7441,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
           const end = Math.min(h.offset + h.length, size);
           for (let b = h.offset; b < end; b++) hitSet.add(b);
         }
+        hitSetVersion++; // K3: every row's hit classes may have changed
         updateToolbar();
         render();
         break;
@@ -7578,6 +7784,7 @@ if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
 // Tests drive the live webview through `binaryTestAction` messages. The hooks
 // install on the first action only; counters stay inactive unless a synthetic
 // pointer event is being dispatched, so normal operation pays nothing.
+binaryFillStats = { calls: 0, rebuilds: 0 }; // K3 rebuild counters (probe builds only)
 interface BinaryProbeCounts {
   created: number;
   rowTextWrites: number;
@@ -7877,6 +8084,12 @@ function binaryProbeSnapshot(): Record<string, unknown> {
     curCount: curBytes.length,
     curBytes,
     curZones,
+    /** K6 read-only cursor surface: nibble within the byte, active zone and
+     * the painted frame class (`cur ro` when browse-only). */
+    cursorNibble: cursor.nibble,
+    cursorByte: cursor.byte,
+    lastZone,
+    curClass: curCells.length > 0 ? curCells[0].className : '',
     rowCount: rowEls.size,
     cellCount: cells.length,
     filledCellCount: filled,
@@ -9975,6 +10188,33 @@ window.addEventListener('message', (ev: MessageEvent) => {
         case 'stickyGutter':
           data = await binaryProbeStickyGutter(params ?? {});
           break;
+        case 'key': {
+          // K6 read-only cursor: dispatch a key on the focused scroller and
+          // return the resulting cursor/scroll state (no synthetic scrolling —
+          // the viewer's own key handlers must produce any scroll movement).
+          const key = binaryProbeParamString(params, 'key', 'ArrowRight');
+          scroller.focus();
+          scroller.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+          data = binaryProbeSnapshot();
+          break;
+        }
+        case 'fillStats': {
+          // K3 binary-sig counters: fillBinaryRow invocations vs actual rebuilds.
+          if (binaryProbeParamBool(params, 'reset', false) && binaryFillStats) {
+            binaryFillStats.calls = 0;
+            binaryFillStats.rebuilds = 0;
+          }
+          const vr = visibleRange();
+          data = {
+            calls: binaryFillStats ? binaryFillStats.calls : -1,
+            rebuilds: binaryFillStats ? binaryFillStats.rebuilds : -1,
+            rowCount: rowEls.size,
+            visibleLo: vr.lo,
+            visibleHi: vr.hi,
+            rowH,
+          };
+          break;
+        }
         case 'clickModeToggle': {
           // Reply first, then click on the next task: the host re-initializes
           // the same panel's webview html when it processes toggleMode, so the

@@ -99,6 +99,8 @@ export interface WebviewProbeMsg {
   type: 'webviewProbe';
   bodyClass: string;
   statusText: string;
+  /** Computed display of the bottom #status bar (K7: none in binary mode). */
+  statusDisplay: string;
   binary: boolean;
   /** Byte offset of the top visible hex row; -1 outside binary mode (T8c). */
   topByte: number;
