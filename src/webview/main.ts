@@ -648,8 +648,6 @@ const PENDING_SEL_GRACE_MS = 300;
 let probeReadyAt = -1;
 let probeInitAt = -1;
 let probeFirstLinesAt = -1;
-/** Test-probe-only D7 event observer (set by probe block; undefined in prod). */
-let probeD7Hook: ((kind: string, detail?: Record<string, unknown>) => void) | undefined;
 /** User-initiated scroll/goto supersedes any queued wrap re-anchor. */
 function invalidatePendingWrapNavigation(): void {
   bumpInteractionGen();
@@ -3432,13 +3430,15 @@ function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: nu
       // row's first chars (rev4 full-1m sliced drag: anchor@5 + focus@0 =
       // selLen=5 with no blur/interruption). Clamp a container hit by geometry
       // instead: below the slice band -> its last char, above -> its first.
-      // Residual collapse window (accepted, D5): when the hit is INSIDE the
-      // nominal slice band but .sl has no text yet (transient between row
-      // creation and the slice reply render), blankBandSliceEndpoint returns
-      // null and child-index 0 stands. It cannot persist a wrong endpoint: the
-      // next slice reply/render rebuilds the row and restoreTextSelection
-      // re-derives the endpoint from the saved char, and the drag probe waits
-      // until the slice covers the hit point before each move.
+      // Residual collapse window (known limitation, accepted in D5): when
+      // local is 0 and blankBandSliceEndpoint returns null, child-index 0
+      // stands. That covers a genuine container hit inside .sl's rect as well
+      // as a hit while .sl is missing or zero-height (e.g. a sliced row whose
+      // slice reply/render has not produced text yet). In that transient
+      // window a real drag move can still write slice-relative char 0; the
+      // integration drag probe masks it by waiting for the covering slice
+      // before each move, so only the clamped above/below paths are exercised
+      // there. No structural change here (D5).
       if (local !== null && local === 0 && rowEntry?.sliced === true) {
         const clamped = blankBandSliceEndpoint(target, cy);
         if (clamped !== null) local = clamped;
@@ -6523,14 +6523,6 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     }
     case 'lineSlice':
-      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
-        probeD7Hook?.('lineSlice', {
-          line: m.line,
-          charStart: m.charStart,
-          textLen: Number(m.text?.length ?? 0),
-          gen: m.gen,
-        });
-      }
       if (!binaryMode) {
         if (m.error) applyLineSliceError(m.line, m.id, m.gen);
         else
@@ -6547,14 +6539,6 @@ window.addEventListener('message', (ev: MessageEvent) => {
       }
       break;
     case 'lines': {
-      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
-        probeD7Hook?.('lines', {
-          firstLine: m.firstLine,
-          count: m.lines?.length ?? 0,
-          scanDone: m.scanDone,
-          gen: m.gen,
-        });
-      }
       if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__ && probeFirstLinesAt < 0) {
         probeFirstLinesAt = performance.now();
       }
@@ -6852,9 +6836,6 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     }
     case 'gotoLine':
-      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
-        probeD7Hook?.('gotoLine', { line: m.line });
-      }
       closeDialog();
       pendingMark = null;
       pendingHitReveal = null;
@@ -8519,8 +8500,9 @@ function textPerfStatsData(): Record<string, unknown> {
 }
 
 /** D7 jump-timeline diagnostics (probe-only): arm after a settle waitPainted,
- * then record host message arrivals, every renderCore stage render and long
- * tasks until d7Report. Kept armed only around measured jumps. */
+ * then record every renderCore stage render and long task until d7Report.
+ * Message-arrival hooks are intentionally omitted so production handlers stay
+ * untouched; the host test bridge records post/serve timestamps instead. */
 let probeD7Recording = false;
 let probeD7Events: { kind: string; detail: Record<string, unknown> | null; perfAt: number; epoch: number }[] = [];
 let probeD7Goto: Record<string, unknown> | null = null;
@@ -8610,26 +8592,6 @@ function probeD7Report(): Record<string, unknown> {
   };
 }
 
-probeD7Hook = (kind: string, detail?: Record<string, unknown>) => {
-  if (!probeD7Recording) return;
-  const perfNow = performance.now();
-  const enriched: Record<string, unknown> = {
-    ...(detail ?? {}),
-    pendingTextReqCount: pendingTextReqs.length,
-    pendingSliceCount: sliceInflight.size,
-    lineCacheSize: lineCache.size,
-  };
-  const ev = {
-    kind,
-    detail: enriched,
-    perfAt: probeRound(perfNow),
-    epoch: performance.timeOrigin + perfNow,
-  };
-  probeD7Events.push(ev);
-  if (probeD7Events.length > 300) probeD7Events.shift();
-  if (kind === 'gotoLine') probeD7Goto = { epoch: ev.epoch, perfAt: ev.perfAt, ...probeD7PendingSnapshot() };
-};
-
 renderProfiler = {
   begin(): number {
     binaryProbeCounts = emptyBinaryProbeCounts();
@@ -8691,6 +8653,7 @@ async function textPerfScrollSteps(params: Record<string, unknown>): Promise<Rec
   const delta = binaryProbeParamNumber(params, 'delta', 400);
   await probeDoubleRaf();
   textPerfResetState();
+  const scrollTopBefore = scroller.scrollTop;
   const start = performance.now();
   const work: number[] = [];
   const intervals: number[] = [];
@@ -8714,6 +8677,7 @@ async function textPerfScrollSteps(params: Record<string, unknown>): Promise<Rec
   // Let the last frame paint and the longtask observer deliver its entries.
   await probeDoubleRaf();
   await binaryProbeSleep(0);
+  const scrollTopAfter = scroller.scrollTop;
   const now = performance.now();
   const lt = probeLongTasksBetween(start, now);
   const frameWorkP95 = textPerfP95(work);
@@ -8722,6 +8686,10 @@ async function textPerfScrollSteps(params: Record<string, unknown>): Promise<Rec
   const frameIntervalMax = textPerfMax(intervals);
   return {
     ...textPerfRenderWorkStats(),
+    renders: textPerfRenderMs.length,
+    scrollTopBefore: probeRound(scrollTopBefore, 1),
+    scrollTopAfter: probeRound(scrollTopAfter, 1),
+    scrollTopDelta: probeRound(scrollTopAfter - scrollTopBefore, 1),
     frames: work.length,
     frameWorkP95,
     frameWorkMax,
