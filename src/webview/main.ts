@@ -151,6 +151,19 @@ const LINE_CACHE_CHAR_LIMIT = 12 * 1024 * 1024;
 const SLICE_MARGIN_CHARS = 512;
 const SLICE_MARGIN_VIS_LINES = 4;
 const INITIAL_SLICE_MARGIN_CHARS = 256;
+/** Cap on out-of-window rows retained for a live text selection. Normally a
+ * selection spans a handful of rows and every row stays in the DOM so native
+ * copy keeps its text; a drag auto-scroll across a compressed-layout file
+ * (millions of lines) otherwise accumulates thousands of retained rows and
+ * stalls frames at 33-200 ms (measured with real mouse input on a 9 GB ISO).
+ * Above the cap older out-of-window rows are dropped and copy uses the host
+ * copyRangeText path (exact file text) instead of the DOM selection. */
+const SELECTION_RETAIN_MAX_ROWS = 256;
+/** True while a selection-retained row sits parked off-screen (kept in the
+ * DOM for its selection text, skipped by per-frame render/measure/geometry). */
+function isParkedRow(line: number): boolean {
+  return rowEls.get(line)?.root.dataset.parked === '1';
+}
 /** Minimum rows asked for on the first screen even before the reveal resize. */
 const FIRST_SCREEN_MIN_ROWS = 55;
 /** Retry delay after a failed lines/slice reply (never permanent blank). */
@@ -2127,7 +2140,12 @@ function applyMeasuredWrapRows(candidates: Set<number>, all: boolean): void {
       const first = firstVisible();
       const baseTop = topOfLine(first, rowTops, estRowH());
       rowsEl.style.transform = `translateY(${scrollToY(first)}px)`;
-      for (const [line, r] of rowEls) positionTextRow(line, r, first, baseTop);
+      for (const [line, r] of rowEls) {
+        // Parked selection-retained rows keep their off-screen position
+        // until they re-enter the visible window (which unparks them).
+        if (r.root.dataset.parked === '1') continue;
+        positionTextRow(line, r, first, baseTop);
+      }
     }
   } finally {
     wrapMeasureInProgress = false;
@@ -2171,6 +2189,8 @@ function checkWrapMeasuredHeights(): void {
   if (!measurable) {
     for (const line of rowEls.keys()) {
       if (line === editingLine) continue;
+      const r = rowEls.get(line);
+      if (r?.root.dataset.parked === '1') continue;
       const entry = lineCache.get(line);
       if (entry && !entry.sliced && rowEls.get(line)?.ct.firstChild) {
         lines.add(line);
@@ -3050,8 +3070,8 @@ function charOffsetInRowNode(node: Node, offset: number, line: number): number |
       degradationCounts.charOffset++;
       return null;
     }
-    const entry = lineCache.get(line);
-    return local + (entry?.sliced ? entry.sliceStart ?? 0 : 0);
+    const domSliceStart = r.root.dataset.sliceStart;
+    return local + (domSliceStart !== undefined ? Number(domSliceStart) || 0 : 0);
   } catch {
     degradationCounts.charOffset++;
     return null;
@@ -3126,6 +3146,21 @@ function selectionTouchesSliced(saved: SavedSel): boolean {
   return false;
 }
 
+/** True when a multi-line selection spans rows that are not in the DOM
+ * (dropped after SELECTION_RETAIN_MAX_ROWS, or never rendered because a drag
+ * auto-scroll jumped over them): the DOM selection text is then incomplete
+ * and copy must read the range from the host instead. */
+function selectionSpansMissingRows(saved: SavedSel): boolean {
+  const lo = Math.min(saved.anchor.line, saved.focus.line);
+  const hi = Math.max(saved.anchor.line, saved.focus.line);
+  if (hi <= lo) return false;
+  let present = 0;
+  for (const line of rowEls.keys()) {
+    if (line >= lo && line <= hi) present++;
+  }
+  return present < hi - lo + 1;
+}
+
 /** Ask the host to assemble the complete selected text (sliced endpoint lines
  * expand to their full line) and write it to the clipboard. */
 function copySelectionFromSaved(saved: SavedSel): void {
@@ -3168,7 +3203,7 @@ window.addEventListener('copy', (e: ClipboardEvent) => {
   if (e.target instanceof Node && dialogLayer.contains(e.target)) return;
   const saved = captureTextSelection();
   if (!saved) return;
-  if (!selectionTouchesSliced(saved)) return;
+  if (!selectionTouchesSliced(saved) && !selectionSpansMissingRows(saved)) return;
   e.preventDefault();
   copySelectionFromSaved(saved);
 });
@@ -3241,6 +3276,7 @@ function nearestRenderedTextRow(y: number): { line: number; r: { root: HTMLEleme
   let best: { line: number; r: { root: HTMLElement; ct: HTMLElement } } | null = null;
   let bestDist = Infinity;
   for (const [line, r] of rowEls) {
+    if (r.root.dataset.parked === '1') continue; // parked rows are off-screen
     const rect = r.root.getBoundingClientRect();
     if (y >= rect.top && y < rect.bottom) return { line, r };
     const d = y < rect.top ? rect.top - y : y - rect.bottom;
@@ -3306,7 +3342,8 @@ function virtualRowAtContentY(contentY: number): number | null {
   if (!g || rowEls.size === 0) return null;
   let minLine = Infinity;
   let maxLine = -1;
-  for (const line of rowEls.keys()) {
+  for (const [line, r] of rowEls) {
+    if (r.root.dataset.parked === '1') continue;
     if (line < minLine) minLine = line;
     if (line > maxLine) maxLine = line;
   }
@@ -3332,7 +3369,8 @@ function virtualRowAtContentY(contentY: number): number | null {
   // box by analytic top/height (still no DOM rect reads).
   let bestLine = -1;
   let bestDist = Infinity;
-  for (const line of rowEls.keys()) {
+  for (const [line, r] of rowEls) {
+    if (r.root.dataset.parked === '1') continue;
     const top = topAt(line);
     const h = rowBoxH(line);
     if (contentY >= top && contentY < top + h) return line;
@@ -3372,7 +3410,8 @@ function resolveTextDragEndpoint(x: number, y: number): { node: Node; offset: nu
   const topAt = (line: number): number => g.translateY + topRelativeToFirst(line, g.first, g.baseTop);
   let minLine = Infinity;
   let maxLine = -1;
-  for (const line of rowEls.keys()) {
+  for (const [line, r] of rowEls) {
+    if (r.root.dataset.parked === '1') continue; // parked rows are off-screen
     if (line < minLine) minLine = line;
     if (line > maxLine) maxLine = line;
   }
@@ -3477,11 +3516,14 @@ rowsEl.addEventListener('pointerdown', (e) => {
   if (binaryMode || e.button !== 0) return;
   textDragActive = true;
   textDragPointerId = e.pointerId;
-  try {
-    rowsEl.setPointerCapture(e.pointerId);
-  } catch {
-    degradationCounts.pointerCapture++; // synthetic pointer / inactive pointer id
-  }
+  // Do NOT call rowsEl.setPointerCapture here: in text mode the browser owns
+  // the native drag selection. Pointer capture retargets the compatibility
+  // mouse events to #rows (a DIV) instead of the text node under the cursor,
+  // and Blink stops extending the selection after the first move — the drag
+  // freezes at a few dozen chars ("选不动", reproduced on a real 9 GB ISO with
+  // CDP mouse events: 412 chars with capture vs steady growth without).
+  // Moves outside the text cell are still seen by the window-level capture
+  // listener below (onTextPointerMove), and pointerup/cancel/blur end the drag.
 });
 
 function onTextPointerMove(e: PointerEvent): void {
@@ -3520,22 +3562,11 @@ function scheduleTextDragFlush(): void {
 function endTextDrag(): void {
   if (!textDragActive && !textDragWidthDeferred && !textDragResetDeferred) return;
   textDragActive = false;
-  if (textDragPointerId !== null) {
-    const id = textDragPointerId;
-    textDragPointerId = null;
-    try {
-      if (rowsEl.hasPointerCapture(id)) rowsEl.releasePointerCapture(id);
-    } catch {
-      degradationCounts.pointerCapture++;
-    }
-  }
+  textDragPointerId = null;
   if (textDragWidthDeferred || textDragResetDeferred) scheduleTextDragFlush();
   if (wrapPerLine() && (wrapMeasureAll || pendingWrapMeasureLines.size > 0)) scheduleWrapMeasure();
 }
 
-rowsEl.addEventListener('lostpointercapture', (e) => {
-  if (textDragPointerId !== null && e.pointerId === textDragPointerId) endTextDrag();
-});
 window.addEventListener('pointermove', onTextPointerMove, true);
 window.addEventListener('pointerup', endTextDrag, true);
 window.addEventListener('pointercancel', endTextDrag, true);
@@ -4110,6 +4141,7 @@ function measureRenderedSlicesAndCorrect(): void {
   if (sliceMeasureActive || textDragActive || !wrapPerLine() || !wordWrap) return;
   const candidates: { line: number; entry: LineEntry; r: { root: HTMLElement; ct: HTMLElement } }[] = [];
   for (const [line, r] of rowEls) {
+    if (r.root.dataset.parked === '1') continue; // off-screen; measure when visible
     const entry = lineCache.get(line);
     if (!entry?.sliced) continue;
     if (entry.sliceMeasuredRev !== entry.sliceRev) {
@@ -4271,6 +4303,7 @@ function renderCoreImpl(): void {
       }
     : null;
 
+  let retainedOutRows = 0;
   for (const [line, r] of rowEls) {
     if (line < lo || line >= hi) {
       // Scrolling an active editor out of the viewport must commit, never
@@ -4282,9 +4315,38 @@ function renderCoreImpl(): void {
         if (editingLine === line) editingLine = -1;
         continue;
       }
-      // Keep every row spanned by a live selection (not only the endpoint
-      // rows): removing intermediate rows would shrink the selected text.
-      if (selSpan && line >= selSpan.lo && line <= selSpan.hi) continue;
+      // Keep rows spanned by a live selection so scrolling inside the
+      // selected range does not shrink the selected text (T11a sel-order).
+      // Bounded: a drag auto-scroll in a compressed-layout file can span
+      // tens of thousands of lines, and retaining every row made the DOM
+      // grow to 2,500+ rows with 33-200 ms frames (measured with real mouse
+      // input on a 9 GB ISO). Endpoint rows are always kept; intermediate
+      // rows are kept only up to SELECTION_RETAIN_MAX_ROWS, after which
+      // out-of-window rows are dropped. A selection spanning dropped rows
+      // takes the host copyRangeText path (exact file text) instead of the
+      // DOM copy, so nothing partial reaches the clipboard.
+      if (selSpan && line >= selSpan.lo && line <= selSpan.hi) {
+        const isEndpoint =
+          savedSel !== null && (line === savedSel.anchor.line || line === savedSel.focus.line);
+        if (isEndpoint || retainedOutRows < SELECTION_RETAIN_MAX_ROWS) {
+          retainedOutRows++;
+          // Park retained rows far outside the visible range and skip
+          // per-frame positioning/slice work; otherwise every scroll frame
+          // rewrites style+text for hundreds of rows (25-50 ms frames at 256
+          // retained rows, measured). fillRow is still called so a parked
+          // row's DOM (placeholder text, a slice reply on a selected endpoint)
+          // stays in sync with lineCache — it returns on the O(1) signature
+          // check when unchanged. Parked rows keep their text (and DOM
+          // selection contribution) and are positioned normally when they
+          // re-enter [lo, hi).
+          fillRow(line, r, lineCache.get(line));
+          if (r.root.dataset.parked !== '1') {
+            r.root.dataset.parked = '1';
+            r.root.style.top = '-30000000px';
+          }
+          continue;
+        }
+      }
       r.root.remove();
       rowEls.delete(line);
     }
@@ -4324,6 +4386,7 @@ function renderCoreImpl(): void {
       changedRows.add(i);
       renderProfiler?.count?.(1);
     }
+    if (r.root.dataset.parked === '1') delete r.root.dataset.parked;
     positionTextRow(i, r, first, baseTop);
     renderProfiler?.mark?.(2);
     const filledRow = fillRow(i, r, entry);
@@ -4341,32 +4404,9 @@ function renderCoreImpl(): void {
       renderProfiler?.mark?.(0);
     }
   }
-  // Rows retained out of window by a live selection still follow the new
-  // anchor/base translate AND refresh stale content through the render signature.
-  if (selSpan) {
-    for (const [line, r] of rowEls) {
-      if (line < lo || line >= hi) {
-        renderProfiler?.count?.(4);
-        positionTextRow(line, r, first, baseTop);
-        const entry = lineCache.get(line);
-        renderProfiler?.mark?.(2);
-        const filledRetained = fillRow(line, r, entry);
-        renderProfiler?.mark?.(0);
-        renderProfiler?.count?.(filledRetained ? 2 : 3);
-        if (filledRetained) {
-          anyFilled = true;
-          changedRows.add(line);
-        }
-        if (entry?.sliced) {
-          renderProfiler?.count?.(5);
-          renderProfiler?.mark?.(3);
-          positionSliceElement(r, entry);
-          ensureSliceForLine(line, entry, first, baseTop, translateY);
-          renderProfiler?.mark?.(0);
-        }
-      }
-    }
-  }
+  // Rows retained out of window by a live selection are parked in place by
+  // the eviction loop above: no per-frame position/fill/slice work. They get
+  // positioned and re-filled normally as soon as they re-enter [lo, hi).
   if (wrapPerLine() && (measureAll || changedRows.size > 0)) {
     renderProfiler?.mark?.(4);
     applyMeasuredWrapRows(changedRows, measureAll);
@@ -5138,6 +5178,7 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
     r.ct.textContent = '';
     r.ct.classList.remove('sliced');
     r.root.classList.remove('has-hit');
+    delete r.root.dataset.sliceStart;
     return true;
   }
   r.root.classList.toggle('has-hit', hit);
@@ -5149,6 +5190,7 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
   if (sliced) {
     // R6: only the visible slice lives in the DOM, absolutely positioned at
     // its visual-line offset inside the virtual row box.
+    r.root.dataset.sliceStart = String(sliceStart);
     r.ct.classList.add('sliced');
     r.ct.textContent = '';
     const sl = document.createElement('span');
@@ -5170,6 +5212,7 @@ function fillRow(i: number, r: { root: HTMLElement; ln: HTMLElement; ct: HTMLEle
     return true;
   }
   r.ct.classList.remove('sliced');
+  delete r.root.dataset.sliceStart;
 
   const suffix = entrySuffixText(entry);
   const text = entry.text;
@@ -5695,7 +5738,13 @@ function evictCache(): void {
       LINE_CACHE_CHAR_LIMIT,
       Math.floor(LINE_CACHE_CHAR_LIMIT * 0.75),
     );
-    for (const line of drop) removeCachedLine(line);
+    // Parked selection-retained rows keep their entry: char offsets and slice
+    // starts are mapped through lineCache, and the row DOM is not re-filled
+    // while parked (a missing entry would shift its saved selection chars).
+    for (const line of drop) {
+      if (isParkedRow(line)) continue;
+      removeCachedLine(line);
+    }
   }
   if (lineCache.size <= CACHE_EVICT_HI) return;
   // Map iteration is insertion-ordered (≈ line order), so the oldest entries
@@ -5703,6 +5752,7 @@ function evictCache(): void {
   for (const key of lineCache.keys()) {
     if (lineCache.size <= CACHE_EVICT_LO) break;
     if (key >= lo && key < hi) continue;
+    if (isParkedRow(key)) continue;
     removeCachedLine(key);
   }
 }
@@ -5729,7 +5779,7 @@ if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
 interface TextProbeReq {
   type: 'textProbe';
   seq: number;
-  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort' | 'bodyKeyScroll' | 'scrollKey' | 'resetWidth' | 'hold';
+  op: 'snapshot' | 'setScroll' | 'markTextNodes' | 'selectRange' | 'clearSelection' | 'dragSelect' | 'dragAbort' | 'pointerCaptureProbe' | 'bodyKeyScroll' | 'scrollKey' | 'resetWidth' | 'hold';
   scrollTop?: number;
   scrollLeft?: number;
   render?: boolean;
@@ -5747,6 +5797,7 @@ interface TextProbeReq {
 }
 
 let probeMarks: Map<number, ChildNode> | null = null;
+let probeCaptureResult: Record<string, unknown> | null = null;
 
 function probeRound1(n: number): number {
   return Number.isFinite(n) ? Math.round(n * 10) / 10 : 0;
@@ -5971,6 +6022,7 @@ function buildTextProbeSnapshot(seq: number, errors: string[]): Record<string, u
     lineColumnsCacheSize,
     statsRebuilds,
     dragActive: textDragActive,
+    pointerCaptureProbe: probeCaptureResult ?? undefined,
     userScrollCount,
     degraded: { ...degradationCounts },
     errors,
@@ -6172,6 +6224,69 @@ function handleTextProbe(req: TextProbeReq): void {
           const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
           scroller.scrollTop = Math.min(maxTop, Math.max(0, scroller.scrollTop + delta));
           render();
+        }
+        break;
+      }
+      case 'pointerCaptureProbe': {
+        // Regression: text-mode pointerdown must not call setPointerCapture
+        // (pointer capture freezes Blink's native drag selection).
+        const row = rowEls.get(req.fromLine ?? 0) ?? rowEls.values().next().value;
+        if (!row) {
+          errors.push('pointerCaptureProbe: no rendered row');
+          break;
+        }
+        const sel0 = window.getSelection();
+        if (sel0) sel0.removeAllRanges();
+        const el = rowsEl as unknown as Record<string, unknown>;
+        const hadSet = Object.prototype.hasOwnProperty.call(el, 'setPointerCapture');
+        const hadRel = Object.prototype.hasOwnProperty.call(el, 'releasePointerCapture');
+        const origSet = el['setPointerCapture'];
+        const origRel = el['releasePointerCapture'];
+        let captureCalls = 0;
+        let releaseCalls = 0;
+        el['setPointerCapture'] = () => {
+          captureCalls++;
+        };
+        el['releasePointerCapture'] = () => {
+          releaseCalls++;
+        };
+        try {
+          const rr = row.root.getBoundingClientRect();
+          row.ct.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              cancelable: true,
+              button: 0,
+              buttons: 1,
+              clientX: rr.left + 4,
+              clientY: rr.top + 4,
+              pointerId: 71,
+              pointerType: 'mouse',
+            }),
+          );
+          const dragActiveDuringDown = textDragActive;
+          window.dispatchEvent(
+            new PointerEvent('pointerup', {
+              bubbles: true,
+              cancelable: true,
+              buttons: 0,
+              clientX: rr.left + 4,
+              clientY: rr.top + 4,
+              pointerId: 71,
+              pointerType: 'mouse',
+            }),
+          );
+          probeCaptureResult = {
+            captureCalls,
+            releaseCalls,
+            dragActiveDuringDown,
+            dragActiveAfterUp: textDragActive,
+          };
+        } finally {
+          if (hadSet) el['setPointerCapture'] = origSet;
+          else delete el['setPointerCapture'];
+          if (hadRel) el['releasePointerCapture'] = origRel;
+          else delete el['releasePointerCapture'];
         }
         break;
       }

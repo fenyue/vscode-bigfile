@@ -2011,6 +2011,18 @@ async function runT11aTextChecks(): Promise<void> {
       await sleep(200);
       const first = await t11aReadStable(ps);
       const rowH = first.rowH > 0 ? first.rowH : first.unitRowH;
+      const captureProbe = await ps.probeTextForTest({ op: 'pointerCaptureProbe', fromLine: 0 });
+      console.log(`T11a-MEASURE|sel-order|capture-probe|${JSON.stringify(captureProbe.pointerCaptureProbe)}`);
+      if (
+        !captureProbe.pointerCaptureProbe ||
+        captureProbe.pointerCaptureProbe.captureCalls !== 0 ||
+        !captureProbe.pointerCaptureProbe.dragActiveDuringDown ||
+        captureProbe.pointerCaptureProbe.dragActiveAfterUp
+      ) {
+        selFailures.push(
+          `text pointerdown must not call setPointerCapture: ${JSON.stringify(captureProbe.pointerCaptureProbe)}`,
+        );
+      }
       await ps.probeTextForTest({ op: 'setScroll', scrollTop: 40 * rowH, scrollLeft: 0, render: true });
       await sleep(180);
       const after40 = await ps.probeTextForTest({ op: 'snapshot' });

@@ -95,6 +95,7 @@ export interface TextProbeRequest {
     | 'clearSelection'
     | 'dragSelect'
     | 'dragAbort'
+    | 'pointerCaptureProbe'
     | 'bodyKeyScroll'
     | 'scrollKey'
     | 'resetWidth'
@@ -200,6 +201,12 @@ export interface TextProbeSnapshot {
   lineColumnsCacheSize: number;
   statsRebuilds: number;
   dragActive: boolean;
+  pointerCaptureProbe?: {
+    captureCalls: number;
+    releaseCalls: number;
+    dragActiveDuringDown: boolean;
+    dragActiveAfterUp: boolean;
+  };
   userScrollCount?: number;
   degraded?: Record<string, number>;
   errors: string[];
