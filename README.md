@@ -192,7 +192,7 @@ Search is a cold full scan for a needle that does not occur (0 hits), so the
 number is the whole-file throughput; the 1 GiB log search finds the planted
 needle 120 times.
 
-### ISO / long-line stress metrics (0.4.4, T12b)
+### ISO / long-line stress metrics (0.4.5, T12b)
 
 Measured in the real VSCode extension host (`npm run test:integration`) on
 Windows 11, AMD Ryzen 7 7840HS, NVMe SSD (`F:`), VS Code 1.151.0 test host.
