@@ -4322,6 +4322,9 @@ interface T12bControl {
   sliceDelayOnce: boolean;
   calls: { lines: number; linesAtOffset: number; slice: number };
   trace: string[];
+  /** D7 diagnostic: host->webview post timestamps around a measured jump. */
+  recordPosts: boolean;
+  postTimes: { type: string; at: number }[];
 }
 
 interface T12bFixtures {
@@ -4638,6 +4641,8 @@ function patchT12bPanel(panel: unknown): { undo: () => void; ctl: T12bControl } 
     sliceDelayOnce: false,
     calls: { lines: 0, linesAtOffset: 0, slice: 0 },
     trace: [],
+    recordPosts: false,
+    postTimes: [],
   };
   const origPost = self?.post;
   if (self && typeof origPost === 'function') {
@@ -4647,6 +4652,10 @@ function patchT12bPanel(panel: unknown): { undo: () => void; ctl: T12bControl } 
       if (t === 'init' || t === 'lines' || t === 'reload') {
         ctl.trace.push(`post:${t}@${Date.now()}`);
         if (ctl.trace.length > 40) ctl.trace.shift();
+      }
+      if (ctl.recordPosts) {
+        ctl.postTimes.push({ type: typeof t === 'string' ? t : '', at: Date.now() });
+        if (ctl.postTimes.length > 400) ctl.postTimes.shift();
       }
       boundPost.call(this, m);
     };
@@ -4839,6 +4848,105 @@ function t12bLongTaskSummary(list: { start: number; duration: number }[]): strin
   return list.map((e) => `${Math.round(e.duration)}ms@${Math.round(e.start)}`).join(',');
 }
 
+interface T12bD7Ctx {
+  jt0: number;
+  hostPendingBefore: { kind: string; firstLine?: number; offset?: number; count?: number; ageMs: number }[];
+}
+
+/** D7 diagnostic jump start: the preceding settle waitPainted({d7Arm:true})
+ * already reset the webview D7 timeline without an extra roundtrip, so this
+ * runs synchronously right before the gotoLine command is posted. */
+function t12bD7Begin(h: { ctl: T12bControl }, file: string): T12bD7Ctx {
+  h.ctl.postTimes.length = 0;
+  h.ctl.recordPosts = true;
+  const now0 = Date.now();
+  const hostPendingBefore = t12bServeEvents
+    .filter((e) => samePath(e.file, file) && e.startedAt <= now0 && e.doneAt === 0)
+    .map((e) => ({
+      kind: e.kind,
+      ...(e.firstLine !== undefined ? { firstLine: e.firstLine } : {}),
+      ...(e.offset !== undefined ? { offset: e.offset } : {}),
+      ...(e.count !== undefined ? { count: e.count } : {}),
+      ageMs: now0 - e.startedAt,
+    }));
+  return { jt0: Date.now(), hostPendingBefore };
+}
+
+/** D7 diagnostic jump end: pulls the webview timeline + renderCore stages and
+ * prints MEASURE lines (report-only, no assertions). */
+async function t12bD7End(
+  h: { probe: BinaryProbeHost; ctl: T12bControl },
+  file: string,
+  target: number,
+  jw: Record<string, any>,
+  ctx: T12bD7Ctx,
+  label: string,
+): Promise<Record<string, any>> {
+  const report = (await h.probe.send('d7Report', {})) as Record<string, any>;
+  h.ctl.recordPosts = false;
+  const jt0 = ctx.jt0;
+  const round2 = (v: unknown): number => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.round(n * 100) / 100 : -1;
+  };
+  const firstOkEpoch = Number(jw.firstOkEpoch) > 0 ? Number(jw.firstOkEpoch) : Number(jw.epoch);
+  const paintMs = Math.round(Number(jw.epoch) - jt0);
+  const firstOkMs = Math.round(firstOkEpoch - jt0);
+  const ja = (jw.audit ?? {}) as Record<string, any>;
+  const jEvents = t12bServeEvents.filter((e) => samePath(e.file, file) && e.startedAt >= jt0 && e.doneAt > 0);
+  const jLines = jEvents.filter((e) => e.kind === 'lines' || e.kind === 'linesAtOffset');
+  const jBytes = jEvents.reduce((s, e) => s + e.bytes, 0);
+  const events = ((report.events as any[]) ?? []).map((e) => ({
+    kind: String(e.kind),
+    relMs: round2(Number(e.epoch) - jt0),
+    ...(e.detail && Object.keys(e.detail).length > 0 ? { detail: e.detail } : {}),
+  }));
+  const renders = ((report.renders as any[]) ?? []).map((r) => ({
+    startMs: round2(Number(r.startEpoch) - jt0),
+    endMs: round2(Number(r.endEpoch) - jt0),
+    ms: round2(r.total),
+    stages: r.stages ?? {},
+    counts: r.counts ?? {},
+    created: r.created ?? 0,
+    textWrites: r.textWrites ?? 0,
+    appends: r.appends ?? 0,
+  }));
+  const longTaskSpans = ((report.longTasks as any[]) ?? [])
+    .filter((e) => Number(e.endEpoch) >= jt0 - 50 && Number(e.startEpoch) <= Number(jw.epoch) + 100)
+    .map((e) => ({
+      startMs: round2(Number(e.startEpoch) - jt0),
+      endMs: round2(Number(e.endEpoch) - jt0),
+      durationMs: round2(e.duration),
+    }));
+  const serves = jEvents.map((e) => ({
+    kind: e.kind,
+    firstLine: e.firstLine ?? null,
+    offset: e.offset ?? null,
+    count: e.count ?? null,
+    startMs: e.startedAt - jt0,
+    doneMs: e.doneAt - jt0,
+    bytes: e.bytes,
+  }));
+  const posts = h.ctl.postTimes.map((p) => ({ type: p.type, relMs: p.at - jt0 }));
+  const rs = (report.renderStats ?? {}) as Record<string, any>;
+  const goto = report.goto ?? null;
+  const renderSum = renders.reduce((s, r) => s + Number(r.ms ?? 0), 0);
+  const firstRenderStart = renders.length > 0 ? Math.min(...renders.map((r) => Number(r.startMs))) : -1;
+  const lastRenderEnd = renders.length > 0 ? Math.max(...renders.map((r) => Number(r.endMs))) : -1;
+  const gotoAtMs = goto && Number.isFinite(Number(goto.epoch)) ? round2(Number(goto.epoch) - jt0) : -1;
+  const firstReplyEvent = events.find((e) => (e.kind === 'lines' || e.kind === 'lineSlice') && e.relMs >= 0);
+  const firstReplyMs = firstReplyEvent ? Number(firstReplyEvent.relMs) : -1;
+  const postRenderToFirstOkMs =
+    lastRenderEnd >= 0 && firstOkEpoch > 0 ? round2(firstOkEpoch - (jt0 + lastRenderEnd)) : -1;
+  console.log(
+    `T12b-MEASURE|D7|${label}|target=${target}|paintMs=${paintMs}|firstOkMs=${firstOkMs}|gotoMsgMs=${gotoAtMs}|firstReplyMsgMs=${firstReplyMs}|firstRenderStartMs=${round2(firstRenderStart)}|lastRenderEndMs=${round2(lastRenderEnd)}|postRenderToFirstOkMs=${postRenderToFirstOkMs}|longTasks=${jw.longTasks}|longTaskDurations=${JSON.stringify(jw.longTaskDurations ?? [])}|coverage=${ja.coveragePct}|gaps=${Array.isArray(ja.gaps) ? ja.gaps.length : -1}|firstLine=${ja.firstLine}|readMB=${(jBytes / (1024 * 1024)).toFixed(2)}|serveEvents=${jEvents.length}|lineEvents=${jLines.length}|kinds=${jEvents.map((e) => `${e.kind}:${e.firstLine ?? e.offset}:${e.count}`).join('|')}|jumpRenderCount=${rs.renderCount ?? -1}|jumpRenderP95=${rs.renderP95 ?? -1}|jumpRenderMax=${rs.renderMax ?? -1}|jumpLayoutReads=${rs.layoutReadsDuringRender ?? -1}|renderWallSumMs=${round2(renderSum)}`,
+  );
+  console.log(
+    `T12b-MEASURE|D7|${label}|detail|hostPendingBefore=${JSON.stringify(ctx.hostPendingBefore)}|initial=${JSON.stringify(report.initial ?? null)}|goto=${JSON.stringify(goto)}|serves=${JSON.stringify(serves)}|posts=${JSON.stringify(posts)}|events=${JSON.stringify(events)}|renders=${JSON.stringify(renders)}|longTaskSpans=${JSON.stringify(longTaskSpans)}|pendingAfter=${JSON.stringify(report.pendingAfter ?? null)}|diag=${JSON.stringify(report.diag ?? null)}`,
+  );
+  return { report, paintMs, firstOkMs, jt0 };
+}
+
 interface T12bLoadResult {
   isoFailures: string[];
   isoScrollFailures: string[];
@@ -4921,9 +5029,10 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       }
       // jump 50%
       const total = await waitScanCompletely(h.p, 15000);
-      await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95 });
+      await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95, d7Arm: true });
       const target = Math.floor(total / 2);
-      const jt0 = Date.now();
+      const d7ctx = t12bD7Begin(h, fx.iso);
+      const jt0 = d7ctx.jt0;
       h.p.gotoLine(target);
       const jw = (await h.probe.send('waitPainted', {
         timeoutMs: 4000,
@@ -4946,6 +5055,7 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       if (jEvents.length !== 1) isoFailures.push(`iso2g jump50 expected exactly 1 serve event (got ${jEvents.length}: ${jEvents.map((e) => e.kind).join(',')})`);
       if (jBytes > 16 * 1024 * 1024) isoFailures.push(`iso2g jump50 read ${jBytes} bytes > 16MB`);
       if (Number(jw.longTasks) > 0) isoFailures.push(`iso2g jump50 had long tasks: ${JSON.stringify(jw.longTaskDurations)}`);
+      await t12bD7End(h, fx.iso, target, jw, d7ctx, 'E2|iso2g-jump50');
       // D6-i: sample scrollTop every frame for 500ms after the jump lands to
       // check for a rebound to the top. The devA sample was stable (dropPx 0
       // over 61 frames), so assert no rebound to the first screen.
@@ -5017,6 +5127,37 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
     }
   }
 
+  // ---- D7 E3 (old order): utf16 fixture, no scroll, direct jump 50% ----
+  {
+    let hOld: Awaited<ReturnType<typeof openT12bPanel>> | undefined;
+    try {
+      const tOpenOld = Date.now();
+      hOld = await openT12bPanel(fx.utf16);
+      hOld.p.reveal();
+      const { wp: wpOld, tl: tlOld, wallMs: wallOld } = await t12bWaitFirstPaint(hOld.probe, tOpenOld);
+      const tScanOld = Date.now();
+      const totalOld = await waitScanCompletely(hOld.p, 15000);
+      const scanWaitMsOld = Date.now() - tScanOld;
+      await hOld.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95, d7Arm: true });
+      const targetOld = Math.floor(totalOld / 2);
+      const ctxOld = t12bD7Begin(hOld, fx.utf16);
+      hOld.p.gotoLine(targetOld);
+      const jwOld = (await hOld.probe.send('waitPainted', {
+        timeoutMs: 6000,
+        minCoveragePct: 95,
+        requireLine: targetOld,
+      })) as Record<string, any>;
+      console.log(
+        `T12b-MEASURE|D7|E3|utf16-oldorder-open|openPaintMs=${wallOld}|webviewFirstFillMs=${tlOld.firstFillMs}|firstWpOk=${String(wpOld.ok)}|scanWaitMs=${scanWaitMsOld}`,
+      );
+      await t12bD7End(hOld, fx.utf16, targetOld, jwOld, ctxOld, 'E3|utf16-oldorder-jump50');
+    } catch (e) {
+      console.log(`T12b-MEASURE|D7|E3|utf16-oldorder-jump50|error=${JSON.stringify(String(e))}`);
+    } finally {
+      if (hOld) await closeT12b(hOld);
+    }
+  }
+
   // ---- 512MB UTF-16LE wide-char file ----
   {
     t12bServeEvents.length = 0;
@@ -5051,9 +5192,10 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
         );
       }
       const total = await waitScanCompletely(h.p, 15000);
-      await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95 });
+      await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95, d7Arm: true });
       const target = Math.floor(total / 2);
-      const jt0 = Date.now();
+      const d7ctx = t12bD7Begin(h, fx.utf16);
+      const jt0 = d7ctx.jt0;
       h.p.gotoLine(target);
       const jw = (await h.probe.send('waitPainted', {
         timeoutMs: 6000,
@@ -5061,6 +5203,7 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
         requireLine: target,
       })) as Record<string, any>;
       const jms = Math.round(Number(jw.epoch) - jt0);
+      const d7 = await t12bD7End(h, fx.utf16, target, jw, d7ctx, 'E3|utf16-scrollorder-jump50|E4');
       const jEvents = t12bServeEvents.filter(
         (e) => samePath(e.file, fx.utf16) && e.startedAt >= jt0 && e.doneAt > 0,
       );
@@ -5116,6 +5259,33 @@ async function runT12bNewIsoLoad(fx: T12bFixtures): Promise<T12bLoadResult> {
       if (!wp.ok) utf16cFailures.push(`utf16c first screen not filled: coverage=${a.coveragePct} gaps=${JSON.stringify(a.gaps)} blank=${JSON.stringify(a.blankPoints)}`);
       if (utf16cFailures.length === 0 && wallMs >= 0 && wallMs <= 200 && preLt.length === 0) {
         utf16cLine = `utf16c PASS: common-char UTF-16 fixture first paint openPaintMs=${wallMs} <=200ms, no >50ms long task (longTaskMax=${longTaskMax})`;
+      }
+      // D7 E1 (report-only): common-char UTF-16 fixture, scroll 12 steps then
+      // jump 50% — fast jump (<=150ms, 0 long tasks) supports the font-fallback
+      // explanation; ~500ms would support the encoding-independent one.
+      if (wp.ok) {
+        try {
+          const cVpH = Number((a.viewport as any)?.height ?? 400);
+          const cDelta = Math.max(1, Math.round(cVpH / 6));
+          await h.probe.send('textPerfReset', {});
+          const cscroll = (await h.probe.send('textScrollSteps', { n: 12, delta: cDelta })) as Record<string, any>;
+          console.log(
+            `T12b-MEASURE|D7|E1|utf16c-scroll|steps=12|delta=${cDelta}|renderP95=${cscroll.renderP95}|renderMax=${cscroll.renderMax}|frameWorkP95=${cscroll.frameWorkP95}|frameIntervalP95=${cscroll.frameIntervalP95}|layoutReads=${cscroll.layoutReadsDuringRender}|longTasks=${cscroll.longTasks}|elapsedMs=${cscroll.elapsedMs}`,
+          );
+          const totalC = await waitScanCompletely(h.p, 15000);
+          await h.probe.send('waitPainted', { timeoutMs: 3000, minCoveragePct: 95, d7Arm: true });
+          const targetC = Math.floor(totalC / 2);
+          const ctxC = t12bD7Begin(h, fx.utf16c);
+          h.p.gotoLine(targetC);
+          const jwC = (await h.probe.send('waitPainted', {
+            timeoutMs: 6000,
+            minCoveragePct: 95,
+            requireLine: targetC,
+          })) as Record<string, any>;
+          await t12bD7End(h, fx.utf16c, targetC, jwC, ctxC, 'E1|utf16c-scrollorder-jump50');
+        } catch (e) {
+          console.log(`T12b-MEASURE|D7|E1|utf16c-scrollorder-jump50|error=${JSON.stringify(String(e))}`);
+        }
       }
     } finally {
       await closeT12b(h);

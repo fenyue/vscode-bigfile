@@ -648,6 +648,8 @@ const PENDING_SEL_GRACE_MS = 300;
 let probeReadyAt = -1;
 let probeInitAt = -1;
 let probeFirstLinesAt = -1;
+/** Test-probe-only D7 event observer (set by probe block; undefined in prod). */
+let probeD7Hook: ((kind: string, detail?: Record<string, unknown>) => void) | undefined;
 /** User-initiated scroll/goto supersedes any queued wrap re-anchor. */
 function invalidatePendingWrapNavigation(): void {
   bumpInteractionGen();
@@ -6521,6 +6523,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     }
     case 'lineSlice':
+      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+        probeD7Hook?.('lineSlice', {
+          line: m.line,
+          charStart: m.charStart,
+          textLen: Number(m.text?.length ?? 0),
+          gen: m.gen,
+        });
+      }
       if (!binaryMode) {
         if (m.error) applyLineSliceError(m.line, m.id, m.gen);
         else
@@ -6537,6 +6547,14 @@ window.addEventListener('message', (ev: MessageEvent) => {
       }
       break;
     case 'lines': {
+      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+        probeD7Hook?.('lines', {
+          firstLine: m.firstLine,
+          count: m.lines?.length ?? 0,
+          scanDone: m.scanDone,
+          gen: m.gen,
+        });
+      }
       if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__ && probeFirstLinesAt < 0) {
         probeFirstLinesAt = performance.now();
       }
@@ -6834,6 +6852,9 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     }
     case 'gotoLine':
+      if (typeof __BIGFILE_PROBE__ !== 'undefined' && __BIGFILE_PROBE__) {
+        probeD7Hook?.('gotoLine', { line: m.line });
+      }
       closeDialog();
       pendingMark = null;
       pendingHitReveal = null;
@@ -8294,6 +8315,7 @@ async function probeWaitPainted(params: Record<string, unknown>): Promise<Record
   let audit = probeVisibleAudit();
   let ok = false;
   let iterations = 0;
+  let firstOkAt = -1;
   while (performance.now() - start < timeoutMs) {
     iterations++;
     await probeRaf();
@@ -8324,6 +8346,7 @@ async function probeWaitPainted(params: Record<string, unknown>): Promise<Record
     const noTextOk = !requireNoText || audit.noTextPoints === 0;
     if (audit.coveragePct >= minCoveragePct && noTextOk && lineOk) {
       ok = true;
+      firstOkAt = performance.now();
       break;
     }
   }
@@ -8334,11 +8357,13 @@ async function probeWaitPainted(params: Record<string, unknown>): Promise<Record
   }
   const now = performance.now();
   const lt = probeLongTasksBetween(start, now);
-  return {
+  const res = {
     ok,
     iterations,
     elapsedMs: probeRound(now - start),
     epoch: performance.timeOrigin + now,
+    firstOkAt: firstOkAt >= 0 ? probeRound(firstOkAt) : -1,
+    firstOkEpoch: firstOkAt >= 0 ? performance.timeOrigin + firstOkAt : -1,
     minCoveragePct,
     requireLine: requireLine ?? -1,
     audit,
@@ -8350,6 +8375,10 @@ async function probeWaitPainted(params: Record<string, unknown>): Promise<Record
     firstFillSummary: probeFirstFillSummary,
     loadEpoch: performance.timeOrigin + probeLoadAt,
   };
+  // D7: arm the jump timeline after this settle wait returns, so the next
+  // gotoLine measurement needs no extra host roundtrip before the command.
+  if (binaryProbeParamBool(params, 'd7Arm', false)) probeD7ResetState();
+  return res;
 }
 
 function textPerfRenderWorkStats(): Record<string, unknown> {
@@ -8371,6 +8400,10 @@ let textPerfLayoutReads = 0;
 const STAGE_NAMES = ['other', 'selCapture', 'fillRow', 'slice', 'wrapMeasure', 'contentWidth', 'selRestore'];
 const STAGE_COUNT_NAMES = ['rowsLooped', 'rowsNew', 'fillChanged', 'fillUnchanged', 'rowsRetained', 'rowsSliced'];
 interface ProbeStageRender {
+  startPerf: number;
+  endPerf: number;
+  startEpoch: number;
+  endEpoch: number;
   total: number;
   stages: number[];
   counts: number[];
@@ -8381,6 +8414,7 @@ interface ProbeStageRender {
 let probeStageRenders: ProbeStageRender[] = [];
 let probeStageOpen = -1;
 let probeStageLast = 0;
+let probeStageBeginPerf = 0;
 let probeStageCurStages: number[] = new Array(STAGE_NAMES.length).fill(0);
 let probeStageCurCounts: number[] = new Array(STAGE_COUNT_NAMES.length).fill(0);
 
@@ -8484,6 +8518,118 @@ function textPerfStatsData(): Record<string, unknown> {
   };
 }
 
+/** D7 jump-timeline diagnostics (probe-only): arm after a settle waitPainted,
+ * then record host message arrivals, every renderCore stage render and long
+ * tasks until d7Report. Kept armed only around measured jumps. */
+let probeD7Recording = false;
+let probeD7Events: { kind: string; detail: Record<string, unknown> | null; perfAt: number; epoch: number }[] = [];
+let probeD7Goto: Record<string, unknown> | null = null;
+let probeD7Initial: Record<string, unknown> | null = null;
+let probeD7ResetPerf = 0;
+
+function probeD7PendingSnapshot(): Record<string, unknown> {
+  return {
+    pendingTextReqCount: pendingTextReqs.length,
+    pendingTextReqs: pendingTextReqs.map((r) => ({ lo: r.lo, hi: r.hi })),
+    pendingSliceCount: sliceInflight.size,
+    pendingSliceLines: [...sliceInflight.keys()],
+    pendingSliceDetail: [...sliceInflight.entries()].map(([line, p]) => ({
+      line,
+      id: p.id,
+      start: p.start,
+      end: p.end,
+      gen: p.gen,
+    })),
+    lineCacheSize: lineCache.size,
+    lineCacheChars,
+    rowElsSize: rowEls.size,
+    sliceRepliesApplied,
+    scrollTop: probeRound(scroller.scrollTop, 1),
+    firstVisible: firstVisible(),
+    totalLines,
+    scanDone,
+    maxChars,
+    wordWrap,
+    wrapPerLine: wrapPerLine(),
+    effectiveChars,
+    viewportH,
+  };
+}
+
+function probeD7ResetState(): Record<string, unknown> {
+  textPerfResetState();
+  probeD7Recording = true;
+  probeD7Events = [];
+  probeD7Goto = null;
+  probeD7Initial = probeD7PendingSnapshot();
+  probeD7ResetPerf = performance.now();
+  return { ok: true, initial: probeD7Initial };
+}
+
+function probeD7Report(): Record<string, unknown> {
+  probeD7Recording = false;
+  const nowPerf = performance.now();
+  const renders = probeStageRenders.map((r) => {
+    const stages: Record<string, number> = {};
+    const counts: Record<string, number> = {};
+    for (let i = 0; i < STAGE_NAMES.length; i++) stages[STAGE_NAMES[i]] = probeRound(r.stages[i] ?? 0, 3);
+    for (let i = 0; i < STAGE_COUNT_NAMES.length; i++) counts[STAGE_COUNT_NAMES[i]] = r.counts[i] ?? 0;
+    return {
+      startPerf: r.startPerf,
+      endPerf: r.endPerf,
+      startEpoch: r.startEpoch,
+      endEpoch: r.endEpoch,
+      total: probeRound(r.total, 3),
+      stages,
+      counts,
+      created: r.created,
+      textWrites: r.textWrites,
+      appends: r.appends,
+    };
+  });
+  const longTasks = probeLongTasks
+    .filter((e) => e.start + e.duration >= probeD7ResetPerf - 100 && e.start <= nowPerf + 100)
+    .map((e) => ({
+      startPerf: probeRound(e.start),
+      duration: probeRound(e.duration),
+      startEpoch: performance.timeOrigin + e.start,
+      endEpoch: performance.timeOrigin + e.start + e.duration,
+    }));
+  return {
+    goto: probeD7Goto,
+    initial: probeD7Initial,
+    events: probeD7Events.slice(),
+    renders,
+    stagesSummary: textPerfStageSummary(),
+    renderStats: textPerfStatsData(),
+    longTasks,
+    pendingAfter: probeD7PendingSnapshot(),
+    diag: probePerfDiag(),
+    resetPerf: probeRound(probeD7ResetPerf),
+    nowPerf: probeRound(nowPerf),
+  };
+}
+
+probeD7Hook = (kind: string, detail?: Record<string, unknown>) => {
+  if (!probeD7Recording) return;
+  const perfNow = performance.now();
+  const enriched: Record<string, unknown> = {
+    ...(detail ?? {}),
+    pendingTextReqCount: pendingTextReqs.length,
+    pendingSliceCount: sliceInflight.size,
+    lineCacheSize: lineCache.size,
+  };
+  const ev = {
+    kind,
+    detail: enriched,
+    perfAt: probeRound(perfNow),
+    epoch: performance.timeOrigin + perfNow,
+  };
+  probeD7Events.push(ev);
+  if (probeD7Events.length > 300) probeD7Events.shift();
+  if (kind === 'gotoLine') probeD7Goto = { epoch: ev.epoch, perfAt: ev.perfAt, ...probeD7PendingSnapshot() };
+};
+
 renderProfiler = {
   begin(): number {
     binaryProbeCounts = emptyBinaryProbeCounts();
@@ -8492,6 +8638,7 @@ renderProfiler = {
     probeStageCurCounts = new Array(STAGE_COUNT_NAMES.length).fill(0);
     probeStageOpen = -1;
     probeStageLast = performance.now();
+    probeStageBeginPerf = probeStageLast;
     return 0;
   },
   end(_token: number, ms: number): void {
@@ -8506,6 +8653,10 @@ renderProfiler = {
     const stages = probeStageCurStages.slice();
     stages[0] = Math.max(0, ms - stageSum);
     probeStageRenders.push({
+      startPerf: probeRound(probeStageBeginPerf),
+      endPerf: probeRound(endNow),
+      startEpoch: performance.timeOrigin + probeStageBeginPerf,
+      endEpoch: performance.timeOrigin + endNow,
       total: ms,
       stages,
       counts: probeStageCurCounts.slice(),
@@ -9495,6 +9646,12 @@ window.addEventListener('message', (ev: MessageEvent) => {
           break;
         case 'textPerfStats':
           data = textPerfStatsData();
+          break;
+        case 'd7Reset':
+          data = probeD7ResetState();
+          break;
+        case 'd7Report':
+          data = probeD7Report();
           break;
         case 'textScrollSteps':
           data = await textPerfScrollSteps(params ?? {});
