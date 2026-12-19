@@ -359,26 +359,26 @@ body { display: flex; flex-direction: column;
 #toolbar input[type=text] { flex: 0 1 220px; min-width: 90px; font: inherit;
   color: var(--vscode-input-foreground); background: var(--vscode-input-background);
   border: 1px solid var(--vscode-input-border, transparent); outline: none; padding: 2px 4px; }
-#toolbar button { font: inherit; color: var(--vscode-button-foreground, #fff);
-  background: var(--vscode-button-background, #0e639c); border: none; padding: 2px 9px;
-  cursor: pointer; border-radius: 9px; }
-#toolbar button.secondary { color: var(--vscode-button-secondaryForeground, #ccc);
-  background: var(--vscode-button-secondaryBackground, #3a3d41); }
-/* K8 category colors: mode toggle = primary button; edit/save = warning tint;
-   copy = green tint. All theme variables with readable fallbacks. */
-#toolbar button.mode-toggle { color: var(--vscode-button-foreground, #fff);
-  background: var(--vscode-button-background, #0e639c); font-weight: 600; }
-#toolbar button.cat-edit { color: var(--vscode-button-secondaryForeground, #ccc);
-  background: var(--vscode-button-secondaryBackground, #3a3d41);
-  border: 1px solid var(--vscode-editorWarning-foreground, #cca700); }
+/* Square outline buttons: no fill in any state — categories and the on/dirty
+   states are told apart by border color and text color only. */
+#toolbar button { font: inherit; color: var(--vscode-foreground);
+  background: transparent; border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.6));
+  padding: 2px 9px; cursor: pointer; border-radius: 0; }
+#toolbar button.secondary { color: var(--vscode-foreground); }
+/* K8 category colors: mode toggle = link blue (button-background is unreadable
+   as text on dark themes); edit/save = warning; copy = green. */
+#toolbar button.mode-toggle { color: var(--vscode-textLink-foreground, #3794ff);
+  border-color: var(--vscode-textLink-foreground, #3794ff); font-weight: 600; }
+#toolbar button.cat-edit { color: var(--vscode-editorWarning-foreground, #cca700);
+  border-color: var(--vscode-editorWarning-foreground, #cca700); }
 #toolbar button.cat-copy { color: var(--vscode-terminal-ansiGreen, #2ea043);
-  background: var(--vscode-button-secondaryBackground, #3a3d41);
-  border: 1px solid var(--vscode-terminal-ansiGreen, #2ea043); }
-#toolbar button.dirty { outline: 2px solid var(--vscode-editorWarning-foreground, #cca700); }
-#toolbar button.on { outline: 2px solid var(--vscode-button-background, #0e639c); }
+  border-color: var(--vscode-terminal-ansiGreen, #2ea043); }
+#toolbar button.dirty { color: var(--vscode-editorWarning-foreground, #cca700);
+  border-color: var(--vscode-editorWarning-foreground, #cca700); font-weight: 600; }
+#toolbar button.on { outline: 1px solid var(--vscode-focusBorder, #007fd4); font-weight: 600; }
 #toolbar button.wrap.on { outline: none; font-weight: 600;
-  background: var(--vscode-button-background, #0e639c);
-  color: var(--vscode-button-foreground, #fff); }
+  color: var(--vscode-textLink-foreground, #3794ff);
+  border-color: var(--vscode-textLink-foreground, #3794ff); }
 #toolbar .count { min-width: 70px; }
 /* K8: the encoding selector uses the input family (matches the text fields). */
 #toolbar select { font: inherit; color: var(--vscode-input-foreground, inherit);
@@ -517,15 +517,16 @@ body.wrap .row .ct[contenteditable="true"] { white-space: pre-wrap; }
    so the text-mode selectors above stay untouched. The mode class is toggled
    by the webview from init/config messages. */
 body.binary { font-family: var(--vscode-editor-font-family, Consolas, monospace); }
-/* K8: binary buttons stay visually identical to text mode — same paddings,
-   radius and category colors; only unclassified buttons get the flat fill. */
+/* K8: binary buttons stay visually identical to text mode — same square
+   outline look and category colors; unclassified buttons use the plain frame. */
 body.binary #toolbar button:not(.mode-toggle):not(.cat-edit):not(.cat-copy) {
-  font: inherit; padding: 2px 9px; border: none; cursor: pointer;
-  background: var(--vscode-button-secondaryBackground, #3a3d41);
-  color: var(--vscode-button-secondaryForeground, #ccc); }
+  font: inherit; padding: 2px 9px; border-radius: 0; cursor: pointer;
+  background: transparent; color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.6)); }
 body.binary #toolbar button.on { outline: 1px solid var(--vscode-focusBorder, #007fd4); font-weight: 600; }
-body.binary #toolbar button.dirty { background: var(--vscode-button-background, #0e639c);
-  color: var(--vscode-button-foreground, #fff); font-weight: 600; outline: none; }
+body.binary #toolbar button.dirty { background: transparent;
+  color: var(--vscode-editorWarning-foreground, #cca700); font-weight: 600; outline: none;
+  border-color: var(--vscode-editorWarning-foreground, #cca700); }
 /* K8: labels/badges are pills (rounded, backed) in both modes. */
 body.binary #toolbar .mode, body.binary #toolbar .enc-label {
   font-size: max(12px, var(--vscode-editor-font-size, 13px)); opacity: 1; margin-left: 2px;
